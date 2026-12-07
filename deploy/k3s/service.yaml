@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pixcake-web
+  namespace: pixcake
+  labels:
+    app: pixcake-web
+  annotations:
+    # Bind Traefik ServersTransport for generous slow-CPU upload/response header timeouts
+    traefik.ingress.kubernetes.io/service.serverstransport: pixcake-pixcake-transport@kubernetescrd
+spec:
+  type: ClusterIP
+  selector:
+    app: pixcake-web
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      protocol: TCP

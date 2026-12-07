@@ -1,0 +1,18 @@
+# Optional Traefik ForwardAuth Middleware Template for Separate Auth Proxy Mode
+# Reference this middleware from your local Ingress overlay ONLY if you deploy a separate
+# ForwardAuth service (e.g. oauth2-proxy / tiny auth proxy) inside the `pixcake` namespace
+# that reads the same `pixcake-proxy-auth-secret` Secret and returns `X-PixCake-Proxy-Secret`
+# and `X-Forwarded-User` on HTTP 200. Never hardcode secrets inside Traefik CRD YAML.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pixcake-forward-auth
+  namespace: pixcake
+spec:
+  forwardAuth:
+    # Replace with your separate auth proxy Service URL inside the cluster
+    address: http://pixcake-auth-proxy.pixcake.svc.cluster.local:4180/auth
+    trustForwardHeader: true
+    authResponseHeaders:
+      - X-PixCake-Proxy-Secret
+      - X-Forwarded-User

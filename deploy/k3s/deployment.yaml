@@ -1,0 +1,129 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pixcake-web
+  namespace: pixcake
+  labels:
+    app: pixcake-web
+    app.kubernetes.io/name: pixcake-web
+    app.kubernetes.io/version: "2.7.0"
+spec:
+  replicas: 1
+  # Single-node RWO local-path PVC + local /api/cache affinity -> Recreate prevents multi-attach & RAM double-spike
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pixcake-web
+  template:
+    metadata:
+      labels:
+        app: pixcake-web
+        app.kubernetes.io/name: pixcake-web
+        app.kubernetes.io/version: "2.7.0"
+    spec:
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # First-boot weight sync + strict SHA-256 verification against /app/backend/weights_manifest.json.
+      # Optional ABPN ONNX files (retouch_generator/local_detection/local_inpainting) may be copied into PVC
+      # after rollout; if absent, backend uses OpenCV guided-filter neutral-gray fallback automatically.
+      initContainers:
+        - name: weights-bootstrap
+          image: pixcake-web:2.7.0-cpu-amd64
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/app/backend/download_weights.py", "--with-lama", "--with-modnet"]
+          envFrom:
+            - configMapRef:
+                name: pixcake-config
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: weights
+              mountPath: /app/backend/weights
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      containers:
+        - name: pixcake-web
+          image: pixcake-web:2.7.0-cpu-amd64
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: pixcake-config
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: weights
+              mountPath: /app/backend/weights
+            - name: cache
+              mountPath: /app/backend/cache
+            - name: tmp
+              mountPath: /tmp
+          # Strictly CPU-only — zero GPU device requests so Ollama on RTX 2060 stays untouched.
+          # Fits comfortably inside 12-CPU / ~10 GiB available RAM K3s node.
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "1536Mi"
+            limits:
+              cpu: "4000m"
+              memory: "4096Mi"
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 36
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: weights
+          persistentVolumeClaim:
+            claimName: pixcake-weights-pvc
+        - name: cache
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

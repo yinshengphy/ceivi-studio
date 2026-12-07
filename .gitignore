@@ -1,0 +1,38 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+deploy/overlay-*
+
+# Dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+
+# Runtime AI weights, caches, logs & temporary test outputs
+backend/weights/
+backend/cache/
+backend/server.log
+backend/.uvicorn.pid
+*.log
+*.tar
+*.tar.gz
+*.oci*
+tests/e2e/screenshots/
+tests/e2e/screenshots_variants/
+tests/e2e/downloads/
+tests/e2e/canvas_dumps/
+tests/e2e/e2e_metrics.json
+test_report.html
+pixcake_test_report_standalone.html
+
+# Demo photo fixtures excluded by default (supply your own licensed photos; see FIXTURE_LICENSES.md)
+frontend/public/demo/*.jpg
+frontend/public/demo/*.jpeg
+frontend/public/demo/*.png
+frontend/public/demo/*.webp

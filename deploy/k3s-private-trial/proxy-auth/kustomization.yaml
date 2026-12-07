@@ -1,0 +1,58 @@
+# Fail-Closed Private HTTPS Trial Overlay — Separate Authentication Proxy (`proxy_header`)
+#
+# Use this overlay when fronting PixCake Web Studio with a separate authentication proxy
+# (e.g., oauth2-proxy or a dedicated Traefik ForwardAuth service) that authenticates the
+# user and injects:
+#   - X-PixCake-Proxy-Secret: <shared secret >= 16 chars from K8s Secret>
+#   - X-Forwarded-User: <authenticated username / email>
+#
+# Prerequisites (created out-of-band — NEVER commit secrets into YAML):
+#   kubectl create namespace pixcake --dry-run=client -o yaml | kubectl apply -f -
+#   SHARED_SECRET=$(openssl rand -hex 32)
+#   kubectl -n pixcake create secret generic pixcake-proxy-auth-secret \
+#     --from-literal=PIXCAKE_PROXY_SHARED_SECRET="${SHARED_SECRET}"
+#
+# Security guarantee:
+#   - Because `optional: false`, Pod will NOT start without the out-of-band Secret.
+#   - Even if env vars are empty/short, `pixcake-web` fails closed with HTTP 503.
+#   - Unauthenticated direct requests (or missing/wrong secret or user header) get HTTP 401
+#     across ALL `/api/*` endpoints (uploads, `/api/jobs/*`, `/api/cache/*`) and `/` frontend.
+#   - Only `/api/health` and `/api/healthz` remain probe-accessible (sanitized minimal JSON).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../k3s
+
+patches:
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: pixcake-config
+      namespace: pixcake
+    patch: |-
+      - op: replace
+        path: /data/PIXCAKE_AUTH_MODE
+        value: "proxy_header"
+      - op: replace
+        path: /data/PIXCAKE_AUTH_PROTECT_FRONTEND
+        value: "1"
+      - op: add
+        path: /data/PIXCAKE_PROXY_SECRET_HEADER
+        value: "X-PixCake-Proxy-Secret"
+      - op: add
+        path: /data/PIXCAKE_AUTH_USER_HEADER
+        value: "X-Forwarded-User"
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: pixcake-web
+      namespace: pixcake
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/envFrom/-
+        value:
+          secretRef:
+            name: pixcake-proxy-auth-secret
+            optional: false

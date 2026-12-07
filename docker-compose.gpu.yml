@@ -1,0 +1,35 @@
+services:
+  pixcake-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.cuda
+      args:
+        PIXCAKE_INCLUDE_DEMO_ASSETS: "${PIXCAKE_INCLUDE_DEMO_ASSETS:-0}"
+    image: pixcake-web:2.7.0-cuda-amd64
+    container_name: pixcake-web-gpu
+    restart: unless-stopped
+    ports:
+      - "${PIXCAKE_PORT:-8000}:8000"
+    environment:
+      PIXCAKE_DEVICE: "cuda"
+      PIXCAKE_MATTING_ENGINE: "auto"
+      PIXCAKE_VRAM_LIMIT_MB: "${PIXCAKE_VRAM_LIMIT_MB:-4500}"
+      PIXCAKE_UNLOAD_HEAVY_AFTER_USE: "${PIXCAKE_UNLOAD_HEAVY_AFTER_USE:-1}"
+      PIXCAKE_VERIFY_WEIGHT_SHA256: "1"
+      PIXCAKE_AUTH_MODE: "${PIXCAKE_AUTH_MODE:-off}"
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+    volumes:
+      - pixcake_weights:/app/backend/weights
+      - pixcake_cache:/app/backend/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  pixcake_weights:
+  pixcake_cache:

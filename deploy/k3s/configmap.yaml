@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pixcake-config
+  namespace: pixcake
+data:
+  # CPU-first baseline for K3s v1.36.2+k3s1 (12 logical CPUs, ~10 GiB available RAM, RTX 2060 reserved by Ollama)
+  PIXCAKE_DEVICE: "cpu"
+  NVIDIA_VISIBLE_DEVICES: "none"
+  PIXCAKE_MATTING_ENGINE: "auto"
+  PIXCAKE_UNLOAD_HEAVY_AFTER_USE: "1"
+  PIXCAKE_CPU_RAM_LIMIT_MB: "2400"
+  PIXCAKE_VRAM_LIMIT_MB: "4500"
+  PIXCAKE_HEAVY_IDLE_SEC: "90"
+  # Tuned for 12-CPU host within 4000m pod CPU limit (2x faster cold CPU inference than 2-core dev VM)
+  PIXCAKE_ORT_THREADS: "4"
+  PIXCAKE_JOB_WORKERS: "1"
+  PIXCAKE_ENABLE_LAMA: "1"
+  PIXCAKE_VERIFY_WEIGHT_SHA256: "1"
+  # Hard admission control (bounds active/queued jobs & aggregate in-flight upload RAM on 4GiB CPU pod)
+  PIXCAKE_MAX_CONCURRENT_HEAVY: "2"
+  PIXCAKE_MAX_QUEUED_JOBS: "4"
+  PIXCAKE_MAX_UPLOAD_BYTES: "33554432"
+  PIXCAKE_MAX_INFLIGHT_UPLOAD_BYTES: "67108864"
+  # Base overlay keeps auth off for local/cluster-internal smoke; use deploy/k3s-private-trial/* for internet exposure!
+  PIXCAKE_AUTH_MODE: "off"
+  PIXCAKE_AUTH_PROTECT_FRONTEND: "0"
+  PIXCAKE_MAX_ANALYSIS_DIM: "1024"
+  PIXCAKE_MAX_MASK_DIM: "1024"
+  PIXCAKE_MAX_RAW_DIM: "2048"
+  # Bounded SSD retention: <= 64 disk cache namespaces (~150-350 MiB max inside 1Gi emptyDir)
+  PIXCAKE_MEM_CACHE_ITEMS: "32"
+  PIXCAKE_DISK_CACHE_DIRS: "64"
+  PIXCAKE_WEIGHTS_DIR: "/app/backend/weights"
+  PIXCAKE_CACHE_DIR: "/app/backend/cache"
+  # Writable scratch paths for readOnlyRootFilesystem: true
+  HOME: "/tmp"
+  XDG_CACHE_HOME: "/tmp/.cache"

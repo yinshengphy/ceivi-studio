@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pixcake
+  labels:
+    app.kubernetes.io/name: pixcake-web
+    app.kubernetes.io/part-of: pixcake-studio

@@ -1,0 +1,48 @@
+# Traefik Ingress + ServersTransport + Upload Middleware for Existing Cloudflare Tunnel -> Traefik
+# IMPORTANT: `pixcake.example.invalid` is an RFC 2606 non-routable placeholder.
+# Codex/operator MUST override `/spec/rules/0/host` via Kustomize overlay before `kubectl apply`.
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: pixcake-transport
+  namespace: pixcake
+spec:
+  forwardingTimeouts:
+    dialTimeout: 10s
+    responseHeaderTimeout: 90s
+    idleConnTimeout: 90s
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pixcake-upload-limit
+  namespace: pixcake
+spec:
+  buffering:
+    # Support full-size JPEG/PNG/RAW uploads (up to 64 MiB) safely
+    maxRequestBodyBytes: 67108864
+    memRequestBodyBytes: 8388608
+    retryExpression: "IsNetworkError() && Attempts() < 2"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pixcake-web
+  namespace: pixcake
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+    traefik.ingress.kubernetes.io/router.middlewares: pixcake-pixcake-upload-limit@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    # TEMPLATED PLACEHOLDER HOST — replace via Kustomize overlay (keep real domain out of repo)
+    - host: pixcake.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pixcake-web
+                port:
+                  number: 8000

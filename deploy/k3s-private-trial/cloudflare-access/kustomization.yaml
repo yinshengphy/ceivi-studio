@@ -1,0 +1,41 @@
+# Fail-Closed Private HTTPS Trial Overlay — Cloudflare Access (Recommended)
+#
+# Prerequisites (created out-of-band on the K3s host — NEVER commit secrets/domains here):
+#   kubectl create namespace pixcake --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl -n pixcake create secret generic pixcake-cf-access-config \
+#     --from-literal=PIXCAKE_CF_ACCESS_TEAM_DOMAIN="<your-team>.cloudflareaccess.com" \
+#     --from-literal=PIXCAKE_CF_ACCESS_AUD="<your-cf-access-application-aud>"
+#
+# Also override the Ingress host via your local overlay referencing this directory.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../k3s
+
+patches:
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: pixcake-config
+      namespace: pixcake
+    patch: |-
+      - op: replace
+        path: /data/PIXCAKE_AUTH_MODE
+        value: "cloudflare_access"
+      - op: replace
+        path: /data/PIXCAKE_AUTH_PROTECT_FRONTEND
+        value: "1"
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: pixcake-web
+      namespace: pixcake
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/envFrom/-
+        value:
+          secretRef:
+            name: pixcake-cf-access-config
+            optional: false

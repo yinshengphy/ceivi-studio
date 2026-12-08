@@ -39,9 +39,22 @@ patches:
         path: /metadata/annotations/traefik.ingress.kubernetes.io~1router.middlewares
         value: photo-ceivi-ceivi-upload-limit@kubernetescrd
   - target:
+      kind: ConfigMap
+      name: ceivi-config
+    patch: |-
+      - op: add
+        path: /data/CEIVI_ALLOW_WEIGHT_DOWNLOADS
+        value: "0"
+  - target:
       kind: Deployment
       name: ceivi-studio
     patch: |-
+      - op: add
+        path: /spec/template/spec/initContainers/0/volumeMounts/0/readOnly
+        value: true
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/0/readOnly
+        value: true
       - op: replace
         path: /spec/template/spec/initContainers/0/command
         value:

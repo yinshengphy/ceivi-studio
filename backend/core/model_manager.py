@@ -231,7 +231,8 @@ class ModelManager:
                 return path
             logger.error("Refusing to use corrupted/unverified weight %s", path)
             return None
-        if not allow_download or not spec.get("auto_download", False) or not spec.get("url"):
+        downloads_enabled = ceivi_env_str("ALLOW_WEIGHT_DOWNLOADS", "1").strip() == "1"
+        if not downloads_enabled or not allow_download or not spec.get("auto_download", False) or not spec.get("url"):
             return None
 
         # Upstream URLs always correspond to the primary filename (never derived `_fp16.onnx`).

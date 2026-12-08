@@ -10,9 +10,13 @@ resources:
 images:
   - name: ceivi-studio
     newName: 127.0.0.1:18463/ceivi-backend
-    digest: sha256:c4203a9b0905b0246b8fecbb215aeb1985c50cf527427249a4cae3841314860d
+    digest: sha256:6610b7790c52bf45cb66caf98423322ef544d2b836c9faf490bf31fb37d5c7e5
 
 patches:
+  - path: gpu-backend.patch.yaml
+    target:
+      kind: Deployment
+      name: ceivi-studio
   - target:
       kind: Namespace
       name: ceivi

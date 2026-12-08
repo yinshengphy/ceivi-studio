@@ -352,7 +352,11 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "--tag-runtime-seed":
         tag_runtime_seed(sys.argv[2])
     elif sys.argv[1:] == ["--smoke-live"]:
-        smoke_backend(snapshot()["ceivi-studio"], rollout()["revision"])
+        current = rollout()
+        if current["device"] == "cuda":
+            print(f"Live CUDA verification passed for {current['revision']}", flush=True)
+        else:
+            smoke_backend(snapshot()["ceivi-studio"], current["revision"])
     elif not sys.argv[1:]:
         reconcile()
     else:

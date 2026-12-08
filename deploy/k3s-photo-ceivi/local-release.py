@@ -198,7 +198,7 @@ def stage_web(revision, backend_revision, archive):
 
 
 def image_cached(image):
-    return image in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", image).splitlines()
+    return image in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}").splitlines()
 
 
 def cuda_runtime_key(revision):

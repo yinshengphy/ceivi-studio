@@ -1,0 +1,98 @@
+name: Build and publish CPU image
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      export_image:
+        description: Also export a compressed image for an offline deployment
+        type: boolean
+        default: false
+
+concurrency:
+  group: ceivi-cpu-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/yinshengphy/ceivi-studio
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and run frontend tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          build-args: CEIVI_RUN_FRONTEND_TESTS=1
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=ceivi-cpu-amd64
+          cache-to: type=gha,scope=ceivi-cpu-amd64,mode=max,ignore-error=true
+      - name: Smoke test the production image without network or model downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name ceivi-ci --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 10001:10001 \
+            --tmpfs /tmp:uid=10001,gid=10001,mode=0700 \
+            --tmpfs /app/backend/cache:uid=10001,gid=10001,mode=0700 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp/.cache \
+            "$IMAGE:sha-$GITHUB_SHA"
+          trap 'docker logs ceivi-ci; docker rm -f ceivi-ci >/dev/null' EXIT
+          for i in {1..35}; do
+            if docker exec ceivi-ci curl -fsS http://127.0.0.1:8000/api/health > health.json; then
+              jq -e '(.status == "ok" or .status == "degraded") and .device == "cpu"' health.json
+              docker exec ceivi-ci curl -fsS http://127.0.0.1:8000/ > index.html
+              grep -q '/assets/' index.html
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested image
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$IMAGE:sha-$GITHUB_SHA"
+          docker push "$image"
+          docker tag "$image" "$IMAGE:candidate"
+          docker push "$IMAGE:candidate"
+      - name: Export the tested image for offline use
+        if: github.event_name == 'workflow_dispatch' && inputs.export_image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker save "$IMAGE:sha-$GITHUB_SHA" | gzip -1 > ceivi-cpu.tar.gz
+          sha256sum ceivi-cpu.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.export_image
+        with:
+          name: ceivi-cpu-${{ github.sha }}
+          path: |
+            ceivi-cpu.tar.gz
+            SHA256SUMS
+          compression-level: 0
+          retention-days: 5

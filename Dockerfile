@@ -6,12 +6,14 @@
 
 FROM --platform=linux/amd64 node:22-bookworm-slim AS frontend-builder
 ARG CEIVI_INCLUDE_DEMO_ASSETS=0
+ARG CEIVI_RUN_FRONTEND_TESTS=0
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/index.html frontend/tsconfig.json frontend/vite.config.ts ./
 COPY frontend/src ./src
 COPY frontend/public ./public
+RUN if [ "${CEIVI_RUN_FRONTEND_TESTS}" = "1" ]; then npm test; fi
 RUN if [ "${CEIVI_INCLUDE_DEMO_ASSETS}" != "1" ]; then \
       rm -rf ./public/demo && VITE_DISABLE_DEMO_ASSETS=1 npx tsc --noEmit && VITE_DISABLE_DEMO_ASSETS=1 npm run build; \
     else \
@@ -57,17 +59,16 @@ WORKDIR /app
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 
-COPY backend/app /app/backend/app
-COPY backend/core /app/backend/core
-COPY backend/weights_manifest.json /app/backend/weights_manifest.json
-COPY backend/download_weights.py /app/backend/download_weights.py
-COPY start.sh /app/start.sh
-COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
-
+# Keep fixed-cost filesystem setup independent of each source change.
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
-    && mkdir -p /app/backend/weights /app/backend/cache \
-    && chmod +x /app/start.sh /app/backend/download_weights.py \
-    && chown -R ceivi:ceivi /app
+    && install -d -o 10001 -g 10001 /app/backend/weights /app/backend/cache
+
+COPY --chown=10001:10001 backend/app /app/backend/app
+COPY --chown=10001:10001 backend/core /app/backend/core
+COPY --chown=10001:10001 backend/weights_manifest.json /app/backend/weights_manifest.json
+COPY --chown=10001:10001 --chmod=755 backend/download_weights.py /app/backend/download_weights.py
+COPY --chown=10001:10001 --chmod=755 start.sh /app/start.sh
+COPY --chown=10001:10001 --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
 USER ceivi
 EXPOSE 8000

@@ -1,0 +1,64 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: photo-ceivi
+resources:
+  - ../k3s
+
+images:
+  - name: ceivi-studio
+    newName: ghcr.io/yinshengphy/ceivi-studio
+    newTag: candidate
+
+patches:
+  - target:
+      kind: Namespace
+      name: ceivi
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: photo-ceivi
+      - op: add
+        path: /metadata/labels/pod-security.kubernetes.io~1enforce
+        value: restricted
+  - target:
+      kind: Service
+      name: ceivi-studio
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/traefik.ingress.kubernetes.io~1service.serverstransport
+        value: photo-ceivi-ceivi-transport@kubernetescrd
+  - target:
+      kind: Ingress
+      name: ceivi-studio
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: photo.ceivi.com
+      - op: replace
+        path: /metadata/annotations/traefik.ingress.kubernetes.io~1router.middlewares
+        value: photo-ceivi-ceivi-upload-limit@kubernetescrd
+  - target:
+      kind: Deployment
+      name: ceivi-studio
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/initContainers/0/command
+        value:
+          - python3
+          - -c
+          - |
+            import sys
+            sys.path.insert(0, "/app/backend")
+            from core.device import DEVICE_INFO, required_model_names_for_device
+            from core.model_manager import model_manager
+            expected = set(required_model_names_for_device(DEVICE_INFO))
+            invalid = []
+            for name in sorted(expected):
+                path = model_manager.weight_path(name)
+                if path.is_file() and model_manager.verify_weight_integrity(name, path):
+                    print(f"Verified {name}", flush=True)
+                else:
+                    invalid.append(name)
+            if invalid:
+                raise SystemExit("Missing or invalid pinned model weights: " + ", ".join(invalid))

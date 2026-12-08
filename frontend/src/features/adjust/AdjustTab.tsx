@@ -159,7 +159,7 @@ export const AdjustTab: React.FC = () => {
         )}
       </div>
 
-      {/* Auto-color pill */}
+      {/* AI One-Tap Auto-color pill */}
       <div className="flex justify-center px-4">
         <button
           type="button"
@@ -173,7 +173,7 @@ export const AdjustTab: React.FC = () => {
           ) : (
             <Sparkles className="w-4 h-4" />
           )}
-          <span>{autoLoading ? '分析中…' : '自动调整'}</span>
+          <span>{autoLoading ? 'AI 调色分析中…' : 'AI 一键调色'}</span>
         </button>
       </div>
 

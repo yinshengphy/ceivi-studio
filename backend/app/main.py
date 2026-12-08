@@ -87,7 +87,6 @@ async def lifespan(_app: FastAPI):
     _app.state.cuda_ready = False
     if DEVICE_INFO.device == "cuda" and os.environ.get("CEIVI_VERIFY_CUDA_STARTUP") == "1":
         model_manager.require_model("easyportrait_face_parsing")
-        model_manager.unload_model("easyportrait_face_parsing")
         _app.state.cuda_ready = True
     if auth_guard.mode() == "account":
         db.configure()
@@ -441,10 +440,13 @@ def _run_portrait_analysis_pipeline(
     if deep_strength is not None:
         _step("deep_retouch", "RetouchFormer 深度祛瑕融合…", 82)
         try:
-            if DEVICE_INFO.device == "cuda":
-                evicted = model_manager.unload_cuda_models(exclude=(DEEP_RETOUCH_MODEL,))
-                free_mib = cuda_free_memory_mib()
+            if DEVICE_INFO.device == "cuda" and not model_manager.is_loaded(DEEP_RETOUCH_MODEL):
                 min_free_mib = _deep_retouch_min_free_mib()
+                free_mib = cuda_free_memory_mib()
+                evicted: List[str] = []
+                if free_mib is None or free_mib < min_free_mib:
+                    evicted = model_manager.unload_cuda_models(exclude=(DEEP_RETOUCH_MODEL,))
+                    free_mib = cuda_free_memory_mib()
                 if free_mib is None or free_mib < min_free_mib:
                     logger.warning(
                         "Skipping RetouchFormer due to low free VRAM (free=%s MiB, min=%d MiB, evicted=%s)",
@@ -866,7 +868,7 @@ def auto_color_endpoint(request: Request, image: UploadFile = File(...)) -> Dict
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty image upload")
 
-        photo_hash = sha256_bytes(b"autocolor_v2:", raw_bytes)
+        photo_hash = sha256_bytes(b"autocolor_v3:", raw_bytes)
         ns = f"{_cache_ns_prefix(request)}autocolor_{photo_hash}"
         cached = cache_store.get_json(ns)
         if cached is not None:

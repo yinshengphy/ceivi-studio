@@ -53,3 +53,55 @@ textarea {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes ceivi-scan-beam {
+  0% {
+    transform: translateY(-110%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translateY(115%);
+    opacity: 0;
+  }
+}
+
+@keyframes ceivi-effect-sweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes ceivi-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.ceivi-scan-beam {
+  animation: ceivi-scan-beam 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.ceivi-effect-sweep {
+  animation: ceivi-effect-sweep 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.ceivi-shimmer {
+  animation: ceivi-shimmer 1.25s ease-in-out infinite;
+}

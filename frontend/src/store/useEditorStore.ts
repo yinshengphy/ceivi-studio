@@ -19,8 +19,13 @@ import {
 import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
   applyBeautyTool,
+  BEAUTY_BUNDLE,
   type BeautyTool,
 } from '../features/beauty/beautyModel';
+import {
+  stripPresetColorFromRecipe,
+  syncPresetSlidersToRecipe,
+} from '../features/presets/compose';
 import {
   computeImageStats,
   findPreset,
@@ -76,6 +81,8 @@ import {
   type HealthResponse,
   type HslColor,
   type PhotoAiAssets,
+  type PresetBeautyKey,
+  type PresetNumericColorKey,
   type ToastItem,
 } from '../types/recipe';
 import {
@@ -164,6 +171,8 @@ interface EditorStoreState {
   };
   aiTaskLoading: AiTaskKind;
   webglContextLost: boolean;
+  /** Transient canvas micro-sweep feedback when a discrete effect is applied. */
+  effectFeedback: { seq: number; label: string } | null;
 
   // Notifications
   toasts: ToastItem[];
@@ -223,7 +232,7 @@ interface EditorStoreState {
   setCurvePoints: (channel: CurveChannel, points: CurvePoint[], record?: boolean) => void;
   setHslValue: (color: HslColor, prop: 'h' | 's' | 'l', value: number, record?: boolean) => void;
   resetProAdjust: () => void;
-  runAutoColor: () => Promise<void>;
+  runAutoColor: (opts?: { resetPreset?: boolean }) => Promise<void>;
 
   // Actions: Background
   setBackgroundMode: (mode: BackgroundMode, extra?: Partial<BackgroundSettings>) => void;
@@ -256,6 +265,7 @@ interface EditorStoreState {
   setZoomPan: (zoom: number, pan: { x: number; y: number }) => void;
   resetView: () => void;
   setWebglContextLost: (lost: boolean) => void;
+  triggerEffectFeedback: (label: string) => void;
   analyzeCurrentPhoto: (opts?: { deepRetouch?: boolean; force?: boolean }) => Promise<void>;
 
   checkBackendHealth: () => Promise<boolean>;
@@ -275,6 +285,7 @@ let portraitAbort: AbortController | null = null;
 let mattingAbort: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
+let effectFeedbackSeq = 0;
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -553,6 +564,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     serverFeatures: { deepRetouch: false },
     aiTaskLoading: null,
     webglContextLost: false,
+    effectFeedback: null,
 
     toasts: [],
 
@@ -1396,6 +1408,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     resetRecipe() {
       get().mutateRecipe(() => createDefaultRecipe(), true);
       platform.haptic('medium');
+      get().triggerEffectFeedback('已重置全部调整');
       get().addToast('info', '已重置全部调整');
     },
 
@@ -1405,29 +1418,34 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     selectPreset(presetId) {
       platform.haptic('selection');
+      const photo = get().activePhoto;
       if (!presetId) {
         get().mutateRecipe((draft) => {
-          draft.preset = { id: null, name: null, intensity: 0, scope: 'color' };
+          syncPresetSlidersToRecipe(draft, null, 0, photo?.stats);
         }, true);
+        get().triggerEffectFeedback('已还原原图');
         return;
       }
       const preset = findPreset(presetId);
       if (!preset) return;
       get().mutateRecipe((draft) => {
         const same = draft.preset.id === preset.id;
-        draft.preset = {
-          id: preset.id,
-          name: preset.name,
-          intensity: same ? draft.preset.intensity : 80,
-          scope: 'color',
-        };
+        const targetIntensity = same ? draft.preset.intensity : 80;
+        syncPresetSlidersToRecipe(draft, preset, targetIntensity, photo?.stats);
       }, true);
+      get().triggerEffectFeedback(`已应用 · ${preset.name}`);
     },
 
     setPresetIntensity(intensity) {
       const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
+      const photo = get().activePhoto;
       get().mutateRecipe((draft) => {
-        draft.preset.intensity = clamped;
+        const preset = findPreset(draft.preset.id);
+        if (!preset) {
+          draft.preset.intensity = clamped;
+          return;
+        }
+        syncPresetSlidersToRecipe(draft, preset, clamped, photo?.stats);
       }, false);
     },
 
@@ -1438,6 +1456,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     setBeautyToolValue(tool, value) {
       get().mutateRecipe((draft) => {
         applyBeautyTool(draft, tool, value);
+        // If one-tap beauty overwrote untouched fields, clear stale preset beauty deltas for them
+        // so switching presets or reverting to 原图 preserves the one-tap beauty values cleanly.
+        if (!tool.field && draft.preset.appliedBeauty) {
+          const touched = new Set(draft.beautyAuto?.touched ?? []);
+          for (const field of Object.keys(BEAUTY_BUNDLE)) {
+            if (!touched.has(field)) {
+              delete draft.preset.appliedBeauty[field as PresetBeautyKey];
+            }
+          }
+        }
       }, false);
     },
 
@@ -1489,7 +1517,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }, true);
     },
 
-    async runAutoColor() {
+    async runAutoColor(opts = {}) {
       const photo = get().activePhoto;
       if (!photo) return;
       set({ aiTaskLoading: 'autoColor' });
@@ -1497,7 +1525,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         const blob = await getAnalysisBlob(photo.id);
         const res = await aiClient.runAutoColor(blob);
         if (get().activePhoto?.id !== photo.id) return;
+        const autoKeys: PresetNumericColorKey[] = [
+          'temp',
+          'tint',
+          'exposure',
+          'contrast',
+          'highlights',
+          'shadows',
+          'whites',
+          'blacks',
+          'vibrance',
+          'clarity',
+        ];
         get().mutateRecipe((draft) => {
+          if (opts.resetPreset) {
+            stripPresetColorFromRecipe(draft);
+            draft.preset = {
+              id: null,
+              name: null,
+              intensity: 0,
+              scope: 'all',
+            };
+          } else if (draft.preset.appliedColor) {
+            for (const k of autoKeys) {
+              delete draft.preset.appliedColor[k];
+            }
+          }
           const def = createDefaultColorSettings();
           draft.color.temp = Math.round(res.temp ?? def.temp);
           draft.color.tint = Math.round(res.tint ?? def.tint);
@@ -1507,9 +1560,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           draft.color.shadows = Math.round(res.shadows ?? def.shadows);
           draft.color.whites = Math.round(res.whites ?? def.whites);
           draft.color.blacks = Math.round(res.blacks ?? def.blacks);
+          draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
+          draft.color.clarity = Math.round(res.clarity ?? def.clarity);
         }, true);
         platform.haptic('success');
-        get().addToast('success', '已应用 AI 自动色彩优化');
+        const label = res.sceneLabel?.trim();
+        get().triggerEffectFeedback(label ? `AI 调色 · ${label}` : '已完成 AI 一键调色');
+        get().addToast('success', label ? `已应用 AI 一键调色 · ${label}` : '已应用 AI 自动色彩优化');
       } catch (err) {
         if (!isAbortError(err)) {
           get().addToast('error', err instanceof Error ? err.message : '自动调整失败');
@@ -1535,6 +1592,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           Object.assign(draft.bodyBg.background, extra);
         }
       }, true);
+      const modeLabels: Record<BackgroundMode, string> = {
+        original: '已还原原图背景',
+        solid: '已切换纯色背景',
+        preset: '已切换预设背景',
+        custom: '已应用自定义背景',
+      };
+      get().triggerEffectFeedback(modeLabels[mode] ?? '已更新背景');
     },
 
     setBackgroundParam(key, value, record = false) {
@@ -1667,6 +1731,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           draft.geometry.crop = rotateCropClockwise(draft.geometry.crop);
         }
       }, true);
+      get().triggerEffectFeedback('已旋转 90°');
     },
 
     flipHorizontal() {
@@ -1677,6 +1742,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           draft.geometry.crop = mirrorCropH(draft.geometry.crop);
         }
       }, true);
+      get().triggerEffectFeedback('已水平翻转');
     },
 
     resetCrop() {
@@ -1693,6 +1759,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         };
         draft.geometry = g;
       }, true);
+      get().triggerEffectFeedback('已重置裁剪');
     },
 
     // -----------------------------------------------------------------------
@@ -1739,6 +1806,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }, true);
         set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
         platform.haptic('success');
+        get().triggerEffectFeedback('AI 消除完成');
         get().addToast('success', '消除完成');
         return true;
       } catch (err) {
@@ -1757,6 +1825,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         draft.manual.inpaintResultUrl = null;
         draft.manual.inpaintMaskDataUrl = null;
       }, true);
+      get().triggerEffectFeedback('已清除消除结果');
     },
 
     // -----------------------------------------------------------------------
@@ -1777,6 +1846,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     setWebglContextLost(lost) {
       set({ webglContextLost: lost });
+    },
+
+    triggerEffectFeedback(label) {
+      set({ effectFeedback: { seq: ++effectFeedbackSeq, label } });
     },
 
     async analyzeCurrentPhoto(opts = {}) {

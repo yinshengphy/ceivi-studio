@@ -41,6 +41,7 @@ export const BeautyTab: React.FC = () => {
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const setBeautyToolValue = useEditorStore((s) => s.setBeautyToolValue);
   const toggleDeepRetouch = useEditorStore((s) => s.toggleDeepRetouch);
+  const triggerEffectFeedback = useEditorStore((s) => s.triggerEffectFeedback);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
   const addToast = useEditorStore((s) => s.addToast);
@@ -66,6 +67,7 @@ export const BeautyTab: React.FC = () => {
       beginTransaction();
       setBeautyToolValue(autoTool, DEFAULT_AUTO_AMOUNT);
       commitTransaction();
+      triggerEffectFeedback('已应用一键美颜');
     }
   };
 

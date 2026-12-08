@@ -504,27 +504,39 @@ describe('computeAdaptiveBase', () => {
 // ---------------------------------------------------------------------------
 
 describe('applyPresetToRecipe', () => {
-  it('is strictly colour-only: portrait, liquify, bodyBg, geometry, manual, ai are untouched', () => {
+  it('respects scope: color-only leaves portrait untouched, while scope=all applies curated beauty without touching non-preset sections', () => {
     const baseline = makeRichRecipe();
     const snapshot = deepClone(baseline);
     const stats = computeImageStats(makeGradientRgba(20, 220, [1.06, 1.0, 0.92]));
 
     for (const preset of BUILTIN_PRESETS) {
-      const result = applyPresetToRecipe(baseline, preset, 100, 'all', stats);
+      const colorOnly = applyPresetToRecipe(baseline, preset, 100, 'color', stats);
       // Original baseline must never be mutated
       expect(baseline).toEqual(snapshot);
-      // Non-color sections must remain byte-for-byte identical
-      expect(result.portrait).toEqual(snapshot.portrait);
-      expect(result.bodyBg).toEqual(snapshot.bodyBg);
-      expect(result.geometry).toEqual(snapshot.geometry);
-      expect(result.manual).toEqual(snapshot.manual);
-      expect(result.localMasks).toEqual(snapshot.localMasks);
-      expect(result.beautyAuto).toEqual(snapshot.beautyAuto);
-      expect(result.ai).toEqual(snapshot.ai);
+      // Color-only scope leaves portrait & all other non-color sections identical
+      expect(colorOnly.portrait).toEqual(snapshot.portrait);
+      expect(colorOnly.bodyBg).toEqual(snapshot.bodyBg);
+      expect(colorOnly.geometry).toEqual(snapshot.geometry);
+      expect(colorOnly.manual).toEqual(snapshot.manual);
+      expect(colorOnly.localMasks).toEqual(snapshot.localMasks);
+      expect(colorOnly.beautyAuto).toEqual(snapshot.beautyAuto);
+      expect(colorOnly.ai).toEqual(snapshot.ai);
+
+      // Full scope applies curated beauty offsets while keeping bodyBg/geometry/manual/ai intact
+      const fullResult = applyPresetToRecipe(baseline, preset, 100, 'all', stats);
+      expect(fullResult.bodyBg).toEqual(snapshot.bodyBg);
+      expect(fullResult.geometry).toEqual(snapshot.geometry);
+      expect(fullResult.manual).toEqual(snapshot.manual);
+      expect(fullResult.localMasks).toEqual(snapshot.localMasks);
+      expect(fullResult.beautyAuto).toEqual(snapshot.beautyAuto);
+      expect(fullResult.ai).toEqual(snapshot.ai);
+      if (preset.beauty && Object.keys(preset.beauty).length > 0) {
+        expect(fullResult.portrait.global).not.toEqual(snapshot.portrait.global);
+      }
       // Preset metadata recorded
-      expect(result.preset.id).toBe(preset.id);
-      expect(result.preset.name).toBe(preset.name);
-      expect(result.preset.intensity).toBe(100);
+      expect(fullResult.preset.id).toBe(preset.id);
+      expect(fullResult.preset.name).toBe(preset.name);
+      expect(fullResult.preset.intensity).toBe(100);
     }
   });
 
@@ -631,7 +643,7 @@ describe('applyPresetToRecipe', () => {
 describe('BUILTIN_PRESETS and shipped 33^3 LUT strips', () => {
   const VALID_CATEGORIES = new Set<PresetCategory>(['portrait', 'film', 'mood', 'bw']);
 
-  it('ships 16 unique presets covering all 4 contract categories', () => {
+  it('ships 16 unique presets covering all 4 contract categories with curated beauty profiles', () => {
     expect(BUILTIN_PRESETS).toHaveLength(16);
     expect(PRESET_CATEGORIES.map((c) => c.id)).toEqual(['portrait', 'film', 'mood', 'bw']);
 
@@ -643,7 +655,14 @@ describe('BUILTIN_PRESETS and shipped 33^3 LUT strips', () => {
       ids.add(preset.id);
       expect(VALID_CATEGORIES.has(preset.category)).toBe(true);
       counts[preset.category]++;
-      expect(preset.scope).toBe('color');
+      expect(preset.scope).toBe('all');
+      expect(preset.beauty).toBeDefined();
+      const beautyVals = Object.values(preset.beauty ?? {});
+      expect(beautyVals.length).toBeGreaterThan(0);
+      for (const v of beautyVals) {
+        expect(v).toBeGreaterThanOrEqual(0);
+        expect(v).toBeLessThanOrEqual(100);
+      }
       expect(preset.name.length).toBeGreaterThan(0);
       expect(preset.subtitle.length).toBeGreaterThan(0);
       expect(preset.previewGradient.length).toBeGreaterThan(0);

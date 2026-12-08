@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Loader2, Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
 import { Slider } from '../../ui';
 import {
@@ -14,8 +15,10 @@ import {
 export const PresetsTab: React.FC = () => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
+  const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const selectPreset = useEditorStore((s) => s.selectPreset);
   const setPresetIntensity = useEditorStore((s) => s.setPresetIntensity);
+  const runAutoColor = useEditorStore((s) => s.runAutoColor);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
 
@@ -104,24 +107,41 @@ export const PresetsTab: React.FC = () => {
 
   const selectedId = recipe.preset.id;
   const intensity = selectedId ? recipe.preset.intensity : 0;
+  const autoLoading = aiTaskLoading === 'autoColor';
 
   return (
     <div data-testid="presets-tab" className="w-full pt-1 pb-2 flex flex-col gap-1">
-      {/* Intensity slider */}
-      <div className="px-4">
-        <Slider
-          label="强度"
-          value={intensity}
-          min={0}
-          max={100}
-          defaultValue={80}
-          showInlineValue
-          disabled={!selectedId}
-          onChangeStart={beginTransaction}
-          onChange={setPresetIntensity}
-          onChangeEnd={commitTransaction}
-          testId="preset-intensity-slider"
-        />
+      {/* Intensity slider + AI one-tap tone action */}
+      <div className="px-4 flex items-center gap-2.5">
+        <div className="flex-1 min-w-0">
+          <Slider
+            label="强度"
+            value={intensity}
+            min={0}
+            max={100}
+            defaultValue={80}
+            showInlineValue
+            disabled={!selectedId}
+            onChangeStart={beginTransaction}
+            onChange={setPresetIntensity}
+            onChangeEnd={commitTransaction}
+            testId="preset-intensity-slider"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={autoLoading}
+          data-testid="preset-ai-tone-btn"
+          onClick={() => void runAutoColor({ resetPreset: true })}
+          className="shrink-0 inline-flex items-center gap-1.5 h-[34px] px-3 rounded-full bg-gradient-to-r from-[#FF8A65]/20 to-[#FFB199]/15 border border-[#FF8A65]/35 text-[#FFD5C6] text-[12px] font-medium active:scale-95 transition-transform disabled:opacity-55"
+        >
+          {autoLoading ? (
+            <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />
+          ) : (
+            <Sparkles className="w-3.5 h-3.5 text-[#FF8A65]" />
+          )}
+          <span>{autoLoading ? '调色中…' : 'AI 一键调色'}</span>
+        </button>
       </div>
 
       {/* Category tabs: 人像 / 胶片 / 氛围 / 黑白 */}
@@ -206,13 +226,21 @@ export const PresetsTab: React.FC = () => {
                     alt={preset.name}
                     className="w-full h-full object-cover"
                   />
-                ) : fallbackSrc ? (
-                  <img
-                    src={fallbackSrc}
-                    alt={preset.name}
-                    className="w-full h-full object-cover opacity-75"
-                  />
-                ) : null}
+                ) : (
+                  <>
+                    {fallbackSrc ? (
+                      <img
+                        src={fallbackSrc}
+                        alt={preset.name}
+                        className="w-full h-full object-cover opacity-70"
+                      />
+                    ) : null}
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/25 to-transparent ceivi-shimmer"
+                    />
+                  </>
+                )}
               </div>
               <span
                 className={`text-[12px] leading-tight truncate max-w-full ${

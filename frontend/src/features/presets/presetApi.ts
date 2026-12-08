@@ -101,3 +101,18 @@ export function getLutStripForStyle(styleId: string): string | null {
   const fn = mod.getLutStripForStyle as ((id: string) => string | null) | undefined;
   return typeof fn === 'function' ? fn(styleId) : null;
 }
+
+export function resolvePresetColorOffsets(
+  preset: PresetItem,
+  stats?: ImageStatsLike | null
+): Record<string, number> {
+  const fn = mod.resolvePresetOffsets as
+    | ((p: PresetItem, s?: ImageStatsLike | null) => Record<string, number>)
+    | undefined;
+  return typeof fn === 'function' ? fn(preset, stats ?? undefined) : {};
+}
+
+export function resolvePresetBeauty(preset: PresetItem): Record<string, number> {
+  const fn = mod.resolvePresetBeautyOffsets as ((p: PresetItem) => Record<string, number>) | undefined;
+  return typeof fn === 'function' ? fn(preset) : {};
+}

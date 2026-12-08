@@ -194,4 +194,149 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       await photoStore.delete(rec.id);
     }
   });
+
+  it('links presets directly to 调整 & 美颜 sliders without double-applying, and preserves manual tweaks (Option A)', () => {
+    const store = useEditorStore.getState();
+
+    // Select 奶油肌 (portrait-cream) -> default intensity 80
+    store.selectPreset('portrait-cream');
+    let recipe = useEditorStore.getState().history.present;
+    expect(recipe.preset.id).toBe('portrait-cream');
+    expect(recipe.preset.intensity).toBe(80);
+    expect(recipe.preset.appliedColor).toBeDefined();
+    expect(recipe.preset.appliedBeauty).toBeDefined();
+
+    // Both 调整 sliders and 美颜 sliders reflect the preset directly!
+    expect(recipe.color.exposure).toBeGreaterThan(0);
+    expect(recipe.color.lutId).toBe('cream');
+    expect(recipe.portrait.global.skin.neutralGray).toBeGreaterThan(0);
+    expect(recipe.portrait.global.skin.whiten).toBeGreaterThan(0);
+    expect(recipe.portrait.global.blemish.acne).toBeGreaterThan(0);
+    expect(useEditorStore.getState().effectFeedback?.label).toContain('奶油肌');
+
+    // composeRenderRecipe MUST NOT double-apply linked presets
+    const composed = composeRenderRecipe(recipe, null);
+    expect(composed).toBe(recipe);
+
+    // Scaling intensity down to 40 scales both color and beauty smoothly
+    const exp80 = recipe.color.exposure;
+    const whiten80 = recipe.portrait.global.skin.whiten;
+    store.setPresetIntensity(40);
+    recipe = useEditorStore.getState().history.present;
+    expect(recipe.color.exposure).toBeLessThan(exp80);
+    expect(recipe.portrait.global.skin.whiten).toBeLessThan(whiten80);
+    expect(recipe.portrait.global.skin.whiten).toBeGreaterThan(0);
+
+    // Option A: user manually tweaks 美白 (+15) and 曝光 (+0.4) on top of the preset
+    const baseWhiten = recipe.portrait.global.skin.whiten;
+    const baseExp = recipe.color.exposure;
+    store.setBeautyToolValue({ id: 'whiten', label: '美白', field: 'skin.whiten' }, baseWhiten + 15);
+    store.setColorField('exposure', Math.round((baseExp + 0.4) * 100) / 100, true);
+
+    // Switching to another preset (日系清新) preserves manual +15 whiten and +0.4 exposure
+    store.selectPreset('portrait-japanese');
+    const jpRecipe = useEditorStore.getState().history.present;
+    const jpAppliedWhiten = jpRecipe.preset.appliedBeauty?.['skin.whiten'] ?? 0;
+    const jpAppliedExp = jpRecipe.preset.appliedColor?.exposure ?? 0;
+    expect(jpRecipe.portrait.global.skin.whiten).toBe(15 + jpAppliedWhiten);
+    expect(jpRecipe.color.exposure).toBeCloseTo(0.4 + jpAppliedExp, 2);
+
+    // Reverting to 原图 removes ONLY preset offsets, keeping user's manual +15 whiten and +0.4 exposure!
+    store.selectPreset(null);
+    const origRecipe = useEditorStore.getState().history.present;
+    expect(origRecipe.preset.id).toBeNull();
+    expect(origRecipe.color.lutId).toBeNull();
+    expect(origRecipe.portrait.global.skin.whiten).toBe(15);
+    expect(origRecipe.color.exposure).toBeCloseTo(0.4, 2);
+    expect(origRecipe.portrait.global.skin.neutralGray).toBe(0);
+  });
+
+  it('AI 一键调色 with resetPreset clears preset color/LUT, writes 10 sliders + sceneLabel, and keeps beauty', async () => {
+    const autoColorSpy = vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
+      photoHash: 'h_ai_tone',
+      temp: -6,
+      tint: 3,
+      exposure: 0.35,
+      contrast: 12,
+      highlights: -18,
+      shadows: 24,
+      whites: 6,
+      blacks: -4,
+      vibrance: 14,
+      clarity: 8,
+      sceneLabel: '逆光人像补光',
+      timingMs: 14,
+    });
+
+    const rec = {
+      id: 'photo_ai_tone',
+      name: 'portrait.jpg',
+      width: 1000,
+      height: 1500,
+      proxyWidth: 1000,
+      proxyHeight: 1500,
+      mimeType: 'image/jpeg',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recipe: createDefaultRecipe(),
+    };
+    const fakeJpg = new Blob([new Uint8Array(64)], { type: 'image/jpeg' });
+    await photoStore.put(rec);
+    await photoStore.putBlob(rec.id, 'proxy', fakeJpg);
+
+    useEditorStore.setState({
+      route: 'editor',
+      activePhoto: {
+        id: rec.id,
+        name: rec.name,
+        width: 1000,
+        height: 1500,
+        proxyWidth: 1000,
+        proxyHeight: 1500,
+        mimeType: 'image/jpeg',
+        proxyUrl: 'blob:proxy',
+        thumbUrl: 'blob:thumb',
+        createdAt: 1000,
+        updatedAt: 1000,
+        stats: null,
+        aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+        mattingStatus: 'idle',
+        deepRetouchApplied: false,
+      },
+    });
+
+    const origBmp = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn().mockResolvedValue({
+      width: 800,
+      height: 1000,
+      close: vi.fn(),
+    });
+
+    try {
+      // First select a preset so both color+LUT and beauty are active
+      useEditorStore.getState().selectPreset('portrait-cream');
+      const creamWhiten = useEditorStore.getState().history.present.portrait.global.skin.whiten;
+      expect(creamWhiten).toBeGreaterThan(0);
+      expect(useEditorStore.getState().history.present.color.lutId).toBe('cream');
+
+      // Run AI 一键调色 from PresetsTab (resetPreset: true)
+      await useEditorStore.getState().runAutoColor({ resetPreset: true });
+      expect(autoColorSpy).toHaveBeenCalledTimes(1);
+
+      const next = useEditorStore.getState().history.present;
+      expect(next.preset.id).toBeNull();
+      expect(next.color.lutId).toBeNull();
+      expect(next.color.temp).toBe(-6);
+      expect(next.color.exposure).toBe(0.35);
+      expect(next.color.vibrance).toBe(14);
+      expect(next.color.clarity).toBe(8);
+      // Beauty settings remain preserved
+      expect(next.portrait.global.skin.whiten).toBe(creamWhiten);
+      expect(useEditorStore.getState().effectFeedback?.label).toContain('逆光人像补光');
+      expect(useEditorStore.getState().toasts.some((t) => t.message.includes('逆光人像补光'))).toBe(true);
+    } finally {
+      globalThis.createImageBitmap = origBmp;
+      await photoStore.delete(rec.id);
+    }
+  });
 });

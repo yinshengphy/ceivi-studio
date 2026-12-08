@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, Loader2, RefreshCw } from 'lucide-react';
+import { Columns2, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import { CeiviEngine } from '../../engine/CeiviEngine';
 import { outputSize } from '../../lib/geometry';
 import {
@@ -17,6 +17,13 @@ export interface CanvasStageProps {
   eraseOverlayRef: React.Ref<EraseOverlayHandle>;
 }
 
+const AI_TASK_LABELS: Record<string, string> = {
+  deepRetouch: 'RetouchFormer 深度祛瑕推理中…',
+  autoColor: 'AI 一键调色分析中…',
+  matting: 'AI 精细抠图中…',
+  inpaint: 'AI 智能消除重绘中…',
+};
+
 export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
@@ -25,6 +32,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const zoom = useEditorStore((s) => s.zoom);
   const pan = useEditorStore((s) => s.pan);
   const webglContextLost = useEditorStore((s) => s.webglContextLost);
+  const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
+  const effectFeedback = useEditorStore((s) => s.effectFeedback);
   const setComparingOriginal = useEditorStore((s) => s.setComparingOriginal);
   const setZoomPan = useEditorStore((s) => s.setZoomPan);
   const resetView = useEditorStore((s) => s.resetView);
@@ -36,6 +45,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const engineRef = useRef<CeiviEngine | null>(null);
   const [stageBox, setStageBox] = useState({ width: 360, height: 480 });
   const [engineError, setEngineError] = useState<string | null>(null);
+  const [imageLoading, setImageLoading] = useState(false);
+  const [enginePendingAssets, setEnginePendingAssets] = useState(false);
+  const [activeSweep, setActiveSweep] = useState<{ seq: number; label: string } | null>(null);
 
   // Gesture state refs (Pointer Events)
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -55,6 +67,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     () => composeRenderRecipe(recipe, activePhoto?.stats),
     [recipe, activePhoto?.stats]
   );
+
+  // Trigger a crisp 360ms luminous micro-sweep whenever a discrete effect is applied
+  useEffect(() => {
+    if (!effectFeedback) return;
+    setActiveSweep(effectFeedback);
+    const t = window.setTimeout(() => {
+      setActiveSweep((cur) => (cur?.seq === effectFeedback.seq ? null : cur));
+    }, 420);
+    return () => window.clearTimeout(t);
+  }, [effectFeedback]);
 
   // Measure stage box cleanly
   useEffect(() => {
@@ -82,6 +104,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         maxPreviewEdge: maxEdge,
         onContextLost: () => setWebglContextLost(true),
         onContextRestored: () => setWebglContextLost(false),
+        onPendingAssetsChange: (pending) => setEnginePendingAssets(pending),
       });
       engineRef.current = engine;
       setEngineError(null);
@@ -100,15 +123,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;
     let cancelled = false;
-    void engine.loadImage(activePhoto.proxyUrl).then(() => {
-      if (cancelled) return;
-      const st = useEditorStore.getState();
-      const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
-      engine.scheduleRender(composed, {
-        bypassEdits: st.comparingOriginal,
-        ignoreCrop: st.activeTab === 'crop',
+    setImageLoading(true);
+    void engine
+      .loadImage(activePhoto.proxyUrl)
+      .then(() => {
+        if (cancelled) return;
+        const st = useEditorStore.getState();
+        const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
+        engine.scheduleRender(composed, {
+          bypassEdits: st.comparingOriginal,
+          ignoreCrop: st.activeTab === 'crop',
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setImageLoading(false);
       });
-    });
     return () => {
       cancelled = true;
     };
@@ -271,6 +300,47 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   };
 
   const aiStatus = activePhoto?.aiAssets.status;
+  const mattingLoading = activePhoto?.mattingStatus === 'loading';
+
+  // Unified busy state covering every async effect pipeline
+  const busyInfo = useMemo(() => {
+    if (webglContextLost) {
+      return { label: '正在恢复画布渲染…', scan: true, pct: null as number | null };
+    }
+    if (imageLoading) {
+      return { label: '正在加载照片…', scan: true, pct: null as number | null };
+    }
+    if (aiTaskLoading) {
+      return {
+        label: AI_TASK_LABELS[aiTaskLoading] ?? 'AI 效果处理中…',
+        scan: true,
+        pct: aiTaskLoading === 'deepRetouch' ? (activePhoto?.aiAssets.progressPct ?? null) : null,
+      };
+    }
+    if (mattingLoading) {
+      return { label: 'AI 精细抠图中…', scan: true, pct: null as number | null };
+    }
+    if (aiStatus === 'analyzing') {
+      return {
+        label: activePhoto?.aiAssets.progressLabel || '人像解析中…',
+        scan: true,
+        pct: activePhoto?.aiAssets.progressPct ?? null,
+      };
+    }
+    if (enginePendingAssets) {
+      return { label: '正在应用效果…', scan: true, pct: null as number | null };
+    }
+    return null;
+  }, [
+    webglContextLost,
+    imageLoading,
+    aiTaskLoading,
+    mattingLoading,
+    aiStatus,
+    enginePendingAssets,
+    activePhoto?.aiAssets.progressLabel,
+    activePhoto?.aiAssets.progressPct,
+  ]);
 
   return (
     <div
@@ -292,18 +362,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
           >
             原图对比
           </span>
-        ) : webglContextLost ? (
-          <span className="px-3 py-1 rounded-full bg-black/75 border border-[#FF8A65]/40 text-[12px] text-[#FFD5C6] flex items-center gap-1.5">
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            正在恢复画布渲染…
-          </span>
-        ) : aiStatus === 'analyzing' ? (
+        ) : busyInfo ? (
           <span
-            data-testid="portrait-analyzing-pill"
-            className="px-3 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/10 text-[12px] text-[#D6DAE3] flex items-center gap-1.5"
+            data-testid={aiStatus === 'analyzing' ? 'portrait-analyzing-pill' : 'canvas-effect-loading-pill'}
+            className="px-3 py-1 rounded-full bg-black/70 backdrop-blur-md border border-[#FF8A65]/30 text-[12px] text-[#F4F5F7] flex items-center gap-1.5 shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
           >
-            <Loader2 className="w-3 h-3 text-[#FF8A65] animate-spin" />
-            <span>{activePhoto?.aiAssets.progressLabel || '人像解析中…'}</span>
+            <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />
+            <span>{busyInfo.label}</span>
+            {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
+              <span className="text-[11px] text-[#FF8A65] tabular-nums">{Math.round(busyInfo.pct)}%</span>
+            )}
+          </span>
+        ) : activeSweep ? (
+          <span
+            key={activeSweep.seq}
+            data-testid="canvas-effect-applied-pill"
+            className="px-3 py-1 rounded-full bg-black/65 backdrop-blur-md border border-white/12 text-[12px] text-[#FFD5C6] flex items-center gap-1.5"
+          >
+            <Sparkles className="w-3 h-3 text-[#FF8A65]" />
+            <span>{activeSweep.label}</span>
           </span>
         ) : aiStatus === 'error' ? (
           <button
@@ -341,6 +418,39 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             data-testid="editor-webgl-canvas"
             className="block w-full h-full touch-none"
           />
+
+          {/* Studio scan-beam loading animation during any AI / async effect processing */}
+          {busyInfo && !comparingOriginal && (
+            <div
+              data-testid="canvas-loading-overlay"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-black/15"
+            >
+              <div className="absolute inset-x-0 h-[42%] bg-gradient-to-b from-transparent via-[#FF8A65]/28 to-transparent ceivi-scan-beam">
+                <div className="absolute inset-x-0 top-1/2 h-[2px] bg-gradient-to-r from-transparent via-[#FFD5C6]/85 to-transparent shadow-[0_0_16px_rgba(255,138,101,0.8)]" />
+              </div>
+              {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
+                <div className="absolute inset-x-4 bottom-3 h-[3px] rounded-full bg-white/15 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[#FF8A65] transition-[width] duration-300"
+                    style={{ width: `${Math.max(4, Math.min(100, busyInfo.pct))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Crisp luminous micro-sweep feedback for instant effects (presets, one-tap beauty, bg switch) */}
+          {activeSweep && !busyInfo && !comparingOriginal && (
+            <div
+              key={activeSweep.seq}
+              data-testid="canvas-effect-sweep"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
+            >
+              <div className="absolute inset-y-0 w-[45%] bg-gradient-to-r from-transparent via-white/25 to-transparent ceivi-effect-sweep" />
+            </div>
+          )}
 
           {activeTab === 'crop' && <CropStageOverlay />}
 

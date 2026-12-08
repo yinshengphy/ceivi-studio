@@ -356,6 +356,11 @@ export interface EditRecipe {
     name: string | null;
     intensity: number; // 0 ~ 100
     scope: PresetScope;
+    /** Exact deltas currently applied into recipe.color / recipe.portrait.global by the active preset. */
+    appliedColor?: Partial<Record<PresetNumericColorKey, number>>;
+    appliedHsl?: Partial<Record<HslColor, Partial<HslChannelVal>>>;
+    appliedBeauty?: PresetBeautyOffsets;
+    appliedBw?: boolean;
   };
   geometry: GeometrySettings;
   color: ColorSettings;
@@ -408,6 +413,21 @@ export type PresetNumericColorKey =
   | 'grain'
   | 'vignette';
 
+/** Portrait beauty fields that a preset can link directly into 美颜 tab sliders (0 ~ 100). */
+export type PresetBeautyKey =
+  | 'skin.neutralGray'
+  | 'skin.smooth'
+  | 'skin.whiten'
+  | 'blemish.acne'
+  | 'blemish.darkCircles'
+  | 'blemish.nasolabial'
+  | 'eyesTeeth.eyeBright'
+  | 'eyesTeeth.teethWhiten'
+  | 'liquify.slimFace'
+  | 'liquify.bigEyes';
+
+export type PresetBeautyOffsets = Partial<Record<PresetBeautyKey, number>>;
+
 /** Relative color offsets stored by a preset (never absolute values). */
 export type PresetColorOffsets = Partial<Record<PresetNumericColorKey, number>> & {
   /** Relative 8-color HSL deltas (-100 ~ 100). */
@@ -432,7 +452,7 @@ export interface PresetItem {
   /** One-line description (UI subtitle). */
   subtitle: string;
   category: PresetCategory;
-  /** Presets are color-only: always `'color'`. Kept for store/UI compatibility. */
+  /** `'all'` when preset includes linked color + beauty adjustments, or `'color'` for color-only. */
   scope: PresetScope;
   tags: string[];
   badge?: string;
@@ -442,8 +462,10 @@ export interface PresetItem {
   lutStyleId?: string;
   /** LUT strength (0 ~ 100) at preset intensity 100. */
   lutIntensity?: number;
-  /** Relative color offsets (scaled by intensity). */
+  /** Relative color offsets (scaled by intensity and synced to 调整 tab sliders). */
   color: PresetColorOffsets;
+  /** Curated portrait beauty offsets (scaled by intensity and synced to 美颜 tab sliders). */
+  beauty?: PresetBeautyOffsets;
   /** Adaptive-base weights; defaults to full (1/1/1) when omitted. */
   adaptive?: Partial<PresetAdaptiveWeights>;
 }
@@ -578,6 +600,9 @@ export interface AutoColorResponse {
   shadows: number;
   whites: number;
   blacks: number;
+  vibrance?: number;
+  clarity?: number;
+  sceneLabel?: string;
   timingMs: number;
 }
 

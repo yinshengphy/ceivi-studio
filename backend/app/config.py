@@ -177,6 +177,7 @@ MODEL_SPECS = {
         "license": "Apache-2.0",
         "engine": "onnxruntime",
         "resident": False,
+        "resident_on_cuda": True,
         "fixed_shape": True,
         "fp16_safe": False,
         "estimated_vram_mb": 320,
@@ -189,6 +190,7 @@ MODEL_SPECS = {
         "license": "Apache-2.0",
         "engine": "onnxruntime",
         "resident": False,
+        "resident_on_cuda": True,
         "fixed_shape": True,
         "fp16_safe": False,
         "estimated_vram_mb": 580,
@@ -213,12 +215,12 @@ MODEL_SPECS = {
         "license": "Apache-2.0",
         "engine": "onnxruntime",
         "resident": True,
-        "resident_on_cuda": False,
+        "resident_on_cuda": True,
         "fixed_shape": False,  # dynamic aspect-matched 512px dimensions
         "fp16_safe": False,
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "MODNet Portrait Matting (selected strictly on constrained <4GB RAM CPU)",
+        "description": "MODNet Portrait Matting (lightweight 220MB CUDA/CPU portrait alpha matting)",
     },
     # OPTIONAL model (never in required_model_names_for_device): absent weight => feature reported
     # unavailable in /api/health (`features.deepRetouch=false`) without degrading strict mode.

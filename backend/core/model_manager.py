@@ -26,7 +26,9 @@ from core.device import (
     DEVICE_INFO,
     DeviceInfo,
     create_ort_session_options,
+    cuda_free_memory_mib,
     get_ort_providers_and_options,
+    required_model_names_for_device,
     retouchformer_cuda_limit_mib,
 )
 from core.env import ceivi_env_float, ceivi_env_int, ceivi_env_str
@@ -273,8 +275,23 @@ class ModelManager:
             )
             return None
 
+    def resident_all_enabled(self) -> bool:
+        return ceivi_env_str("RESIDENT_ALL", "0").strip().lower() in ("1", "true", "yes", "on")
+
+    def is_loaded(self, name: str) -> bool:
+        return name in self._instances
+
     def is_resident(self, name: str) -> bool:
         spec = MODEL_SPECS[name]
+        # Never treat an inactive matting engine as resident (e.g. skip BiRefNet when MODNet is selected).
+        if name in ("birefnet_matting", "ben2_matting", "birefnet_lite_matting", "modnet_portrait_matting"):
+            if name not in required_model_names_for_device(self.device_info):
+                return False
+        if self.device_info.device == "cuda" and self.resident_all_enabled():
+            if name == "retouchformer":
+                return True
+            if name == "lama_inpaint":
+                return self.device_info.vram_total_mb >= 9000 or self.device_info.vram_limit_mb >= 7000
         if self.device_info.device == "cuda" and "resident_on_cuda" in spec:
             return bool(spec["resident_on_cuda"])
         return bool(spec.get("resident", False))
@@ -335,7 +352,9 @@ class ModelManager:
             return self._evict_cuda_models_locked(exclude=exclude)
 
     def unload_idle_heavy_models(self) -> List[str]:
-        """Evict non-resident heavy models idle longer than CEIVI_HEAVY_IDLE_SEC (non-blocking)."""
+        """Evict non-resident heavy models idle longer than CEIVI_HEAVY_IDLE_SEC (0 disables idle eviction)."""
+        if self._idle_unload_sec <= 0:
+            return []
         now = time.time()
         evicted: List[str] = []
         for name in list(self._instances.keys()):
@@ -347,18 +366,28 @@ class ModelManager:
         return evicted
 
     def maybe_release_heavy(self, name: str) -> None:
-        """Release heavy non-resident model right after inference when running on CPU-first pods.
+        """Release heavy non-resident model after inference only when memory headroom requires it.
 
-        Specs with ``release_after_use`` (e.g. the optional ~2GB-VRAM RetouchFormer on a 6GB GPU shared
-        with other processes) are always released, unless ``CEIVI_KEEP_HEAVY_LOADED=1``.
+        When ``CEIVI_RESIDENT_ALL=1`` or ``CEIVI_KEEP_HEAVY_LOADED=1``, heavy models stay warm in VRAM.
+        On CUDA in default mode, specs with ``release_after_use`` (e.g. RetouchFormer) also stay warm
+        if ``cuda_free_memory_mib()`` still reports >= 1000 MiB headroom after inference, releasing only
+        when VRAM headroom is tight.
         """
         if name not in MODEL_SPECS or self.is_resident(name):
             return
-        spec = MODEL_SPECS[name]
-        force = bool(spec.get("release_after_use", False)) and ceivi_env_str(
+        keep_heavy = self.resident_all_enabled() or ceivi_env_str(
             "KEEP_HEAVY_LOADED", "0"
-        ).strip().lower() not in ("1", "true", "yes", "on")
-        if not self.device_info.unload_heavy_after_use and not force:
+        ).strip().lower() in ("1", "true", "yes", "on")
+        if keep_heavy:
+            return
+        spec = MODEL_SPECS[name]
+        if self.device_info.device == "cuda" and spec.get("release_after_use", False):
+            free_mib = cuda_free_memory_mib()
+            if free_mib is not None and free_mib >= 1000:
+                return
+            self.unload_model(name)
+            return
+        if not self.device_info.unload_heavy_after_use and not spec.get("release_after_use", False):
             return
         self.unload_model(name)
 
@@ -386,11 +415,51 @@ class ModelManager:
         finally:
             lock.release()
 
+    def _warmup_onnx_session(self, name: str, sess: Any) -> None:
+        """Run a single lightweight dummy forward pass to prime cuDNN/ORT kernels at startup."""
+        try:
+            import numpy as np
+
+            dtype_map = {
+                "tensor(float)": np.float32,
+                "tensor(float16)": np.float16,
+                "tensor(uint8)": np.uint8,
+                "tensor(int64)": np.int64,
+                "tensor(int32)": np.int32,
+            }
+            feeds: Dict[str, Any] = {}
+            for inp in sess.get_inputs():
+                dt = dtype_map.get(getattr(inp, "type", ""), np.float32)
+                shape = []
+                for idx, dim in enumerate(inp.shape):
+                    if isinstance(dim, int) and dim > 0:
+                        shape.append(dim)
+                    elif idx == 0:
+                        shape.append(1)
+                    else:
+                        shape.append(512 if name == "modnet_portrait_matting" else 256)
+                arr = np.zeros(tuple(shape), dtype=dt)
+                if dt == np.uint8 and "mask" in inp.name.lower():
+                    arr.fill(255)
+                feeds[inp.name] = arr
+            with self.lock_for(name):
+                sess.run(None, feeds)
+            logger.info("Warmed up ONNX session %s (%s)", name, self._providers_used.get(name, "unknown"))
+        except Exception as exc:
+            logger.debug("ONNX dummy warmup skipped for %s: %s", name, exc)
+
     def warmup_resident_models(self) -> None:
-        """Preload resident lightweight models & run tiny JIT warmup so first user call is fast."""
+        """Preload active resident models & run tiny JIT/cuDNN warmup so first user call has 0 cold-start."""
+        active_required = set(required_model_names_for_device(self.device_info))
+        warm_names: List[str] = []
         for name in MODEL_SPECS:
-            if self.is_resident(name):
-                self.get_model(name)
+            if not self.is_resident(name):
+                continue
+            if name in active_required or (
+                name == "retouchformer" and self.optional_model_status("retouchformer")["available"]
+            ):
+                if self.get_model(name) is not None:
+                    warm_names.append(name)
 
         # Tiny 128x128 dummy pass warms XNNPACK/TFLite kernels once at startup
         try:
@@ -406,7 +475,13 @@ class ModelManager:
                 with self.lock_for("mediapipe_selfie_multiclass"):
                     self._instances["mediapipe_selfie_multiclass"].segment(mp_img)
         except Exception as exc:
-            logger.debug("Warmup inference skipped: %s", exc)
+            logger.debug("MediaPipe warmup inference skipped: %s", exc)
+
+        # Warm ONNX CUDA sessions once at startup so cuDNN algorithm search happens before user traffic
+        if self.device_info.device == "cuda":
+            for name in warm_names:
+                if MODEL_SPECS[name]["engine"] == "onnxruntime" and name in self._instances:
+                    self._warmup_onnx_session(name, self._instances[name])
 
     def get_model(self, name: str) -> Optional[Any]:
         """Return loaded model instance or None if unavailable."""
@@ -427,10 +502,12 @@ class ModelManager:
             if path is None:
                 return None
 
+            incoming_mb = int(spec.get("estimated_vram_mb", 0))
             if self.device_info.device == "cuda" and spec.get("exclusive_cuda", False):
-                self._evict_cuda_models_locked(exclude=(name,))
+                free_mib = cuda_free_memory_mib()
+                if free_mib is None or free_mib < incoming_mb:
+                    self._evict_cuda_models_locked(exclude=(name,))
             else:
-                incoming_mb = int(spec.get("estimated_vram_mb", 0))
                 self._evict_non_resident_if_needed(incoming_mb)
 
             try:

@@ -63,6 +63,8 @@ export interface EngineOptions {
   onContextLost?: () => void;
   /** Optional callback invoked after the WebGL2 context and textures are restored */
   onContextRestored?: () => void;
+  /** Optional callback invoked when async texture/LUT/mask loading state toggles */
+  onPendingAssetsChange?: (pending: boolean) => void;
 }
 
 export interface EngineCapabilities {
@@ -203,6 +205,7 @@ export class CeiviEngine {
   private onRender?: (canvas: HTMLCanvasElement) => void;
   private onContextLost?: () => void;
   private onContextRestored?: () => void;
+  private onPendingAssetsChange?: (pending: boolean) => void;
   private disposed = false;
   private contextLost = false;
 
@@ -365,6 +368,7 @@ export class CeiviEngine {
     this.onRender = options.onRender;
     this.onContextLost = options.onContextLost;
     this.onContextRestored = options.onContextRestored;
+    this.onPendingAssetsChange = options.onPendingAssetsChange;
 
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -1936,9 +1940,16 @@ export class CeiviEngine {
   }
 
   private trackTask(p: Promise<unknown>): void {
+    const wasEmpty = this.pendingTasks.size === 0;
     this.pendingTasks.add(p);
+    if (wasEmpty && !this.disposed) {
+      this.onPendingAssetsChange?.(true);
+    }
     p.finally(() => {
       this.pendingTasks.delete(p);
+      if (this.pendingTasks.size === 0 && !this.disposed) {
+        this.onPendingAssetsChange?.(false);
+      }
     });
   }
 

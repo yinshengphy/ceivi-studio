@@ -592,7 +592,7 @@ def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stub
     assert set(evicted) == {"easyportrait_face_parsing", "abpn_retouch_generator"}
     assert set(mgr._instances.keys()) == {"mediapipe_face_landmarker", "retouchformer"}
 
-    # Pipeline pre-flight unloads other CUDA models BEFORE reading free VRAM
+    # Pipeline pre-flight checks free VRAM first and ONLY evicts other CUDA models when free VRAM is tight
     order: List[str] = []
     monkeypatch.setattr(main_mod, "DEVICE_INFO", cuda_info)
     monkeypatch.setattr(
@@ -605,9 +605,51 @@ def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stub
     raw = _png_bytes(80, 64)
     ph = main_mod._portrait_hash(raw, 0.6) + "_low_vram"
     payload = main_mod._run_portrait_analysis_pipeline(raw, ph, deep_strength=0.6)
-    assert order == ["unload", "free"]
+    assert order == ["free", "unload", "free"]
     assert payload["deepRetouch"]["applied"] is False
     assert "显存不足" in payload["deepRetouch"]["reason"]
+
+    # When free VRAM is already ample (>= min_free_mib), core CUDA models are NOT evicted
+    order.clear()
+    monkeypatch.setattr(main_mod, "cuda_free_memory_mib", lambda: order.append("free") or 3400)
+    monkeypatch.setattr(
+        main_mod,
+        "generate_deep_retouch_delta",
+        lambda base_rgb, masks, faces, strength=0.6: rs.DeepRetouchResult(
+            rgb=base_rgb.copy(),
+            imperfection_mask=np.zeros(base_rgb.shape[:2], np.float32),
+            applied_gate=np.zeros(base_rgb.shape[:2], np.float32),
+            faces_processed=1,
+            timing_ms=1.0,
+        ),
+    )
+    ph2 = main_mod._portrait_hash(raw, 0.6) + "_ample_vram"
+    payload2 = main_mod._run_portrait_analysis_pipeline(raw, ph2, deep_strength=0.6)
+    assert order == ["free"]
+    assert payload2["deepRetouch"]["applied"] is True
+
+    # Core-6 CUDA residency: active matting engine (modnet) is resident, unused birefnet is NOT;
+    # CEIVI_RESIDENT_ALL=1 also marks retouchformer resident.
+    monkeypatch.delenv("CEIVI_RESIDENT_ALL", raising=False)
+    assert mgr.is_resident("modnet_portrait_matting") is True
+    assert mgr.is_resident("birefnet_matting") is False
+    assert mgr.is_resident("abpn_local_detection") is True
+    assert mgr.is_resident("abpn_local_inpainting") is True
+    assert mgr.is_resident("retouchformer") is False
+    monkeypatch.setenv("CEIVI_RESIDENT_ALL", "1")
+    assert mgr.is_resident("retouchformer") is True
+
+
+def test_upgraded_auto_color_returns_10_sliders_and_scene_label():
+    from app.algorithms.color_ai import compute_auto_color
+
+    # Simulated slightly green-cast outdoor portrait with bright background
+    img = np.full((120, 160, 3), [130, 148, 122], dtype=np.uint8)
+    img[30:80, 55:105] = [195, 160, 142]  # skin patch
+    res = compute_auto_color(img)
+    for key in ("temp", "tint", "exposure", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance", "clarity"):
+        assert key in res and isinstance(res[key], (int, float))
+    assert isinstance(res.get("sceneLabel"), str) and len(str(res["sceneLabel"])) > 0
 
 
 def test_cuda_fp16_sibling_selection_and_sha_verification(monkeypatch, tmp_path):

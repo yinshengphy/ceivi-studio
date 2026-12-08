@@ -17,7 +17,10 @@ import {
   deepClone,
   type ColorSettings,
   type EditRecipe,
+  type PortraitSettings,
   type PresetAdaptiveWeights,
+  type PresetBeautyKey,
+  type PresetBeautyOffsets,
   type PresetItem,
   type PresetNumericColorKey,
   type PresetScope,
@@ -69,7 +72,7 @@ function roundFor(key: PresetNumericColorKey, v: number): number {
 }
 
 /**
- * Relative offsets a preset contributes at full intensity for the given image stats
+ * Relative color offsets a preset contributes at full intensity for the given image stats
  * (adaptive base weighted by `preset.adaptive` + the preset's own offsets).
  */
 export function resolvePresetOffsets(
@@ -94,6 +97,18 @@ export function resolvePresetOffsets(
     }
   }
   return offsets;
+}
+
+/** Relative portrait beauty offsets a preset contributes at full intensity. */
+export function resolvePresetBeautyOffsets(preset: PresetItem): PresetBeautyOffsets {
+  const out: PresetBeautyOffsets = {};
+  if (!preset.beauty) return out;
+  for (const [k, v] of Object.entries(preset.beauty) as Array<[PresetBeautyKey, number | undefined]>) {
+    if (typeof v === 'number' && Number.isFinite(v) && v !== 0) {
+      out[k] = clamp(v, 0, 100);
+    }
+  }
+  return out;
 }
 
 /** Applies the preset to a copy of `base` colour settings. */
@@ -141,10 +156,31 @@ export function applyPresetToColor(
   return next;
 }
 
+/** Applies a preset's curated beauty offsets to a copy of `base` portrait settings. */
+export function applyPresetToPortrait(
+  base: PortraitSettings,
+  preset: PresetItem,
+  intensity = 100,
+): PortraitSettings {
+  const t = clamp(Number.isFinite(intensity) ? intensity : 100, 0, 100) / 100;
+  const next = deepClone(base);
+  if (t <= 0) return next;
+  const offsets = resolvePresetBeautyOffsets(preset);
+  for (const [field, delta] of Object.entries(offsets) as Array<[PresetBeautyKey, number | undefined]>) {
+    if (!delta) continue;
+    const [group, key] = field.split('.') as [keyof PortraitSettings, string];
+    const bucket = next[group] as unknown as Record<string, number>;
+    const cur = Number(bucket[key] ?? 0);
+    bucket[key] = Math.round(clamp(cur + delta * t, 0, 100));
+  }
+  return next;
+}
+
 /**
  * Apply `preset` to the pre-preset baseline `currentRecipe` with intensity 0..100.
- * Only `recipe.color` (incl. LUT) and `recipe.preset` metadata change.
- * `scope` other than `'all'` / `'color'` leaves the colour untouched (presets are colour-only).
+ * - `scope === 'color'`: updates `recipe.color` (incl. LUT) only (leaves portrait untouched).
+ * - `scope === 'portrait'`: updates `recipe.portrait.global` beauty fields only.
+ * - `scope === 'all'`: updates both `recipe.color` and `recipe.portrait.global`.
  * `stats` (from `computeImageStats` on the proxy thumbnail) enables the adaptive base.
  */
 export function applyPresetToRecipe(
@@ -156,9 +192,12 @@ export function applyPresetToRecipe(
 ): EditRecipe {
   const next = deepClone(currentRecipe);
   const clamped = clamp(Number.isFinite(intensity) ? intensity : 100, 0, 100);
-  const requestedScope: PresetScope = scope ?? 'color';
+  const requestedScope: PresetScope = scope ?? preset.scope ?? 'all';
   if (requestedScope === 'all' || requestedScope === 'color') {
     next.color = applyPresetToColor(currentRecipe.color, preset, clamped, stats);
+  }
+  if (requestedScope === 'all' || requestedScope === 'portrait') {
+    next.portrait.global = applyPresetToPortrait(currentRecipe.portrait.global, preset, clamped);
   }
   next.preset = {
     id: preset.id,

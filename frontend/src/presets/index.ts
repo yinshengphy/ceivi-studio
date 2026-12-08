@@ -17,7 +17,9 @@ export {
 export {
   DEFAULT_ADAPTIVE_WEIGHTS,
   applyPresetToColor,
+  applyPresetToPortrait,
   applyPresetToRecipe,
+  resolvePresetBeautyOffsets,
   resolvePresetOffsets,
 } from './presetEngine';
 

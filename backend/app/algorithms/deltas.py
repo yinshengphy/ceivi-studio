@@ -440,14 +440,17 @@ def generate_clean_bg_plate(
     )
     hole_full = cv2.dilate(fg_bin, kernel)
 
-    # Primary neural path: LaMa ONNX (Fourier convolution reconstructs straight lines & tiles!)
-    from app.algorithms.inpaint import _try_lama_inpaint
+    # Primary neural path: LaMa ONNX (Fourier convolution reconstructs straight lines & tiles!),
+    # falling back to MI-GAN ONNX if LaMa is absent.
+    from app.algorithms.inpaint import _try_lama_inpaint, _try_migan_inpaint
 
-    lama_pred = _try_lama_inpaint(rgb, hole_full)
-    if lama_pred is not None:
+    neural_pred = _try_lama_inpaint(rgb, hole_full)
+    if neural_pred is None:
+        neural_pred = _try_migan_inpaint(rgb, hole_full)
+    if neural_pred is not None:
         alpha = feather_mask(hole_full.astype(np.float32) / 255.0, max(3, dilate_px // 3))
         alpha3 = alpha[:, :, None]
-        plate = rgb.astype(np.float32) * (1.0 - alpha3) + lama_pred.astype(np.float32) * alpha3
+        plate = rgb.astype(np.float32) * (1.0 - alpha3) + neural_pred.astype(np.float32) * alpha3
         return np.clip(plate, 0, 255).astype(np.uint8)
 
     # Fast CPU fallback when LaMa ONNX is absent

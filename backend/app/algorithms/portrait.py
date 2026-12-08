@@ -364,11 +364,11 @@ def _detect_faces_haar(rgb: np.ndarray) -> List[Tuple[float, float, float, float
     return boxes
 
 
-def detect_faces_and_pose(
+def detect_faces_and_poses(
     rgb: np.ndarray,
     hair_mask: Optional[np.ndarray] = None,
-) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Run MediaPipe FaceLandmarker (multi-face 478 pts) + PoseLandmarker (33 pts)."""
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Run MediaPipe FaceLandmarker (multi-face 478 pts) + RTMW-x 133-pt / MediaPipe multi-person pose."""
     import mediapipe as mp
 
     h, w = rgb.shape[:2]
@@ -462,28 +462,47 @@ def detect_faces_and_pose(
             }
         )
 
-    # Pose detection (33 body landmarks)
-    pose_dict: Optional[Dict[str, Any]] = None
-    pose_model = model_manager.get_model("mediapipe_pose_landmarker")
-    if pose_model is not None:
-        try:
-            with model_manager.lock_for("mediapipe_pose_landmarker"):
-                pres = pose_model.detect(mp_img)
-            if pres.pose_landmarks:
-                plm = pres.pose_landmarks[0]
-                pose_dict = {
-                    "landmarks": [
-                        [
-                            round(float(np.clip(p.x, 0.0, 1.0)), 5),
-                            round(float(np.clip(p.y, 0.0, 1.0)), 5),
-                            round(float(np.clip(getattr(p, "visibility", 0.8), 0.0, 1.0)), 4),
-                        ]
-                        for p in plm
-                    ]
-                }
-        except Exception as exc:
-            logger.warning("MediaPipe PoseLandmarker error: %s", exc)
+    # Pose detection: try OpenMMLab YOLOX-m + RTMW-x 133-pt multi-person pose first (CUDA default / opt-in CPU)
+    from app.algorithms.pose_rtmw import estimate_wholebody_poses_rtmw
 
+    pose_dict, all_poses = estimate_wholebody_poses_rtmw(rgb)
+
+    # Fallback: MediaPipe PoseLandmarker Lite (33 body landmarks, up to 2 persons)
+    if pose_dict is None:
+        pose_model = model_manager.get_model("mediapipe_pose_landmarker")
+        if pose_model is not None:
+            try:
+                with model_manager.lock_for("mediapipe_pose_landmarker"):
+                    pres = pose_model.detect(mp_img)
+                if pres.pose_landmarks:
+                    all_poses = []
+                    for plm in pres.pose_landmarks:
+                        all_poses.append(
+                            {
+                                "landmarks": [
+                                    [
+                                        round(float(np.clip(p.x, 0.0, 1.0)), 5),
+                                        round(float(np.clip(p.y, 0.0, 1.0)), 5),
+                                        round(float(np.clip(getattr(p, "visibility", 0.8), 0.0, 1.0)), 4),
+                                    ]
+                                    for p in plm
+                                ],
+                                "engine": "mediapipe_pose_lite",
+                            }
+                        )
+                    pose_dict = all_poses[0]
+            except Exception as exc:
+                logger.warning("MediaPipe PoseLandmarker error: %s", exc)
+
+    return faces, pose_dict, all_poses
+
+
+def detect_faces_and_pose(
+    rgb: np.ndarray,
+    hair_mask: Optional[np.ndarray] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Backward-compatible wrapper returning (faces, primary_pose)."""
+    faces, pose_dict, _ = detect_faces_and_poses(rgb, hair_mask=hair_mask)
     return faces, pose_dict
 
 
@@ -604,9 +623,9 @@ def build_semantic_masks(
         ma = modnet_alpha
         if ma.shape[:2] != (h, w):
             ma = cv2.resize(ma, (w, h), interpolation=cv2.INTER_LINEAR)
-        if alpha_source in ("birefnet_lite", "modnet_earguard"):
-            # Both BiRefNet-Lite 1024px and ear-guarded MODNet are already fused & edge-snapped;
-            # trust them directly without re-blurring edges with coarse 256px MediaPipe segmentation.
+        if alpha_source in ("ben2", "birefnet_matting", "birefnet_lite", "modnet_earguard"):
+            # High-res 1024px matting models (BEN2 / BiRefNet-Matting / BiRefNet-Lite) and ear-guarded MODNet
+            # are already edge-snapped; trust them directly without re-blurring via coarse 256px MediaPipe.
             person = np.clip(ma, 0.0, 1.0)
         else:
             edge_zone = np.clip(
@@ -737,15 +756,56 @@ def build_semantic_masks(
         nasolabial = feather_mask(nasolabial, f_med)
         forehead = feather_mask(forehead, f_med)
 
+    # v2.8.0 Neural 512x512 EasyPortrait Face Parsing fusion (pixel-exact skin/eyes/brows/lips/teeth)
+    from app.algorithms.face_parsing import run_easyportrait_face_parsing
+
+    ep_masks = run_easyportrait_face_parsing(rgb, faces)
+    if ep_masks is not None:
+        ep_skin = ep_masks["skin"]
+        ep_eyes = ep_masks["eyes"]
+        ep_brows = ep_masks["eyebrows"]
+        ep_lips = ep_masks["lips"]
+        ep_teeth = ep_masks["teeth"]
+
+        # Blend pixel-exact neural parsing with 478-landmark geometric anchors so occlusions (bangs/glasses)
+        # and exact lash/lip/tooth edges are respected with sub-pixel smoothness.
+        if faces:
+            eyes = np.clip(0.70 * ep_eyes + 0.30 * eyes, 0.0, 1.0)
+            eyebrows = np.clip(0.72 * ep_brows + 0.28 * eyebrows, 0.0, 1.0)
+            lips = np.clip(0.75 * ep_lips + 0.25 * lips, 0.0, 1.0)
+            teeth = np.clip(0.80 * ep_teeth + 0.20 * teeth, 0.0, 1.0)
+        else:
+            eyes = ep_eyes
+            eyebrows = ep_brows
+            lips = ep_lips
+            teeth = ep_teeth
+
+        # Keep lips clean of teeth
+        lips = np.clip(lips * (1.0 - np.clip(teeth * 1.25, 0.0, 1.0)), 0.0, 1.0)
+
+        # Replace coarse 256px MediaPipe faceSkin with crisp 512px EasyPortrait skin wherever active
+        ep_coverage = np.clip(ep_skin + ep_eyes + ep_brows + ep_lips + ep_teeth, 0.0, 1.0)
+        face_skin = np.clip(ep_skin * 0.85 + face_skin * (1.0 - 0.85 * ep_coverage), 0.0, 1.0)
+
     # Exclude eyes from undereye, lips from nasolabial, hair from forehead
     undereye = np.clip(undereye * (1.0 - np.clip(eyes * 1.4, 0.0, 1.0)), 0.0, 1.0)
     nasolabial = np.clip(nasolabial * (1.0 - np.clip(lips * 1.3, 0.0, 1.0)), 0.0, 1.0)
 
-    # Strengthen faceSkin with face oval minus eyes/eyebrows/lips/hair
+    # Strengthen faceSkin with face oval minus eyes/eyebrows/lips/teeth/hair
     if faces:
         oval_soft = feather_mask(face_oval_all, 5)
-        facial_exclusions = np.clip(eyes + eyebrows * 0.85 + lips + hair * 0.85, 0.0, 1.0)
-        face_skin = np.maximum(face_skin * (1.0 - facial_exclusions * 0.75), oval_soft * (1.0 - facial_exclusions))
+        facial_exclusions = np.clip(eyes + eyebrows * 0.90 + lips + teeth + hair * 0.85, 0.0, 1.0)
+        if ep_masks is not None:
+            # EasyPortrait already respects bangs/glasses inside the face oval; use gentle oval fill only as floor
+            face_skin = np.maximum(
+                face_skin * (1.0 - facial_exclusions * 0.85),
+                oval_soft * (1.0 - facial_exclusions) * 0.55,
+            )
+        else:
+            face_skin = np.maximum(
+                face_skin * (1.0 - facial_exclusions * 0.75),
+                oval_soft * (1.0 - facial_exclusions),
+            )
         face_skin = np.clip(face_skin * np.clip(person * 1.3, 0.0, 1.0), 0.0, 1.0)
         forehead = np.clip(forehead * np.clip(face_skin * 1.35, 0.0, 1.0) * (1.0 - hair), 0.0, 1.0)
 

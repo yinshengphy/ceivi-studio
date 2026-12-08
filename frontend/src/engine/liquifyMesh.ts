@@ -727,13 +727,38 @@ function buildBodyWarpOps(
     return null;
   };
 
-  // Derive key body landmarks with fallback from primary face or image center
-  const face0 = faces[0];
-  const headCenter: Vec2 = face0
-    ? { x: face0.bbox[0] + face0.bbox[2] * 0.5, y: face0.bbox[1] + face0.bbox[3] * 0.48 }
-    : getPosePt(0, 0.1) ?? { x: 0.5, y: 0.2 };
-  const headW = face0 ? face0.bbox[2] : 0.16;
-  const headH = face0 ? face0.bbox[3] : 0.16;
+  // Match this pose to its nearest detected face (for accurate multi-person group reshaping)
+  const poseNose = getPosePt(0, 0.15);
+  const sh11Init = getPosePt(11, 0.15);
+  const sh12Init = getPosePt(12, 0.15);
+  const poseHeadHint: Vec2 | null =
+    poseNose ??
+    (sh11Init && sh12Init
+      ? { x: (sh11Init.x + sh12Init.x) * 0.5, y: Math.max(0.05, (sh11Init.y + sh12Init.y) * 0.5 - 0.08) }
+      : null);
+
+  let matchedFace: DetectedFace | undefined = faces[0];
+  if (poseHeadHint && faces.length > 1) {
+    let bestD = Infinity;
+    for (const f of faces) {
+      const fcx = f.bbox[0] + f.bbox[2] * 0.5;
+      const fcy = f.bbox[1] + f.bbox[3] * 0.48;
+      const d = Math.hypot(fcx - poseHeadHint.x, fcy - poseHeadHint.y);
+      if (d < bestD) {
+        bestD = d;
+        matchedFace = f;
+      }
+    }
+    if (bestD > 0.28) {
+      matchedFace = undefined;
+    }
+  }
+
+  const headCenter: Vec2 = matchedFace
+    ? { x: matchedFace.bbox[0] + matchedFace.bbox[2] * 0.5, y: matchedFace.bbox[1] + matchedFace.bbox[3] * 0.48 }
+    : poseHeadHint ?? { x: 0.5, y: 0.2 };
+  const headW = matchedFace ? matchedFace.bbox[2] : 0.16;
+  const headH = matchedFace ? matchedFace.bbox[3] : 0.16;
 
   // Note: in MediaPipe Pose, index 11 is person's left shoulder (viewer right), 12 is person's right shoulder (viewer left).
   const sh11 = getPosePt(11);
@@ -1126,7 +1151,8 @@ export function collectWarpOps(
   recipe: EditRecipe,
   faces: DetectedFace[],
   pose: BodyPose | null,
-  aspect: number = 1.0
+  aspect: number = 1.0,
+  poses?: BodyPose[]
 ): WarpOp[] {
   const ops: WarpOp[] = [];
 
@@ -1136,8 +1162,15 @@ export function collectWarpOps(
     buildFaceWarpOps(face, resolved, aspect, ops);
   }
 
-  // Body reshaping
-  buildBodyWarpOps(recipe.bodyBg.body, pose, faces, aspect, ops);
+  // Body reshaping (supports multi-person RTMW-x poses for group photos)
+  const poseList = poses && poses.length > 0 ? poses : pose ? [pose] : [];
+  if (poseList.length > 0) {
+    for (const p of poseList) {
+      buildBodyWarpOps(recipe.bodyBg.body, p, faces, aspect, ops);
+    }
+  } else {
+    buildBodyWarpOps(recipe.bodyBg.body, null, faces, aspect, ops);
+  }
 
   // Manual liquify brush strokes
   buildManualStrokeOps(recipe.manual.liquifyStrokes, aspect, ops);
@@ -1155,9 +1188,10 @@ export function computeLiquifyDisplacements(
   faces: DetectedFace[],
   pose: BodyPose | null,
   aspect: number = 1.0,
-  pinBorders: boolean = true
+  pinBorders: boolean = true,
+  poses?: BodyPose[]
 ): Vec2[] {
-  const ops = collectWarpOps(recipe, faces, pose, aspect);
+  const ops = collectWarpOps(recipe, faces, pose, aspect, poses);
   return points.map((p) => {
     const dst = evaluateWarpOpsAt(p.x, p.y, ops, pinBorders);
     return { x: dst.x - p.x, y: dst.y - p.y };
@@ -1221,9 +1255,10 @@ export function updateLiquifyMeshPositions(
   faces: DetectedFace[],
   pose: BodyPose | null,
   aspect: number = 1.0,
-  pinBorders: boolean = true
+  pinBorders: boolean = true,
+  poses?: BodyPose[]
 ): boolean {
-  const ops = collectWarpOps(recipe, faces, pose, aspect);
+  const ops = collectWarpOps(recipe, faces, pose, aspect, poses);
   const { uvs, positions, vertexCount } = mesh;
 
   if (ops.length === 0) {
@@ -1278,9 +1313,10 @@ export function buildLiquifyMeshGeometry(
   pose: BodyPose | null,
   aspect: number = 1.0,
   gridSize: number = LIQUIFY_GRID_SIZE,
-  pinBorders: boolean = true
+  pinBorders: boolean = true,
+  poses?: BodyPose[]
 ): LiquifyMeshGeometry {
   const mesh = createBaseLiquifyMesh(gridSize);
-  updateLiquifyMeshPositions(mesh, recipe, faces, pose, aspect, pinBorders);
+  updateLiquifyMeshPositions(mesh, recipe, faces, pose, aspect, pinBorders, poses);
   return mesh;
 }

@@ -1,6 +1,6 @@
 {
-  "schemaVersion": "1.0",
-  "appVersion": "2.6.1-k3s-cpu-candidate",
+  "schemaVersion": "1.1",
+  "appVersion": "2.8.0",
   "note": "Pinned SHA-256 integrity manifest for all 100% commercial-safe open-source weights (MIT / Apache-2.0). Verified at download and model load when PIXCAKE_VERIFY_WEIGHT_SHA256=1 (default).",
   "models": {
     "mediapipe_face_landmarker": {
@@ -27,12 +27,60 @@
       "url": "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
       "autoDownload": true
     },
+    "ben2_matting": {
+      "filename": "ben2_base.onnx",
+      "sizeBytes": 222932053,
+      "sha256": "22cea62108ff53b7ccc20f7a008bf30494228d84b1687f29ecbe76936a998101",
+      "license": "MIT",
+      "url": "https://huggingface.co/PramaLLC/BEN2/resolve/main/BEN2_Base.onnx",
+      "autoDownload": true
+    },
+    "birefnet_matting": {
+      "filename": "birefnet_matting.onnx",
+      "sizeBytes": 940840787,
+      "sha256": "f0843e38f6a4e88efc8c5fad4178ad7ed6c818346ce12f82e7b579324fe7e0c5",
+      "license": "MIT",
+      "url": "https://huggingface.co/emrikol/birefnet-matting-onnx/resolve/main/birefnet-matting.onnx",
+      "autoDownload": false
+    },
     "birefnet_lite_matting": {
       "filename": "birefnet_lite.onnx",
       "sizeBytes": 224005088,
       "sha256": "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
       "license": "MIT",
       "url": "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model.onnx",
+      "autoDownload": true
+    },
+    "easyportrait_face_parsing": {
+      "filename": "easyportrait_fpn_r50_512.onnx",
+      "sizeBytes": 113933593,
+      "sha256": "cc5e9ce11c8e51b00b2975ba24c560b82d298d428b8c4ee4d15e9d005d567d15",
+      "license": "Apache-2.0",
+      "url": "https://huggingface.co/sadzip/EasyPortrait-ONNX/resolve/main/fpn_resnet50_fp_512.onnx",
+      "autoDownload": true
+    },
+    "yolox_person_det": {
+      "filename": "yolox_m_humanart.onnx",
+      "sizeBytes": 101400344,
+      "sha256": "3dea6513388889f0fff4b77bf7a26013600321b9eb9ceb0e9a400a82572f5f23",
+      "license": "Apache-2.0",
+      "url": "https://huggingface.co/SceneWorks/dwpose-onnx/resolve/main/yolox_m_8xb8-300e_humanart-c2c7a14a.onnx",
+      "autoDownload": true
+    },
+    "rtmw_wholebody_pose": {
+      "filename": "rtmw_x_wholebody_384x288.onnx",
+      "sizeBytes": 229320930,
+      "sha256": "bd033156e5104c4f5d2edfe0453e02661e30a2f3da453ec93c8764d561b83054",
+      "license": "Apache-2.0",
+      "url": "https://huggingface.co/SceneWorks/dwpose-onnx/resolve/main/rtmw-dw-x-l_simcc-cocktail14_270e-384x288_20231122.onnx",
+      "autoDownload": true
+    },
+    "migan_inpaint": {
+      "filename": "migan_pipeline_v2.onnx",
+      "sizeBytes": 28079181,
+      "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+      "license": "MIT",
+      "url": "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx",
       "autoDownload": true
     },
     "abpn_retouch_generator": {

@@ -88,8 +88,12 @@ def test_health_endpoint(client: TestClient):
     assert data["models"].get("mediapipe_face_landmarker")
     assert data["models"].get("mediapipe_selfie_multiclass")
     assert data["models"].get("abpn_retouch_generator")
-    if data["matting_engine"] == "birefnet":
+    if data["matting_engine"] == "ben2":
+        assert data["models"].get("ben2_matting")
+    elif data["matting_engine"] in ("birefnet", "birefnet_lite"):
         assert data["models"].get("birefnet_lite_matting")
+    elif data["matting_engine"] == "birefnet_matting":
+        assert data["models"].get("birefnet_matting")
     else:
         assert data["models"].get("modnet_portrait_matting")
     assert data["device"] in ("cpu", "cuda")

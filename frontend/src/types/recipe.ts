@@ -440,6 +440,10 @@ export interface DetectedFace {
 
 export interface BodyPose {
   landmarks: Array<[number, number, number]>; // 33 normalized [x, y, visibility]
+  bbox?: [number, number, number, number];
+  score?: number;
+  engine?: string;
+  wholebodyCount?: number;
 }
 
 export type SemanticMaskKey =
@@ -465,6 +469,7 @@ export interface PortraitAnalyzeResponse {
   height: number;
   faces: DetectedFace[];
   pose: BodyPose | null;
+  poses?: BodyPose[];
   /** Map of SemanticMaskKey -> relative URL (/api/cache/...) or PNG DataURL */
   masks: Record<string, string>;
   deltas: {
@@ -547,6 +552,10 @@ export interface HealthResponse {
   status: 'ok' | 'degraded';
   version: string;
   models: Record<string, boolean | string>;
+  matting_engine?: string;
+  face_parsing_engine?: string;
+  pose_engine?: string;
+  inpaint_engine?: string;
   cacheStats: {
     memoryEntries: number;
     diskEntries: number;
@@ -581,6 +590,7 @@ export interface PhotoAiAssets {
   photoHash?: string;
   faces: DetectedFace[];
   pose: BodyPose | null;
+  poses?: BodyPose[];
   masks: Record<string, string>;
   neutralGrayDelta?: string;
   blemishDelta?: string;

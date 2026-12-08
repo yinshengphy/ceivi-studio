@@ -1,8 +1,10 @@
-"""SOTA Hair-Strand Portrait Alpha Matting + Foreground Color Decontamination.
+"""SOTA Hair-Strand Portrait Alpha Matting + Foreground Color Decontamination (v2.8.0).
 
-Primary engine: BiRefNet-Lite 1024px ONNX (MIT license) — studio-grade ear, shoulder,
-and fine hair-strand contour accuracy on both RTX 2060 CUDA and CPU.
-Lightweight fallback: MODNet ONNX (Apache-2.0) -> MediaPipe SelfieMulticlass.
+Matting engine chain (100% commercial-safe MIT / Apache-2.0):
+1. BEN2 Base 1024px FP16 (2025, MIT) — Confidence-Guided Matting Refiner, auto-primary on CUDA GPU (~50ms, ~720MB VRAM).
+2. BiRefNet-Matting Swin-L 1024px (2025, MIT) — Ultra hair-strand matting (optional via PIXCAKE_MATTING_ENGINE=birefnet_matting).
+3. BiRefNet-Lite 1024px (2024, MIT) — Lightweight dichotomous segmentation fallback.
+4. MODNet Portrait ONNX (Apache-2.0) + MediaPipe ear-guard — Fast CPU-first primary (~0.35s, ~143MB RSS).
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from app.image_utils import fast_guided_filter, feather_mask
+from app.image_utils import fast_guided_filter
 from core.device import DEVICE_INFO
 from core.model_manager import model_manager
 
@@ -23,9 +25,9 @@ _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
-def run_birefnet_alpha(rgb: np.ndarray, input_size: int = 1024) -> Optional[np.ndarray]:
-    """Run BiRefNet-Lite ONNX (MIT) -> razor-sharp float32 [0, 1] portrait alpha matte."""
-    sess = model_manager.get_model("birefnet_lite_matting")
+def _run_imagenet_1024_alpha(model_name: str, rgb: np.ndarray, input_size: int = 1024) -> Optional[np.ndarray]:
+    """Shared ImageNet-normalized 1024px alpha matte runner for BEN2 / BiRefNet-Matting / BiRefNet-Lite."""
+    sess = model_manager.get_model(model_name)
     if sess is None:
         return None
 
@@ -36,21 +38,36 @@ def run_birefnet_alpha(rgb: np.ndarray, input_size: int = 1024) -> Optional[np.n
 
     try:
         input_name = sess.get_inputs()[0].name
-        with model_manager.lock_for("birefnet_lite_matting"):
+        with model_manager.lock_for(model_name):
             out = sess.run(None, {input_name: inp})[0]
-        logits = np.squeeze(out).astype(np.float32)
-        if logits.min() < -0.05 or logits.max() > 1.05:
-            alpha = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+        arr = np.squeeze(out).astype(np.float32)
+        if arr.min() < -0.05 or arr.max() > 1.05:
+            alpha = 1.0 / (1.0 + np.exp(-np.clip(arr, -30.0, 30.0)))
         else:
-            alpha = np.clip(logits, 0.0, 1.0)
+            alpha = np.clip(arr, 0.0, 1.0)
         if alpha.shape[:2] != (h, w):
             alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_LINEAR)
         return np.clip(alpha, 0.0, 1.0).astype(np.float32)
     except Exception as exc:
-        logger.warning("BiRefNet-Lite ONNX inference failed (%s); falling back to MODNet.", exc)
+        logger.warning("%s ONNX inference failed (%s); trying fallback matting engine.", model_name, exc)
         return None
     finally:
-        model_manager.maybe_release_heavy("birefnet_lite_matting")
+        model_manager.maybe_release_heavy(model_name)
+
+
+def run_ben2_alpha(rgb: np.ndarray, input_size: int = 1024) -> Optional[np.ndarray]:
+    """Run BEN2 Base 1024px FP16 (2025, MIT) Confidence-Guided Matting Refiner."""
+    return _run_imagenet_1024_alpha("ben2_matting", rgb, input_size=input_size)
+
+
+def run_birefnet_matting_alpha(rgb: np.ndarray, input_size: int = 1024) -> Optional[np.ndarray]:
+    """Run BiRefNet-Matting Swin-L 1024px (2025, MIT) dedicated hair-strand alpha matting."""
+    return _run_imagenet_1024_alpha("birefnet_matting", rgb, input_size=input_size)
+
+
+def run_birefnet_alpha(rgb: np.ndarray, input_size: int = 1024) -> Optional[np.ndarray]:
+    """Run BiRefNet-Lite 1024px ONNX (2024, MIT) -> float32 [0, 1] portrait alpha matte."""
+    return _run_imagenet_1024_alpha("birefnet_lite_matting", rgb, input_size=input_size)
 
 
 def run_modnet_alpha(rgb: np.ndarray, ref_size: int = 512) -> Optional[np.ndarray]:
@@ -109,7 +126,6 @@ def _fuse_modnet_with_ear_guard(
     if solid_body.shape[:2] != (h, w):
         solid_body = cv2.resize(solid_body, (w, h), interpolation=cv2.INTER_LINEAR)
 
-    # Confident interior core rescues ears & bright shirt collars that MODNet can clip on light backdrops
     solid_core = np.clip((solid_body - 0.35) / 0.40, 0.0, 1.0).astype(np.float32)
     solid_core = cv2.GaussianBlur(solid_core, (5, 5), 0)
     fused = np.maximum(mod_alpha, solid_core * 0.96)
@@ -126,19 +142,50 @@ def run_best_portrait_alpha(
     seg: Optional[dict] = None,
 ) -> Tuple[Optional[np.ndarray], str]:
     """Return best portrait alpha matte honoring CPU-first vs CUDA matting engine policy."""
-    if DEVICE_INFO.matting_engine == "birefnet":
-        bi = run_birefnet_alpha(rgb, input_size=1024)
-        if bi is not None:
-            return bi, "birefnet_lite"
+    engine = DEVICE_INFO.matting_engine
+
+    if engine == "birefnet_matting":
+        bm = run_birefnet_matting_alpha(rgb, input_size=1024)
+        if bm is not None:
+            return bm, "birefnet_matting"
+        b2 = run_ben2_alpha(rgb, input_size=1024)
+        if b2 is not None:
+            return b2, "ben2"
+        bl = run_birefnet_alpha(rgb, input_size=1024)
+        if bl is not None:
+            return bl, "birefnet_lite"
+
+    elif engine == "ben2":
+        b2 = run_ben2_alpha(rgb, input_size=1024)
+        if b2 is not None:
+            return b2, "ben2"
+        bm = run_birefnet_matting_alpha(rgb, input_size=1024)
+        if bm is not None:
+            return bm, "birefnet_matting"
+        bl = run_birefnet_alpha(rgb, input_size=1024)
+        if bl is not None:
+            return bl, "birefnet_lite"
+
+    elif engine in ("birefnet", "birefnet_lite"):
+        bl = run_birefnet_alpha(rgb, input_size=1024)
+        if bl is not None:
+            return bl, "birefnet_lite"
+        b2 = run_ben2_alpha(rgb, input_size=1024)
+        if b2 is not None:
+            return b2, "ben2"
 
     mod = run_modnet_alpha(rgb, ref_size=512)
     if mod is not None:
         return _fuse_modnet_with_ear_guard(rgb, mod, seg=seg), "modnet_earguard"
 
-    # Fallback to BiRefNet if MODNet weight is unavailable
-    bi = run_birefnet_alpha(rgb, input_size=1024)
-    if bi is not None:
-        return bi, "birefnet_lite"
+    # Last neural fallback if MODNet weight is unavailable
+    bl = run_birefnet_alpha(rgb, input_size=1024)
+    if bl is not None:
+        return bl, "birefnet_lite"
+
+    b2 = run_ben2_alpha(rgb, input_size=1024)
+    if b2 is not None:
+        return b2, "ben2"
 
     return None, "none"
 
@@ -158,14 +205,13 @@ def compute_portrait_matting(
 
     alpha_net, source = run_best_portrait_alpha(rgb, seg=seg)
 
-    if source == "birefnet_lite" and alpha_net is not None:
-        # BiRefNet-Lite 1024px already produces razor-sharp ears, shoulders, and hair contours.
+    if source in ("ben2", "birefnet_matting", "birefnet_lite") and alpha_net is not None:
+        # 1024px high-res matting models already produce razor-sharp ears, shoulders, and hair contours.
         r_guide = max(3, int(round(min(h, w) * 0.006)))
         alpha_guided = fast_guided_filter(guide, alpha_net, radius=r_guide, eps=2.5e-4, subsample=1)
         fringe = np.clip(4.0 * alpha_net * (1.0 - alpha_net), 0.0, 1.0)
-        alpha = np.clip(alpha_net * (1.0 - 0.35 * fringe) + alpha_guided * (0.35 * fringe), 0.0, 1.0)
+        alpha = np.clip(alpha_net * (1.0 - 0.32 * fringe) + alpha_guided * (0.32 * fringe), 0.0, 1.0)
     elif alpha_net is not None:
-        # Already ear-guarded & fringe-snapped via _fuse_modnet_with_ear_guard
         alpha = alpha_net
     elif seg_person_mask is not None:
         alpha = seg_person_mask.astype(np.float32)

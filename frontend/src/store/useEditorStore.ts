@@ -1378,6 +1378,7 @@ export const useEditorStore = create<EditorState>()(
             photoHash: res.photoHash,
             faces: res.faces,
             pose: res.pose,
+            poses: res.poses ?? (res.pose ? [res.pose] : []),
             masks: res.masks,
             neutralGrayDelta: res.deltas.neutralGrayDelta,
             blemishDelta: res.deltas.blemishDelta,

@@ -1,13 +1,12 @@
-"""Multi-scale Seamless Object Removal / Inpainting.
+"""Multi-scale Seamless Object Removal / Inpainting (v2.8.0).
 
-Execution path:
-1. If optional open-source `lama_inpaint` ONNX model is present & enabled (e.g. on
-   Linux RTX 2060 GPU), runs LaMa 512x512 Fourier Convolution inpainting on an
-   expanded ROI with feathered seamless stitching.
-2. Fast high-quality CPU path (always available, 0.15~0.7s on 2-core CPU):
-   Multi-scale pyramid Telea + Navier-Stokes dual inpainting + boundary ring
-   high-frequency texture synthesis + smooth feathered transition so removed
-   passersby/clutter have natural grain and zero hard seams.
+Execution path (100% commercial-safe MIT / Apache-2.0):
+1. Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT, 27MB ONNX) — Ultra-fast, low-VRAM
+   (~220MB) neural inpainting for sharp local brush strokes, blemishes, and clutter.
+2. LaMa Fourier Convolution ONNX (WACV 2022, Apache-2.0, 198MB) — Structural large-mask
+   inpainting for full-person background plates and wide architectural removals.
+3. Fast high-quality OpenCV fallback (always available): Multi-scale pyramid Telea +
+   Navier-Stokes dual inpainting + boundary ring high-frequency texture synthesis.
 """
 
 from __future__ import annotations
@@ -19,13 +18,41 @@ import cv2
 import numpy as np
 
 from app.image_utils import feather_mask
+from core.device import DEVICE_INFO
 from core.model_manager import model_manager
 
 logger = logging.getLogger("pixcake.inpaint")
 
 
+def _try_migan_inpaint(rgb: np.ndarray, mask_bin: np.ndarray) -> Optional[np.ndarray]:
+    """Run Picsart MI-GAN Pipeline v2 ONNX (ICCV 2023, MIT, 27MB).
+
+    Note on MI-GAN mask convention: 255 = known pixels, 0 = hole to inpaint.
+    """
+    sess = model_manager.get_model("migan_inpaint")
+    if sess is None:
+        return None
+    try:
+        h, w = rgb.shape[:2]
+        # MI-GAN ONNX pipeline accepts arbitrary uint8 NCHW RGB & inverted mask (255=known, 0=hole)
+        img_nchw = np.transpose(np.ascontiguousarray(rgb), (2, 0, 1))[None, :, :, :].astype(np.uint8)
+        migan_mask = np.where(mask_bin > 127, 0, 255).astype(np.uint8)[None, None, :, :]
+
+        with model_manager.lock_for("migan_inpaint"):
+            out = sess.run(None, {"image": img_nchw, "mask": migan_mask})[0]
+        pred = np.transpose(out[0], (1, 2, 0))
+        if pred.shape[:2] != (h, w):
+            pred = cv2.resize(pred, (w, h), interpolation=cv2.INTER_CUBIC)
+        return np.clip(pred, 0, 255).astype(np.uint8)
+    except Exception as exc:
+        logger.warning("MI-GAN ONNX inpaint failed (%s); falling back.", exc)
+        return None
+    finally:
+        model_manager.maybe_release_heavy("migan_inpaint")
+
+
 def _try_lama_inpaint(rgb: np.ndarray, mask_bin: np.ndarray) -> Optional[np.ndarray]:
-    """Run optional LaMa ONNX model on 512x512 ROI if weight is available."""
+    """Run LaMa ONNX model on 512x512 ROI if weight is available."""
     sess = model_manager.get_model("lama_inpaint")
     if sess is None:
         return None
@@ -38,8 +65,7 @@ def _try_lama_inpaint(rgb: np.ndarray, mask_bin: np.ndarray) -> Optional[np.ndar
         img_nchw = np.transpose(img_512, (2, 0, 1))[None, :, :, :]
         mask_nchw = m_512[None, None, :, :]
 
-        inputs = {i.name: None for i in sess.get_inputs()}
-        names = list(inputs.keys())
+        names = [i.name for i in sess.get_inputs()]
         feed = {names[0]: img_nchw, names[1]: mask_nchw}
         with model_manager.lock_for("lama_inpaint"):
             out = sess.run(None, feed)[0]
@@ -53,7 +79,7 @@ def _try_lama_inpaint(rgb: np.ndarray, mask_bin: np.ndarray) -> Optional[np.ndar
             pred = cv2.resize(pred, (w, h), interpolation=cv2.INTER_CUBIC)
         return pred
     except Exception as exc:
-        logger.warning("LaMa ONNX inpaint failed (%s); falling back to pyramid inpaint.", exc)
+        logger.warning("LaMa ONNX inpaint failed (%s); falling back.", exc)
         return None
     finally:
         model_manager.maybe_release_heavy("lama_inpaint")
@@ -72,34 +98,28 @@ def _synthesize_boundary_texture(
     if np.count_nonzero(ring) < 64:
         return filled_f
 
-    # Extract high-frequency texture component from valid surrounding ring
     orig_low = cv2.GaussianBlur(orig_f, (9, 9), 0)
     orig_hf = orig_f - orig_low
 
-    # Compute local texture variance & anisotropic gradient scale in ring
     ring_hf = orig_hf[ring]
     hf_std = np.std(ring_hf, axis=0)
     hf_std = np.clip(hf_std, 0.4, 9.0)
 
-    # Synthesize correlated band-limited noise texture matching surrounding ring frequency
     rng = np.random.default_rng(seed=int(np.sum(hole_bin > 0)) % (2**31 - 1))
     white = rng.normal(0.0, 1.0, size=(h, w, 3)).astype(np.float32)
-    # Multi-band correlated grain (slight spatial correlation like photographic sensor/fabric grain)
     corr_fine = cv2.GaussianBlur(white, (3, 3), 0.7)
     corr_mid = cv2.GaussianBlur(white, (7, 7), 1.6)
-    synth_hf = (0.65 * corr_fine + 0.35 * corr_mid)
-    # Normalize per channel then match surrounding ring std (damped slightly for smoothness)
+    synth_hf = 0.65 * corr_fine + 0.35 * corr_mid
     cur_std = np.maximum(np.std(synth_hf, axis=(0, 1)), 1e-4)
     synth_hf = synth_hf * (hf_std / cur_std) * 0.55
 
-    # Fade texture injection inward from boundary (stronger inside large holes)
     dist = cv2.distanceTransform((hole_bin > 0).astype(np.uint8), cv2.DIST_L2, 5)
     interior_w = np.clip(dist / 10.0, 0.0, 1.0)[:, :, None]
     return np.clip(filled_f + synth_hf * interior_w, 0.0, 255.0)
 
 
 def run_seamless_inpaint(rgb: np.ndarray, mask_f: np.ndarray) -> np.ndarray:
-    """Remove painted regions smoothly using multi-scale Telea+NS pyramid + texture synthesis."""
+    """Remove painted regions smoothly using MI-GAN / LaMa ONNX with multi-scale CV fallback."""
     h, w = rgb.shape[:2]
     mask_bin = (mask_f > 0.12).astype(np.uint8) * 255
     if np.count_nonzero(mask_bin) == 0:
@@ -120,10 +140,31 @@ def run_seamless_inpaint(rgb: np.ndarray, mask_f: np.ndarray) -> np.ndarray:
     roi_hole = hole_bin[y1:y2, x1:x2]
     rh, rw = roi_rgb.shape[:2]
 
-    # Try LaMa ONNX first if loaded/configured
-    lama_out = _try_lama_inpaint(roi_rgb, roi_hole)
-    if lama_out is not None:
-        filled_f = lama_out.astype(np.float32)
+    # Select best neural inpainting order based on PIXCAKE_INPAINT_ENGINE & mask size
+    engine = DEVICE_INFO.inpaint_engine
+    neural_out: Optional[np.ndarray] = None
+    if engine == "migan":
+        neural_out = _try_migan_inpaint(roi_rgb, roi_hole)
+        if neural_out is None:
+            neural_out = _try_lama_inpaint(roi_rgb, roi_hole)
+    elif engine == "lama":
+        neural_out = _try_lama_inpaint(roi_rgb, roi_hole)
+        if neural_out is None:
+            neural_out = _try_migan_inpaint(roi_rgb, roi_hole)
+    else:
+        # auto: MI-GAN excels on sharp local/medium brush strokes (~27MB, 5-10x faster);
+        # LaMa excels on wide architectural/full-body removals.
+        if mask_span <= 420:
+            neural_out = _try_migan_inpaint(roi_rgb, roi_hole)
+            if neural_out is None:
+                neural_out = _try_lama_inpaint(roi_rgb, roi_hole)
+        else:
+            neural_out = _try_lama_inpaint(roi_rgb, roi_hole)
+            if neural_out is None:
+                neural_out = _try_migan_inpaint(roi_rgb, roi_hole)
+
+    if neural_out is not None:
+        filled_f = neural_out.astype(np.float32)
     else:
         # 2-scale pyramid inpaint: coarse global structure + full-ROI Telea/NS blend
         roi_bgr = cv2.cvtColor(roi_rgb, cv2.COLOR_RGB2BGR)
@@ -139,19 +180,17 @@ def run_seamless_inpaint(rgb: np.ndarray, mask_f: np.ndarray) -> np.ndarray:
             ).astype(np.uint8) * 255
             coarse_telea = cv2.inpaint(small_bgr, small_hole, 7, cv2.INPAINT_TELEA)
             coarse_ns = cv2.inpaint(small_bgr, small_hole, 7, cv2.INPAINT_NS)
-            coarse_blend = (0.58 * coarse_telea.astype(np.float32) + 0.42 * coarse_ns.astype(np.float32))
+            coarse_blend = 0.58 * coarse_telea.astype(np.float32) + 0.42 * coarse_ns.astype(np.float32)
             coarse_up = cv2.resize(coarse_blend, (rw, rh), interpolation=cv2.INTER_CUBIC)
         else:
             coarse_up = None
 
-        # Full-ROI Telea + Navier-Stokes blend for crisp edges near mask boundary
         rad = int(np.clip(mask_span * 0.06, 4, 14))
         fine_telea = cv2.inpaint(roi_bgr, roi_hole, rad, cv2.INPAINT_TELEA).astype(np.float32)
         fine_ns = cv2.inpaint(roi_bgr, roi_hole, rad, cv2.INPAINT_NS).astype(np.float32)
         fine_blend = 0.60 * fine_telea + 0.40 * fine_ns
 
         if coarse_up is not None:
-            # Near boundary trust fine_blend; deeper inside large holes blend smoothly with coarse_up
             dist = cv2.distanceTransform((roi_hole > 0).astype(np.uint8), cv2.DIST_L2, 5)
             deep_w = np.clip((dist - 8.0) / 28.0, 0.0, 0.65)[:, :, None]
             merged_bgr = fine_blend * (1.0 - deep_w) + coarse_up * deep_w
@@ -161,7 +200,6 @@ def run_seamless_inpaint(rgb: np.ndarray, mask_f: np.ndarray) -> np.ndarray:
         filled_f = cv2.cvtColor(np.clip(merged_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB).astype(
             np.float32
         )
-        # Re-inject realistic surrounding grain/high-freq texture
         filled_f = _synthesize_boundary_texture(roi_rgb.astype(np.float32), filled_f, roi_hole)
 
     # Smooth feathered blending strictly inside expanded mask

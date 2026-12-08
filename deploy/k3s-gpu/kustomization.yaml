@@ -2,7 +2,7 @@
 #
 # Prerequisites on K3s node:
 #   - NVIDIA Container Toolkit & k8s-device-plugin installed (`runtimeClassName: nvidia`)
-#   - Built/imported GPU image: `pixcake-web:2.7.0-cuda-amd64` (built from `Dockerfile.cuda`)
+#   - Built/imported GPU image: `pixcake-web:2.8.0-cuda-amd64` (built from `Dockerfile.cuda`)
 #   - Note: On a single RTX 2060 6GB node also running Ollama, either pause Ollama during
 #     retouching sessions or ensure `PIXCAKE_UNLOAD_HEAVY_AFTER_USE=1` + `PIXCAKE_VRAM_LIMIT_MB=3600`
 #     (or enable NVIDIA MPS / time-slicing) so total VRAM fits inside 6 GiB.
@@ -49,10 +49,10 @@ patches:
         value: "nvidia"
       - op: replace
         path: /spec/template/spec/initContainers/0/image
-        value: "pixcake-web:2.7.0-cuda-amd64"
+        value: "pixcake-web:2.8.0-cuda-amd64"
       - op: replace
         path: /spec/template/spec/containers/0/image
-        value: "pixcake-web:2.7.0-cuda-amd64"
+        value: "pixcake-web:2.8.0-cuda-amd64"
       - op: add
         path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
         value: "1"

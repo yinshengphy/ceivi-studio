@@ -137,7 +137,7 @@ class ModelManager:
         logger.info("Downloading open-source weight %s from %s ...", name, url)
         try:
             WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-            req = urllib.request.Request(url, headers={"User-Agent": "PixCakeWebStudio/2.6.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "PixCakeWebStudio/2.8.0"})
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as fh:
                 while True:
                     chunk = resp.read(256 * 1024)

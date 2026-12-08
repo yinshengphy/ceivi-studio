@@ -35,7 +35,7 @@ from app.algorithms.inpaint import run_seamless_inpaint
 from app.algorithms.matting import compute_portrait_matting, run_best_portrait_alpha
 from app.algorithms.portrait import (
     build_semantic_masks,
-    detect_faces_and_pose,
+    detect_faces_and_poses,
     segment_selfie_multiclass,
 )
 from app.algorithms.pure_bg import run_pure_bg_clean
@@ -58,19 +58,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pixcake.api")
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
-        "Starting PixCake Web Studio backend (%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
+        "Starting PixCake Web Studio backend (%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, face_parsing=%s, pose=%s, inpaint=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
         APP_VERSION,
         DEVICE_INFO.device,
         DEVICE_INFO.gpu_name,
         DEVICE_INFO.vram_limit_mb,
         DEVICE_INFO.cpu_ram_limit_mb,
         DEVICE_INFO.matting_engine,
+        DEVICE_INFO.face_parsing_engine,
+        DEVICE_INFO.pose_engine,
+        DEVICE_INFO.inpaint_engine,
         auth_guard.mode(),
         admission_controller.max_concurrent_heavy,
         admission_controller.max_queued_jobs,
@@ -190,6 +193,9 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "vram_limit_mb": DEVICE_INFO.vram_limit_mb,
         "cpu_ram_limit_mb": DEVICE_INFO.cpu_ram_limit_mb,
         "matting_engine": DEVICE_INFO.matting_engine,
+        "face_parsing_engine": DEVICE_INFO.face_parsing_engine,
+        "pose_engine": DEVICE_INFO.pose_engine,
+        "inpaint_engine": DEVICE_INFO.inpaint_engine,
         "unload_heavy_after_use": DEVICE_INFO.unload_heavy_after_use,
         "estimated_active_vram_mb": model_manager.current_estimated_vram_mb(),
         "rss_mb": model_manager.current_rss_mb(),
@@ -200,7 +206,9 @@ async def health_check(request: Request) -> Dict[str, Any]:
 
 
 def _portrait_hash(raw_bytes: bytes) -> str:
-    prefix = f"analyze_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
+    prefix = (
+        f"analyze_v5_{DEVICE_INFO.matting_engine}_{DEVICE_INFO.face_parsing_engine}_{DEVICE_INFO.pose_engine}:"
+    ).encode("utf-8")
     return sha256_bytes(prefix, raw_bytes)
 
 
@@ -224,12 +232,14 @@ def _run_portrait_analysis_pipeline(
     rgb_orig, orig_w, orig_h = decode_image_bytes(raw_bytes)
     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
 
-    _step("segmentation", "人像发丝与 15 类语义分割…", 28)
+    _step("segmentation", "发丝级抠图与人像基础分割…", 26)
     seg = segment_selfie_multiclass(work_rgb)
     best_alpha, alpha_source = run_best_portrait_alpha(work_rgb, seg=seg)
 
-    _step("landmarks", "478 点人脸与 33 点骨骼识别…", 44)
-    faces, pose = detect_faces_and_pose(work_rgb, hair_mask=seg["hair"])
+    _step("landmarks", "478 点人脸与多人全身骨骼识别…", 42)
+    faces, pose, all_poses = detect_faces_and_poses(work_rgb, hair_mask=seg["hair"])
+
+    _step("face_parsing", "512px EasyPortrait 精细五官解析…", 54)
     masks_f = build_semantic_masks(
         work_rgb,
         faces,
@@ -238,14 +248,14 @@ def _run_portrait_analysis_pipeline(
         alpha_source=alpha_source,
     )
 
-    _step("abpn_skin", "ABPN 神经中性灰磨皮生成…", 60)
+    _step("abpn_skin", "ABPN 神经中性灰磨皮生成…", 66)
     neutral_gray = generate_neutral_gray_delta(work_rgb, masks_f, faces)
 
-    _step("abpn_blemish", "神经局部祛痘祛斑与祛纹…", 76)
+    _step("abpn_blemish", "神经局部祛痘祛斑与祛纹…", 78)
     blemish_rgb = generate_blemish_delta(work_rgb, masks_f, faces, neutral_gray_u8=neutral_gray)
     wrinkle_rgb = generate_wrinkle_delta(work_rgb, masks_f, faces)
 
-    _step("clean_bg", "LaMa 神经防畸变背景底板重建…", 88)
+    _step("clean_bg", "神经防畸变背景底板重建…", 88)
     clean_bg = generate_clean_bg_plate(work_rgb, masks_f["person"])
 
     _step("saving", "写入缓存与纹理打包…", 95)
@@ -267,6 +277,7 @@ def _run_portrait_analysis_pipeline(
         "height": orig_h,
         "faces": faces,
         "pose": pose,
+        "poses": all_poses,
         "masks": mask_urls,
         "deltas": {
             "neutralGrayDelta": neutral_url,

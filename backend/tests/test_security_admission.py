@@ -467,11 +467,13 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
 # WEIGHT INTEGRITY: Pinned SHA-256 Manifest Verification & Tamper Rejection
 # ---------------------------------------------------------------------------
 def test_weights_manifest_sha256_verify_and_tamper_rejection():
-    """All 9 weights are pinned in weights_manifest.json, --verify-only succeeds on local weights,
+    """All weights are pinned in weights_manifest.json, --verify-only succeeds on local weights,
     and tampered files are strictly rejected by verify_weight_integrity().
     """
+    from app.config import MODEL_SPECS
+
     manifest = json.loads(WEIGHTS_MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
-    assert len(manifest) == 9
+    assert len(manifest) == len(MODEL_SPECS) >= 15
     for name, entry in manifest.items():
         assert len(entry["sha256"]) == 64, f"Invalid SHA-256 for {name}"
         assert entry["sizeBytes"] > 10_000, f"Invalid byte size for {name}"

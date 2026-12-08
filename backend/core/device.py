@@ -3,6 +3,10 @@
 Reads:
   - PIXCAKE_DEVICE=auto|cuda|cpu (default: auto)
   - PIXCAKE_VRAM_LIMIT_MB=4500   (default: 4500 MB safe budget for 6GB RTX 2060)
+  - PIXCAKE_MATTING_ENGINE=auto|ben2|birefnet_matting|birefnet_lite|birefnet|modnet
+  - PIXCAKE_FACE_PARSING_ENGINE=auto|easyportrait|mediapipe
+  - PIXCAKE_POSE_ENGINE=auto|rtmw|mediapipe
+  - PIXCAKE_INPAINT_ENGINE=auto|migan|lama
 """
 
 from __future__ import annotations
@@ -24,7 +28,10 @@ class DeviceInfo:
     vram_total_mb: int
     vram_limit_mb: int
     cpu_ram_limit_mb: int
-    matting_engine: str  # "birefnet" | "modnet"
+    matting_engine: str  # "ben2" | "birefnet_matting" | "birefnet_lite" | "modnet"
+    face_parsing_engine: str  # "easyportrait" | "mediapipe"
+    pose_engine: str  # "rtmw" | "mediapipe"
+    inpaint_engine: str  # "auto" | "migan" | "lama"
     unload_heavy_after_use: bool
     fp16_capable: bool
     ort_available_providers: Tuple[str, ...]
@@ -70,11 +77,37 @@ def _detect_ort_providers() -> Tuple[str, ...]:
 
 def _resolve_matting_engine(use_cuda: bool) -> str:
     req = os.environ.get("PIXCAKE_MATTING_ENGINE", "auto").strip().lower()
-    if req in ("birefnet", "modnet"):
+    if req == "birefnet":
+        return "birefnet_lite"
+    if req in ("ben2", "birefnet_matting", "birefnet_lite", "modnet"):
         return req
-    # On RTX 2060 CUDA, BiRefNet-Lite 1024px runs in ~45ms (~650MB VRAM).
-    # On CPU-first K3s pods, ear-guarded MODNet runs in ~0.35-2s (~143MB RSS vs 84s/6.8GB).
-    return "birefnet" if use_cuda else "modnet"
+    # On RTX 2060 CUDA: BEN2 Base 1024px FP16 (2025, MIT) runs on Tensor Cores (~50ms, ~720MB VRAM).
+    # On CPU-first K3s pods: ear-guarded MODNet runs in ~0.35-2s (~143MB RSS).
+    return "ben2" if use_cuda else "modnet"
+
+
+def _resolve_face_parsing_engine() -> str:
+    req = os.environ.get("PIXCAKE_FACE_PARSING_ENGINE", "auto").strip().lower()
+    if req in ("easyportrait", "mediapipe"):
+        return req
+    # EasyPortrait FPN-ResNet50 512px (WACV 2024, Apache-2.0) runs cleanly on both CUDA (~15ms) and CPU (~1.2s).
+    return "easyportrait"
+
+
+def _resolve_pose_engine(use_cuda: bool) -> str:
+    req = os.environ.get("PIXCAKE_POSE_ENGINE", "auto").strip().lower()
+    if req in ("rtmw", "mediapipe"):
+        return req
+    # On CUDA GPU: YOLOX-m + RTMW-x 133-keypoint multi-person whole-body pose (~22ms total).
+    # On CPU-first pods: lightweight MediaPipe Pose Lite keeps cold analysis snappy.
+    return "rtmw" if use_cuda else "mediapipe"
+
+
+def _resolve_inpaint_engine() -> str:
+    req = os.environ.get("PIXCAKE_INPAINT_ENGINE", "auto").strip().lower()
+    if req in ("auto", "migan", "lama"):
+        return req
+    return "auto"
 
 
 def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
@@ -83,8 +116,7 @@ def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
         return True
     if req in ("0", "false", "no", "off"):
         return False
-    # On CPU, release heavy on-demand ONNX sessions (LaMa / ABPN local) right after use
-    # so steady-state pod RSS stays compact (< 1GB).
+    # On CPU, release heavy on-demand ONNX sessions right after use so pod RSS stays compact.
     return not use_cuda
 
 
@@ -114,6 +146,9 @@ def detect_device() -> DeviceInfo:
         use_cuda = has_ort_cuda and (bool(gpu_name) or has_ort_cuda)
 
     matting_engine = _resolve_matting_engine(use_cuda)
+    face_parsing_engine = _resolve_face_parsing_engine()
+    pose_engine = _resolve_pose_engine(use_cuda)
+    inpaint_engine = _resolve_inpaint_engine()
     unload_heavy = _resolve_unload_heavy_after_use(use_cuda)
 
     if use_cuda:
@@ -132,6 +167,9 @@ def detect_device() -> DeviceInfo:
             vram_limit_mb=vram_limit_mb,
             cpu_ram_limit_mb=cpu_ram_limit,
             matting_engine=matting_engine,
+            face_parsing_engine=face_parsing_engine,
+            pose_engine=pose_engine,
+            inpaint_engine=inpaint_engine,
             unload_heavy_after_use=unload_heavy,
             fp16_capable=True,  # RTX 2060 Turing & newer support FP16 Tensor Cores
             ort_available_providers=providers,
@@ -146,6 +184,9 @@ def detect_device() -> DeviceInfo:
         vram_limit_mb=default_vram_limit,
         cpu_ram_limit_mb=cpu_ram_limit,
         matting_engine=matting_engine,
+        face_parsing_engine=face_parsing_engine,
+        pose_engine=pose_engine,
+        inpaint_engine=inpaint_engine,
         unload_heavy_after_use=unload_heavy,
         fp16_capable=False,
         ort_available_providers=providers,

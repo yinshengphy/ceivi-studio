@@ -1118,6 +1118,7 @@ export class PixCakeEngine {
     const assets = this.aiAssets;
     const faces = assets?.faces ?? [];
     const pose = assets?.pose ?? null;
+    const poses = assets?.poses;
     const bg = r.bodyBg.background;
 
     const bodyOrManualLiquify = hasActiveBodyOrManualLiquify(r, pose);
@@ -1140,7 +1141,8 @@ export class PixCakeEngine {
       faces,
       pose,
       srcAspect,
-      !useSeparatedBgFg
+      !useSeparatedBgFg,
+      poses
     );
     gl.bindBuffer(gl.ARRAY_BUFFER, this.liquifyPosVbo);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.liquifyMesh.positions);

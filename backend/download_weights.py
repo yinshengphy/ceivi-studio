@@ -34,6 +34,11 @@ def main() -> int:
         help="Ensure MODNet ONNX (~25MB, Apache-2.0) is downloaded and verified",
     )
     parser.add_argument(
+        "--with-birefnet-matting",
+        action="store_true",
+        help="Ensure BiRefNet-Matting Swin-L ONNX (~897MB, MIT) is downloaded and verified",
+    )
+    parser.add_argument(
         "--verify-only",
         action="store_true",
         help="Do not download; fail non-zero if any present weight fails SHA-256 verification",
@@ -44,6 +49,8 @@ def main() -> int:
         MODEL_SPECS["lama_inpaint"]["auto_download"] = True
     if args.with_modnet:
         MODEL_SPECS["modnet_portrait_matting"]["auto_download"] = True
+    if args.with_birefnet_matting:
+        MODEL_SPECS["birefnet_matting"]["auto_download"] = True
 
     ok = True
     for name, spec in MODEL_SPECS.items():

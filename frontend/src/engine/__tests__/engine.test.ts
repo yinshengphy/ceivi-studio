@@ -388,6 +388,51 @@ describe('liquifyMesh — 64x64 Mesh, Multi-Face Overrides, Body & Manual Stroke
       expect(Number.isFinite(mesh.positions[i])).toBe(true);
     }
   });
+
+  it('applies body reshaping across multiple RTMW-x detected persons in a group photo', () => {
+    const faceLeft = makeMockFace('face_1', 0.25, 0.22, 0.12);
+    const faceRight = makeMockFace('face_2', 0.75, 0.22, 0.12);
+
+    const makePoseAt = (cx: number): BodyPose => {
+      const lm: Array<[number, number, number]> = Array.from({ length: 33 }, () => [cx, 0.5, 0.9]);
+      lm[0] = [cx, 0.22, 0.95];
+      lm[11] = [cx - 0.08, 0.34, 0.95];
+      lm[12] = [cx + 0.08, 0.34, 0.95];
+      lm[23] = [cx - 0.06, 0.55, 0.95];
+      lm[24] = [cx + 0.06, 0.55, 0.95];
+      lm[25] = [cx - 0.05, 0.74, 0.9];
+      lm[26] = [cx + 0.05, 0.74, 0.9];
+      lm[27] = [cx - 0.05, 0.92, 0.9];
+      lm[28] = [cx + 0.05, 0.92, 0.9];
+      return { landmarks: lm, engine: 'rtmw_x_133', wholebodyCount: 133 };
+    };
+
+    const poseLeft = makePoseAt(0.25);
+    const poseRight = makePoseAt(0.75);
+    const recipe = createDefaultRecipe();
+    recipe.bodyBg.body.slimWaist = 90;
+
+    // Waist left-flank points on BOTH person 1 (x=0.25) and person 2 (x=0.75) should pull inward (+x)
+    const [dP1Left, dP1Right, dP2Left, dP2Right] = computeLiquifyDisplacements(
+      [
+        { x: 0.19, y: 0.47 },
+        { x: 0.31, y: 0.47 },
+        { x: 0.69, y: 0.47 },
+        { x: 0.81, y: 0.47 },
+      ],
+      recipe,
+      [faceLeft, faceRight],
+      poseLeft,
+      0.75,
+      true,
+      [poseLeft, poseRight]
+    );
+
+    expect(dP1Left.x).toBeGreaterThan(0.004);
+    expect(dP1Right.x).toBeLessThan(-0.004);
+    expect(dP2Left.x).toBeGreaterThan(0.004);
+    expect(dP2Right.x).toBeLessThan(-0.004);
+  });
 });
 
 describe('histogram, white balance & exporter helpers', () => {

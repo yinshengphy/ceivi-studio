@@ -266,6 +266,61 @@ def test_neutral_gray_soft_light_identity():
     assert int(np.abs(rs.apply_neutral_gray(rgb, gray).astype(int) - rgb.astype(int)).max()) <= 1
 
 
+def test_fusion_tiny_face_skips_before_loading_model(monkeypatch):
+    base = np.full((180, 270, 3), 120, dtype=np.uint8)
+    # Inter-ocular distance ~13px (< ~21px => matrix_scale > 6.0)
+    tiny_face = {
+        "keyPoints": {
+            "leftEye": [0.48, 0.42],
+            "rightEye": [0.53, 0.42],
+            "noseTip": [0.505, 0.46],
+            "mouthLeft": [0.485, 0.50],
+            "mouthRight": [0.525, 0.50],
+        }
+    }
+
+    def _forbid_load(name):
+        raise AssertionError(f"require_model({name!r}) must not be called when all faces are too small")
+
+    monkeypatch.setattr(rs.model_manager, "require_model", _forbid_load)
+    res = rs.run_retouchformer_fusion(base, [tiny_face], _full_skin_masks(180, 270), strength=0.6, session=None)
+    assert res.faces_processed == 0
+    assert res.info.get("skipped") == "face_too_small"
+    assert res.info.get("skippedTooSmall") == 1
+    assert np.array_equal(res.rgb, base)
+
+
+def test_fusion_unaligned_face_skips_before_loading_model(monkeypatch):
+    base = np.full((320, 320, 3), 120, dtype=np.uint8)
+    broken_face = {"id": "face_1", "keyPoints": {}, "landmarks": []}
+
+    def _forbid_load(name):
+        raise AssertionError(f"require_model({name!r}) must not be called when no face can be aligned")
+
+    monkeypatch.setattr(rs.model_manager, "require_model", _forbid_load)
+    res = rs.run_retouchformer_fusion(base, [broken_face], _full_skin_masks(320, 320), strength=0.6, session=None)
+    assert res.faces_processed == 0
+    assert res.info.get("skipped") == "no_aligned_faces"
+
+
+def test_extract_uncovered_face_rois_targets_only_missed_faces():
+    from app.algorithms.portrait import _extract_uncovered_face_rois
+
+    h, w = 682, 1024
+    mask = np.zeros((h, w), dtype=np.float32)
+    # Face A (already covered by full-frame detection) around (250, 220)
+    mask[180:260, 210:290] = 1.0
+    # Face B (missed by full-frame detection) around (610, 200)
+    mask[165:235, 575:645] = 1.0
+
+    existing = [[(215 / w, 185 / h), (285 / w, 255 / h)]]
+    rois = _extract_uncovered_face_rois(mask, existing, w, h)
+    assert len(rois) == 1
+    rx0, ry0, rx1, ry1 = rois[0]
+    assert rx0 < 575 and rx1 > 645 and ry0 < 165 and ry1 > 235
+    assert (rx1 - rx0) >= 160 and (ry1 - ry0) >= 160
+
+
 # ---------------------------------------------------------------------------
 # 3. Optional-model policy & API plumbing (no weights needed)
 # ---------------------------------------------------------------------------
@@ -329,7 +384,7 @@ def stubbed_pipeline(monkeypatch, tmp_path):
     calls: Dict[str, List[Any]] = {"deep": []}
     stubs = {
         "segment_selfie_multiclass": fake_seg,
-        "detect_faces": lambda rgb, hair_mask=None: [],
+        "detect_faces": lambda rgb, hair_mask=None, face_skin_mask=None: [],
         "build_semantic_masks": fake_masks,
         "generate_neutral_gray_delta": lambda rgb, masks, faces: np.full_like(rgb, 128),
         "generate_blemish_delta": lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy(),

@@ -372,16 +372,35 @@ def run_retouchformer_fusion(
             info={"skipped": "no_faces" if not faces else "zero_strength"},
         )
 
+    # Pre-validate face alignment & scale BEFORE loading the heavy GPU model so tiny or
+    # unaligned faces skip in <1ms without triggering GPU eviction/reload of RetouchFormer.
+    aligned_matrices: List[np.ndarray] = []
+    skipped_too_small = 0
+    for face in faces:
+        pts = face_five_points(face, w, h)
+        if pts is None:
+            continue
+        m = alignment_matrix(pts, ALIGN_SIZE)
+        # skip faces that are far too small to benefit (< ~21px inter-ocular => upscale > 6x)
+        if matrix_scale(m) > 6.0:
+            skipped_too_small += 1
+            continue
+        aligned_matrices.append(m)
+
+    if not aligned_matrices:
+        skip_reason = "face_too_small" if skipped_too_small > 0 else "no_aligned_faces"
+        return DeepRetouchResult(
+            rgb=base_rgb.copy(),
+            imperfection_mask=np.zeros((h, w), dtype=np.float32),
+            applied_gate=np.zeros((h, w), dtype=np.float32),
+            faces_processed=0,
+            timing_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            info={"skipped": skip_reason, "skippedTooSmall": skipped_too_small},
+        )
+
     try:
         sess = session if session is not None else model_manager.require_model(MODEL_NAME)
-        for face in faces:
-            pts = face_five_points(face, w, h)
-            if pts is None:
-                continue
-            m = alignment_matrix(pts, ALIGN_SIZE)
-            # skip faces that are far too small to benefit (< ~48px inter-ocular at 512 => upscale > 6x)
-            if matrix_scale(m) > 6.0:
-                continue
+        for m in aligned_matrices:
             aligned01 = warp_to_aligned(base01, m, ALIGN_SIZE)
             try:
                 if owns_session:

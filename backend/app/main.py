@@ -345,7 +345,7 @@ def _run_portrait_analysis_pipeline(
     seg = segment_selfie_multiclass(work_rgb)
 
     _step("landmarks", "478 点人脸关键点识别…", 42)
-    faces = detect_faces(work_rgb, hair_mask=seg["hair"])
+    faces = detect_faces(work_rgb, hair_mask=seg["hair"], face_skin_mask=seg.get("faceSkin"))
 
     _step("face_parsing", "512px EasyPortrait 精细五官解析…", 54)
     masks_f = build_semantic_masks(work_rgb, faces, precomputed_seg=seg)

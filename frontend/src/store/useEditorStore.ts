@@ -1197,7 +1197,14 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           };
         });
         if (wantDeep && res.deepRetouch?.applied === false && res.deepRetouch?.reason) {
-          get().addToast('warning', `深度祛瑕未生效：${res.deepRetouch.reason}`);
+          const reasonMap: Record<string, string> = {
+            no_faces: '未检测到人脸，已保留标准祛瑕',
+            face_too_small: '画面中人脸尺寸过小，已保留标准祛瑕',
+            no_aligned_faces: '人脸角度或清晰度不足，已保留标准祛瑕',
+            zero_strength: '祛瑕强度为 0',
+          };
+          const friendly = reasonMap[res.deepRetouch.reason] ?? res.deepRetouch.reason;
+          get().addToast('warning', `深度祛瑕未生效：${friendly}`);
         }
       } catch (err) {
         if (isAbortError(err)) return;

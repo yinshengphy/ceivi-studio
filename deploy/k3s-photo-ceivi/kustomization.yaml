@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: photo-ceivi
 resources:
   - ../k3s
+  - web.yaml
 
 images:
   - name: ceivi-studio
@@ -38,6 +39,21 @@ patches:
       - op: replace
         path: /metadata/annotations/traefik.ingress.kubernetes.io~1router.middlewares
         value: photo-ceivi-ceivi-upload-limit@kubernetescrd
+      - op: replace
+        path: /spec/rules/0/http/paths
+        value:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: ceivi-studio
+                port: {number: 8000}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ceivi-web
+                port: {number: 8080}
   - target:
       kind: ConfigMap
       name: ceivi-config

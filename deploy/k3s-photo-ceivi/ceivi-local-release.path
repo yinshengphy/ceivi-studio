@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the Ceivi build when GitHub notifies the host
+
+[Path]
+PathModified=/var/lib/ceivi-release-inbox/trigger
+Unit=ceivi-local-release.service
+
+[Install]
+WantedBy=multi-user.target

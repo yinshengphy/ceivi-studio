@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ceivi-web-releases
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: photo-ceivi
+    name: ceivi-web-releases
+  local:
+    path: /var/lib/ceivi-web
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [ubuntu-lab]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ceivi-web-releases
+  namespace: photo-ceivi
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ""
+  volumeName: ceivi-web-releases
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceivi-web-nginx
+  namespace: photo-ceivi
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr;
+    events {}
+    http {
+      include /etc/nginx/mime.types;
+      access_log /dev/stdout;
+      client_body_temp_path /tmp/client;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      server {
+        listen 8080;
+        root /web/current;
+        location = /release.json {
+          add_header Cache-Control "no-store" always;
+          try_files $uri =503;
+        }
+        location ^~ /assets/ {
+          root /web/shared;
+          add_header Cache-Control "public, max-age=31536000, immutable";
+          try_files $uri =404;
+        }
+        location / {
+          add_header Cache-Control "no-cache" always;
+          try_files $uri /index.html =503;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ceivi-web
+  namespace: photo-ceivi
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: ceivi-web}
+  template:
+    metadata:
+      labels: {app: ceivi-web}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx@sha256:7068961d45b07b2af510ac002e9daa63a1d3eba2111202d6768798690800fffd
+          command: [nginx, -c, /etc/ceivi/nginx.conf, -g, "daemon off;"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports: [{name: http, containerPort: 8080}]
+          resources:
+            requests: {cpu: 25m, memory: 24Mi}
+            limits: {cpu: 500m, memory: 96Mi}
+          readinessProbe:
+            httpGet: {path: /release.json, port: http}
+            periodSeconds: 2
+          volumeMounts:
+            - {name: content, mountPath: /web, readOnly: true}
+            - {name: conf, mountPath: /etc/ceivi, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: content
+          persistentVolumeClaim: {claimName: ceivi-web-releases, readOnly: true}
+        - name: conf
+          configMap: {name: ceivi-web-nginx}
+        - name: tmp
+          emptyDir: {sizeLimit: 32Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ceivi-web
+  namespace: photo-ceivi
+spec:
+  selector: {app: ceivi-web}
+  ports: [{port: 8080, targetPort: http, name: http}]

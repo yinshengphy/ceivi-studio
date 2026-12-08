@@ -1,7 +1,14 @@
-name: Build and publish CPU image
+name: Ceivi build and public release
 
 on:
   push:
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
+      - Dockerfile
+      - .dockerignore
+      - start.sh
+  pull_request:
   workflow_dispatch:
     inputs:
       export_image:
@@ -18,10 +25,9 @@ permissions:
 
 jobs:
   build:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    outputs:
-      production: ${{ steps.publish.outputs.production }}
     permissions:
       contents: read
       packages: write
@@ -93,7 +99,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the tested image
-        id: publish
         if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -102,19 +107,12 @@ jobs:
           docker push "$image"
           docker tag "$image" "$IMAGE:candidate"
           docker push "$IMAGE:candidate"
-          head="$(git ls-remote origin refs/heads/main | cut -f1)"
-          if [ "$head" = "$GITHUB_SHA" ]; then
-            docker tag "$image" "$IMAGE:production"
-            docker push "$IMAGE:production"
-            echo "production=true" >> "$GITHUB_OUTPUT"
-          fi
 
   verify-production:
     name: Verify the public deployment
-    needs: build
-    if: needs.build.outputs.production == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 15
     environment:
       name: production
       url: https://photo.ceivi.com/
@@ -123,11 +121,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          deadline=$((SECONDS + 270))
+          deadline=$((SECONDS + 840))
           while (( SECONDS < deadline )); do
             if curl -fsS --max-time 8 \
+              "https://photo.ceivi.com/release.json?verify=$GITHUB_RUN_ID-$SECONDS" -o release.json \
+              && backend="$(jq -er --arg revision "$GITHUB_SHA" \
+                'select(.revision == $revision) | .backendRevision | select(test("^[a-f0-9]{40}$"))' release.json)" \
+              && curl -fsS --max-time 8 \
               "https://photo.ceivi.com/api/health?verify=$GITHUB_RUN_ID-$SECONDS" -o health.json \
-              && jq -e --arg revision "$GITHUB_SHA" \
+              && jq -e --arg revision "$backend" \
                 '.revision == $revision and .status == "ok" and .device == "cpu"
                  and .authMode == "off" and .missing_required_models == []' health.json >/dev/null; then
               echo "Production is serving $GITHUB_SHA"

@@ -4,6 +4,7 @@
 # Model weights (~722 MB) are intentionally NOT baked into the app image; mount them via K3s PVC
 # at /app/backend/weights (or run the provided K3s initContainer / download_weights.py).
 
+ARG CEIVI_RUNTIME_BASE=runtime-base
 FROM --platform=linux/amd64 node:22-bookworm-slim AS frontend-builder
 ARG CEIVI_INCLUDE_DEMO_ASSETS=0
 ARG CEIVI_RUN_FRONTEND_TESTS=0
@@ -20,7 +21,7 @@ RUN if [ "${CEIVI_INCLUDE_DEMO_ASSETS}" != "1" ]; then \
       npx tsc --noEmit && npm run build; \
     fi
 
-FROM --platform=linux/amd64 python:3.12-slim-bookworm AS runtime
+FROM --platform=linux/amd64 python:3.12-slim-bookworm AS runtime-base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -63,12 +64,13 @@ RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
     && install -d -o 10001 -g 10001 /app/backend/weights /app/backend/cache
 
+FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
+USER root
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core
 COPY --chown=10001:10001 backend/weights_manifest.json /app/backend/weights_manifest.json
 COPY --chown=10001:10001 --chmod=755 backend/download_weights.py /app/backend/download_weights.py
 COPY --chown=10001:10001 --chmod=755 start.sh /app/start.sh
-COPY --chown=10001:10001 --from=frontend-builder /src/frontend/dist /app/frontend/dist
 
 USER ceivi
 EXPOSE 8000
@@ -79,3 +81,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
 
 CMD ["python3", "-m", "uvicorn", "app.main:app", "--app-dir", "/app/backend", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips=*"]
+
+FROM backend-runtime AS runtime
+COPY --chown=10001:10001 --from=frontend-builder /src/frontend/dist /app/frontend/dist

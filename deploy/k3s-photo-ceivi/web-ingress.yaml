@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ceivi-studio
+  namespace: photo-ceivi
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web
+    traefik.ingress.kubernetes.io/router.middlewares: photo-ceivi-ceivi-upload-limit@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: photo.ceivi.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: ceivi-studio
+                port: {number: 8000}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ceivi-web
+                port: {number: 8080}

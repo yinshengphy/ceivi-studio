@@ -1,0 +1,16 @@
+[Unit]
+Description=Loopback registry for Ceivi production images
+
+[Service]
+User=ceivi-build
+ExecStart=/usr/local/libexec/ceivi-docker-registry serve /etc/ceivi-local-registry.yaml
+StateDirectory=ceivi-local-registry
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

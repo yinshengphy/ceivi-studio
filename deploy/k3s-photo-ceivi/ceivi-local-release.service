@@ -1,0 +1,12 @@
+[Unit]
+Description=Build and deploy the latest Ceivi main on the K3s host
+After=network-online.target k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/ceivi-local-release.py
+StateDirectory=ceivi-local-release
+StateDirectoryMode=0700
+CPUQuota=400%
+MemoryMax=4200M
+TimeoutStartSec=40min

@@ -1,0 +1,18 @@
+[Unit]
+Description=Ceivi GitHub push receiver
+After=k3s.service
+
+[Service]
+User=ceivi-hook
+ExecStart=/usr/bin/python3 /usr/local/libexec/ceivi-github-hook.py
+LoadCredential=github-secret:/etc/ceivi-release/github-secret
+StateDirectory=ceivi-release-inbox
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

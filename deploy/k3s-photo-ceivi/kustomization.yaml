@@ -5,11 +5,12 @@ namespace: photo-ceivi
 resources:
   - ../k3s
   - web.yaml
+  - github-hook.yaml
 
 images:
   - name: ceivi-studio
-    newName: ghcr.io/yinshengphy/ceivi-studio
-    newTag: candidate
+    newName: 127.0.0.1:18463/ceivi-backend
+    digest: sha256:c4203a9b0905b0246b8fecbb215aeb1985c50cf527427249a4cae3841314860d
 
 patches:
   - target:

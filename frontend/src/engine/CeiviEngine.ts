@@ -1,4 +1,3 @@
-import { DEMO_BACKGROUNDS } from '../data/demoManifest';
 import { getLutStripForStyle } from '../presets/lutBakery';
 import {
   HSL_COLORS,
@@ -59,6 +58,10 @@ export interface EngineOptions {
   maxPreviewEdge?: number;
   /** Optional callback invoked right after every completed GPU frame */
   onRender?: (canvas: HTMLCanvasElement) => void;
+  /** Optional callback invoked when the browser loses the WebGL2 context */
+  onContextLost?: () => void;
+  /** Optional callback invoked after the WebGL2 context and textures are restored */
+  onContextRestored?: () => void;
 }
 
 export interface EngineCapabilities {
@@ -166,32 +169,35 @@ export class CeiviEngine {
   private gl: WebGL2RenderingContext;
   private maxPreviewEdge: number;
   private onRender?: (canvas: HTMLCanvasElement) => void;
+  private onContextLost?: () => void;
+  private onContextRestored?: () => void;
   private disposed = false;
+  private contextLost = false;
 
   // Capabilities & FBO format
   private floatFboSupported = false;
-  private fboInternalFormat: number;
-  private fboType: number;
+  private fboInternalFormat!: number;
+  private fboType!: number;
   private maxTextureSize = 4096;
   private rendererName = 'WebGL2';
 
   // Shader programs
-  private progPass1: ProgramBundle;
-  private progPass2: ProgramBundle;
-  private progPass3Bg: ProgramBundle;
-  private progPass3Fg: ProgramBundle;
-  private progPass4: ProgramBundle;
-  private progPass5: ProgramBundle;
-  private progBypass: ProgramBundle;
+  private progPass1!: ProgramBundle;
+  private progPass2!: ProgramBundle;
+  private progPass3Bg!: ProgramBundle;
+  private progPass3Fg!: ProgramBundle;
+  private progPass4!: ProgramBundle;
+  private progPass5!: ProgramBundle;
+  private progBypass!: ProgramBundle;
 
   // Geometry buffers
-  private quadVao: WebGLVertexArrayObject;
-  private quadVbo: WebGLBuffer;
-  private liquifyMesh: LiquifyMeshGeometry;
-  private liquifyVao: WebGLVertexArrayObject;
-  private liquifyPosVbo: WebGLBuffer;
-  private liquifyUvVbo: WebGLBuffer;
-  private liquifyEbo: WebGLBuffer;
+  private quadVao!: WebGLVertexArrayObject;
+  private quadVbo!: WebGLBuffer;
+  private liquifyMesh!: LiquifyMeshGeometry;
+  private liquifyVao!: WebGLVertexArrayObject;
+  private liquifyPosVbo!: WebGLBuffer;
+  private liquifyUvVbo!: WebGLBuffer;
+  private liquifyEbo!: WebGLBuffer;
 
   // FBO pool (allocated to working resolution)
   private fbo1: FboTarget | null = null;
@@ -205,16 +211,16 @@ export class CeiviEngine {
   private naturalHeight = 0;
 
   // Placeholder textures (ensure every bound sampler is always valid)
-  private blackTex: WebGLTexture;
-  private neutralGrayTex: WebGLTexture;
-  private identityLutTex: WebGLTexture;
-  private curveTex: WebGLTexture;
-  private makeupColorTex: WebGLTexture;
-  private makeupLightTex: WebGLTexture;
-  private maskPackATex: WebGLTexture;
-  private maskPackBTex: WebGLTexture;
-  private maskPackCTex: WebGLTexture;
-  private brushMasksTex: WebGLTexture;
+  private blackTex!: WebGLTexture;
+  private neutralGrayTex!: WebGLTexture;
+  private identityLutTex!: WebGLTexture;
+  private curveTex!: WebGLTexture;
+  private makeupColorTex!: WebGLTexture;
+  private makeupLightTex!: WebGLTexture;
+  private maskPackATex!: WebGLTexture;
+  private maskPackBTex!: WebGLTexture;
+  private maskPackCTex!: WebGLTexture;
+  private brushMasksTex!: WebGLTexture;
 
   // Source image texture & CPU readback cache (for eyedropper)
   private baseTex: WebGLTexture | null = null;
@@ -261,10 +267,72 @@ export class CeiviEngine {
   private maskScratchCanvas: HTMLCanvasElement | null = null;
   private maskScratchCtx: CanvasRenderingContext2D | null = null;
 
+  private readonly handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    if (this.disposed) return;
+    this.contextLost = true;
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    // Clear invalidated GPU handles without calling gl.delete* on a lost context
+    this.fbo1 = null;
+    this.fbo2 = null;
+    this.fboBg = null;
+    this.fbo3 = null;
+    this.fbo4 = null;
+    this.baseTex = null;
+    this.textureCache.clear();
+    this.loadingPromises.clear();
+    this.maskPackGen++;
+    this.committedMaskPackSignature = '';
+    this.inflightMaskPackSignature = '';
+    this.inflightMaskPackPromise = null;
+    this.hasPackedMasks = false;
+    this.hasPersonMask = false;
+    this.hasWrinkleMasks = false;
+    this.brushPackGen++;
+    this.committedBrushSignature = '';
+    this.inflightBrushSignature = '';
+    this.curveSignature = '';
+    this.makeupSignature = '';
+    this.onContextLost?.();
+  };
+
+  private readonly handleContextRestored = (): void => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    try {
+      this.initGpuResources();
+      if (this.originalReadbackCanvas && this.workWidth > 0 && this.workHeight > 0) {
+        this.baseTex = this.uploadImageTexture(this.originalReadbackCanvas, true);
+        const w = this.workWidth;
+        const h = this.workHeight;
+        this.workWidth = 0;
+        this.workHeight = 0;
+        this.ensureFbos(w, h);
+      } else if (this.currentImageUrl) {
+        const url = this.currentImageUrl;
+        this.currentImageUrl = null;
+        void this.loadImage(url);
+      }
+      if (this.aiAssets) {
+        void this.setAiAssets(this.aiAssets);
+      }
+      this.preloadRecipeTextures(this.recipe);
+      this.scheduleRender();
+      this.onContextRestored?.();
+    } catch (err) {
+      console.error('[CeiviEngine] Failed to restore WebGL2 context', err);
+    }
+  };
+
   constructor(canvas: HTMLCanvasElement, options: EngineOptions = {}) {
     this.canvas = canvas;
     this.maxPreviewEdge = options.maxPreviewEdge ?? 1600;
     this.onRender = options.onRender;
+    this.onContextLost = options.onContextLost;
+    this.onContextRestored = options.onContextRestored;
 
     const gl = canvas.getContext('webgl2', {
       alpha: true,
@@ -281,6 +349,14 @@ export class CeiviEngine {
     }
 
     this.gl = gl;
+    this.initGpuResources();
+
+    canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+  }
+
+  private initGpuResources(): void {
+    const gl = this.gl;
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
 
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
@@ -362,6 +438,10 @@ export class CeiviEngine {
     this.brushMasksTex = this.createSolidTexture(0, 0, 0, 0);
   }
 
+  public isContextLost(): boolean {
+    return this.contextLost || (typeof this.gl.isContextLost === 'function' && this.gl.isContextLost());
+  }
+
   public getCapabilities(): EngineCapabilities {
     return {
       webgl2: true,
@@ -409,10 +489,12 @@ export class CeiviEngine {
     this.hasPersonMask = false;
     this.hasWrinkleMasks = false;
     this.teethMaskUrl = null;
-    const empty = new Uint8Array([0, 0, 0, 0]);
-    this.uploadRgbaBytes(this.maskPackATex, 1, 1, empty);
-    this.uploadRgbaBytes(this.maskPackBTex, 1, 1, empty);
-    this.uploadRgbaBytes(this.maskPackCTex, 1, 1, empty);
+    if (!this.isContextLost()) {
+      const empty = new Uint8Array([0, 0, 0, 0]);
+      this.uploadRgbaBytes(this.maskPackATex, 1, 1, empty);
+      this.uploadRgbaBytes(this.maskPackBTex, 1, 1, empty);
+      this.uploadRgbaBytes(this.maskPackCTex, 1, 1, empty);
+    }
   }
 
   /**
@@ -485,6 +567,12 @@ export class CeiviEngine {
       }
     }
 
+    if (this.isContextLost()) {
+      this.workWidth = targetW;
+      this.workHeight = targetH;
+      return { width: targetW, height: targetH };
+    }
+
     const gl = this.gl;
     if (this.baseTex) {
       gl.deleteTexture(this.baseTex);
@@ -508,6 +596,7 @@ export class CeiviEngine {
     if (this.disposed) return;
 
     this.aiAssets = assets;
+    if (this.isContextLost()) return;
 
     if (!assets) {
       this.resetPackedMasks();
@@ -626,16 +715,17 @@ export class CeiviEngine {
     if (this.disposed) return;
     if (recipe) {
       this.recipe = recipe;
-      this.preloadRecipeTextures(recipe);
+      if (!this.isContextLost()) this.preloadRecipeTextures(recipe);
     }
     if (options) {
       this.renderOptions = { ...options };
     }
+    if (this.isContextLost()) return;
     if (this.rafId !== null) return;
     if (typeof requestAnimationFrame === 'function') {
       this.rafId = requestAnimationFrame(() => {
         this.rafId = null;
-        if (!this.disposed) {
+        if (!this.disposed && !this.isContextLost()) {
           this.renderNow();
         }
       });
@@ -708,7 +798,7 @@ export class CeiviEngine {
    * Synchronously execute the complete non-destructive WebGL2 rendering pipeline onto `this.canvas`.
    */
   public renderNow(recipe?: EditRecipe, options?: RenderOptions): void {
-    if (this.disposed) return;
+    if (this.disposed || this.isContextLost()) return;
     if (recipe) {
       this.recipe = recipe;
       this.preloadRecipeTextures(recipe);
@@ -723,8 +813,82 @@ export class CeiviEngine {
     const gl = this.gl;
     const r = this.recipe;
     const opts = this.renderOptions;
+    const frame = this.computeOutputFrame(r, opts);
 
-    // Resolve active crop rectangle (honoring ignoreCrop during interactive Crop tool)
+    if (this.canvas.width !== frame.outW || this.canvas.height !== frame.outH) {
+      this.canvas.width = frame.outW;
+      this.canvas.height = frame.outH;
+    }
+
+    // Fast path: Bypass edits (Before/After original comparison)
+    if (opts.bypassEdits) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, frame.outW, frame.outH);
+      gl.disable(gl.BLEND);
+      this.useProgram(this.progBypass);
+      this.bindTex(0, this.baseTex, this.progBypass, 'uBaseTex');
+      this.set1f(this.progBypass, 'uSrcAspect', frame.frameAspect);
+      this.set4f(this.progBypass, 'uCropRect', frame.crop.x, frame.crop.y, frame.crop.w, frame.crop.h);
+      this.set1f(this.progBypass, 'uRotationRad', frame.rotRad);
+      this.set2f(this.progBypass, 'uFlip', r.geometry.flipH ? 1 : 0, r.geometry.flipV ? 1 : 0);
+      this.set1i(this.progBypass, 'uQuarterTurns', frame.quarterTurns);
+      this.set4f(this.progBypass, 'uTileRect', 0, 0, 1, 1);
+      this.drawFullscreenQuad();
+      this.onRender?.(this.canvas);
+      return;
+    }
+
+    this.runIntermediatePasses(r, opts, frame.srcAspect);
+    this.drawPass5(r, frame, frame.outW, frame.outH, 0, 0, frame.outW, frame.outH);
+    this.onRender?.(this.canvas);
+  }
+
+  /**
+   * Run PASS1..PASS4 once into internal FBOs so an exporter can stream arbitrarily large
+   * full-resolution output tiles via `renderPass5Tile` without allocating a huge drawingBuffer.
+   */
+  public preparePassesForExport(
+    recipe?: EditRecipe,
+    options?: RenderOptions
+  ): { outW: number; outH: number } | null {
+    if (this.disposed || this.isContextLost()) return null;
+    if (recipe) {
+      this.recipe = recipe;
+      this.preloadRecipeTextures(recipe);
+    }
+    if (options) {
+      this.renderOptions = { ...options };
+    }
+    if (!this.baseTex || this.workWidth <= 0 || this.workHeight <= 0) return null;
+    if (!this.fbo1 || !this.fbo2 || !this.fboBg || !this.fbo3 || !this.fbo4) return null;
+
+    const frame = this.computeOutputFrame(this.recipe, this.renderOptions);
+    this.runIntermediatePasses(this.recipe, this.renderOptions, frame.srcAspect);
+    return { outW: frame.outW, outH: frame.outH };
+  }
+
+  /**
+   * Render a single output sub-tile `(tileX, tileY, tileW, tileH)` (Canvas2D top-left pixels)
+   * of a `(fullOutW, fullOutH)` target using the FBO4 result prepared by `preparePassesForExport`.
+   */
+  public renderPass5Tile(
+    fullOutW: number,
+    fullOutH: number,
+    tileX: number,
+    tileY: number,
+    tileW: number,
+    tileH: number
+  ): void {
+    if (this.disposed || this.isContextLost() || !this.fbo4) return;
+    if (this.canvas.width !== tileW || this.canvas.height !== tileH) {
+      this.canvas.width = tileW;
+      this.canvas.height = tileH;
+    }
+    const frame = this.computeOutputFrame(this.recipe, this.renderOptions);
+    this.drawPass5(this.recipe, frame, fullOutW, fullOutH, tileX, tileY, tileW, tileH);
+  }
+
+  private computeOutputFrame(r: EditRecipe, opts: RenderOptions) {
     const crop: CropRect =
       !opts.ignoreCrop && r.geometry.crop
         ? {
@@ -735,70 +899,65 @@ export class CeiviEngine {
           }
         : { x: 0, y: 0, w: 1, h: 1 };
 
-    const outW = Math.max(1, Math.round(this.workWidth * crop.w));
-    const outH = Math.max(1, Math.round(this.workHeight * crop.h));
-    if (this.canvas.width !== outW || this.canvas.height !== outH) {
-      this.canvas.width = outW;
-      this.canvas.height = outH;
-    }
-
+    // Quarter turns swap the display frame dimensions; crop/straighten/flip live in that frame.
+    const quarterTurns = (((Math.round(r.geometry.quarterTurns ?? 0)) % 4) + 4) % 4;
+    const frameW = quarterTurns % 2 === 1 ? this.workHeight : this.workWidth;
+    const frameH = quarterTurns % 2 === 1 ? this.workWidth : this.workHeight;
+    const outW = Math.max(1, Math.round(frameW * crop.w));
+    const outH = Math.max(1, Math.round(frameH * crop.h));
     const srcAspect = this.workWidth / Math.max(1, this.workHeight);
+    const frameAspect = frameW / Math.max(1, frameH);
     const outAspect = outW / Math.max(1, outH);
     const rotRad = ((r.geometry.rotation || 0) * Math.PI) / 180;
+    return { crop, quarterTurns, frameW, frameH, outW, outH, srcAspect, frameAspect, outAspect, rotRad };
+  }
 
-    // Fast path: Bypass edits (Before/After original comparison)
-    if (opts.bypassEdits) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, outW, outH);
-      gl.disable(gl.BLEND);
-      this.useProgram(this.progBypass);
-      this.bindTex(0, this.baseTex, this.progBypass, 'uBaseTex');
-      this.set1f(this.progBypass, 'uSrcAspect', srcAspect);
-      this.set4f(this.progBypass, 'uCropRect', crop.x, crop.y, crop.w, crop.h);
-      this.set1f(this.progBypass, 'uRotationRad', rotRad);
-      this.set2f(this.progBypass, 'uFlip', r.geometry.flipH ? 1 : 0, r.geometry.flipV ? 1 : 0);
-      this.drawFullscreenQuad();
-      this.onRender?.(this.canvas);
-      return;
-    }
-
-    // ------------------------------------------------------------------
+  private runIntermediatePasses(r: EditRecipe, opts: RenderOptions, srcAspect: number): void {
     // PASS 1: AI Deltas + Multi-Face Overrides + Pure-GPU Skin & Tone -> fbo1
-    // ------------------------------------------------------------------
     this.runPass1(r);
-
-    // ------------------------------------------------------------------
     // PASS 2: Procedural Makeup + Eyes/Teeth + Hair Gloss -> fbo2
-    // ------------------------------------------------------------------
     this.runPass2(r);
-
-    // ------------------------------------------------------------------
     // PASS 3: Static BG / Bokeh + 60fps Anti-Distortion Liquify Mesh -> fbo3
-    // ------------------------------------------------------------------
     this.runPass3(r, srcAspect);
-
-    // ------------------------------------------------------------------
     // PASS 4: Relight + Full Color Grading + Curves + HSL + 3D LUTs + Local Masks -> fbo4
-    // ------------------------------------------------------------------
     this.runPass4(r, opts);
+  }
 
-    // ------------------------------------------------------------------
-    // PASS 5: Unsharp Mask + Geometry (Crop/Rot/Flip/Dist) + Vignette + Grain -> Screen
-    // ------------------------------------------------------------------
+  private drawPass5(
+    r: EditRecipe,
+    frame: ReturnType<CeiviEngine['computeOutputFrame']>,
+    fullOutW: number,
+    fullOutH: number,
+    tileX: number,
+    tileY: number,
+    tileW: number,
+    tileH: number
+  ): void {
+    const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, outW, outH);
+    gl.viewport(0, 0, tileW, tileH);
     gl.disable(gl.BLEND);
 
     const p5 = this.progPass5;
     this.useProgram(p5);
-    this.bindTex(0, this.fbo4.tex, p5, 'uInputTex');
+    this.bindTex(0, this.fbo4!.tex, p5, 'uInputTex');
     this.set2f(p5, 'uTexelSize', 1 / this.workWidth, 1 / this.workHeight);
-    this.set1f(p5, 'uSrcAspect', srcAspect);
-    this.set1f(p5, 'uOutAspect', outAspect);
-    this.set4f(p5, 'uCropRect', crop.x, crop.y, crop.w, crop.h);
-    this.set1f(p5, 'uRotationRad', rotRad);
+    this.set1f(p5, 'uSrcAspect', frame.frameAspect);
+    this.set1f(p5, 'uOutAspect', fullOutW / Math.max(1, fullOutH));
+    this.set4f(p5, 'uCropRect', frame.crop.x, frame.crop.y, frame.crop.w, frame.crop.h);
+    this.set1f(p5, 'uRotationRad', frame.rotRad);
     this.set2f(p5, 'uFlip', r.geometry.flipH ? 1 : 0, r.geometry.flipV ? 1 : 0);
+    this.set1i(p5, 'uQuarterTurns', frame.quarterTurns);
     this.set1f(p5, 'uDistortion', (r.geometry.distortion || 0) / 100);
+    this.set4f(
+      p5,
+      'uTileRect',
+      tileX / Math.max(1, fullOutW),
+      tileY / Math.max(1, fullOutH),
+      tileW / Math.max(1, fullOutW),
+      tileH / Math.max(1, fullOutH)
+    );
+    this.set2f(p5, 'uTilePixelOffset', tileX, fullOutH - tileY - tileH);
     this.set1f(p5, 'uSharpen', (r.color.sharpen || 0) / 100);
     this.set1f(
       p5,
@@ -808,8 +967,6 @@ export class CeiviEngine {
     this.set1f(p5, 'uGrain', (r.color.grain || 0) / 100);
     this.set1f(p5, 'uVignette', (r.color.vignette || 0) / 100);
     this.drawFullscreenQuad();
-
-    this.onRender?.(this.canvas);
   }
 
   /**
@@ -821,9 +978,18 @@ export class CeiviEngine {
     if (this.disposed) return;
     this.disposed = true;
 
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost, false);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
+
     if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
+    }
+
+    if (this.isContextLost()) {
+      this.textureCache.clear();
+      this.loadingPromises.clear();
+      return;
     }
 
     const gl = this.gl;
@@ -1420,14 +1586,8 @@ export class CeiviEngine {
 
   private resolveBackgroundImageUrl(r: EditRecipe): string | null {
     const bg = r.bodyBg.background;
-    if (bg.mode === 'custom') return bg.customBgUrl || null;
-    if (bg.mode === 'preset') {
-      if (bg.customBgUrl) return bg.customBgUrl;
-      if (bg.presetBgId) {
-        const found = DEMO_BACKGROUNDS.find((item) => item.id === bg.presetBgId);
-        return found?.url ?? null;
-      }
-    }
+    // Preset backgrounds are generated client-side and stored as data URLs in customBgUrl.
+    if (bg.mode === 'custom' || bg.mode === 'preset') return bg.customBgUrl || null;
     return null;
   }
 
@@ -1706,6 +1866,7 @@ export class CeiviEngine {
   }
 
   private ensureCachedTexture(url: string): Promise<CachedTextureEntry | null> {
+    if (this.isContextLost()) return Promise.resolve(null);
     const existing = this.textureCache.get(url);
     if (existing) return Promise.resolve(existing);
     const inflight = this.loadingPromises.get(url);
@@ -1713,7 +1874,7 @@ export class CeiviEngine {
 
     const promise = loadHtmlImage(url)
       .then((img) => {
-        if (this.disposed) return null;
+        if (this.disposed || this.isContextLost()) return null;
         // Evict oldest entries if cache grows beyond 48 GPU textures to keep VRAM lean
         if (this.textureCache.size >= 48) {
           const oldestKey = this.textureCache.keys().next().value;

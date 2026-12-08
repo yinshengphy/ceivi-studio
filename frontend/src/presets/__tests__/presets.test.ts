@@ -1,607 +1,768 @@
 import { describe, expect, it } from 'vitest';
 import {
-  LUT_STRIP_HEIGHT,
-  LUT_STRIP_WIDTH,
-  createDefaultLocalMask,
-  createDefaultRecipe,
-} from '../../types/recipe';
-import {
+  ADAPTIVE_LIMITS,
   BUILTIN_PRESETS,
+  COLOR_LUT_STYLE_IDS,
+  LUT_3D_SIZE,
+  LUT_STRIP_HEIGHT,
+  LUT_STRIP_URLS,
+  LUT_STRIP_WIDTH,
   LUT_STYLE_IDS,
-  SHARE_CODE_PREFIX,
+  PRESET_CATEGORIES,
+  applyPresetToColor,
   applyPresetToRecipe,
-  bakeLutRgba,
-  clearLutCache,
-  createCustomPresetFromRecipe,
-  decodePresetShareCode,
-  encodePresetShareCode,
-  evaluateLutStyleRgb,
+  computeAdaptiveBase,
+  computeImageStats,
   getLutStripForStyle,
-  parseCubeText,
-  parseCubeToPreset,
-  parseXmpText,
-  parseXmpToPreset,
-  readPngDimensionsFromDataUrl,
+  isLutStyleId,
+  resolvePresetOffsets,
+  solveWhiteBalance,
+  type ImageLike,
+  type ImageStats,
 } from '../index';
+import { hueDelta, srgbToOklch } from '../imageStats';
+import {
+  createDefaultRecipe,
+  deepClone,
+  type EditRecipe,
+  type PresetCategory,
+} from '../../types/recipe';
 
-/** Helper: generates a synthetic .cube text for arbitrary N³ with an analytic RGB transform */
-function generateSyntheticCube(
-  size: number,
-  title: string,
-  fn: (r: number, g: number, b: number) => [number, number, number],
-  domainMin: [number, number, number] = [0, 0, 0],
-  domainMax: [number, number, number] = [1, 1, 1],
-): string {
-  const lines: string[] = [
-    '# Generated synthetic 3D LUT for testing',
-    `TITLE "${title}"`,
-    `LUT_3D_SIZE ${size}`,
-    `DOMAIN_MIN ${domainMin.join(' ')}`,
-    `DOMAIN_MAX ${domainMax.join(' ')}`,
-    '',
+const INLINE_LUT_PNGS = import.meta.glob<string>('../luts/*.png', {
+  query: '?inline',
+  import: 'default',
+  eager: true,
+});
+
+// ---------------------------------------------------------------------------
+// Test image helpers
+// ---------------------------------------------------------------------------
+
+function makeSolidRgba(
+  r: number,
+  g: number,
+  b: number,
+  width = 32,
+  height = 32,
+): ImageLike {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    data[i * 4] = r;
+    data[i * 4 + 1] = g;
+    data[i * 4 + 2] = b;
+    data[i * 4 + 3] = 255;
+  }
+  return { data, width, height };
+}
+
+/** Smooth horizontal grayscale gradient spanning [lo, hi] in 0..255 with optional RGB gain. */
+function makeGradientRgba(
+  lo: number,
+  hi: number,
+  gain: [number, number, number] = [1, 1, 1],
+  width = 64,
+  height = 32,
+): ImageLike {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const t = width > 1 ? x / (width - 1) : 0.5;
+      const base = lo + (hi - lo) * t;
+      const idx = (y * width + x) * 4;
+      data[idx] = Math.max(0, Math.min(255, Math.round(base * gain[0])));
+      data[idx + 1] = Math.max(0, Math.min(255, Math.round(base * gain[1])));
+      data[idx + 2] = Math.max(0, Math.min(255, Math.round(base * gain[2])));
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, width, height };
+}
+
+function makeRichRecipe(): EditRecipe {
+  const r = createDefaultRecipe();
+  r.color.exposure = 0.15;
+  r.color.contrast = 5;
+  r.color.temp = -4;
+  r.color.hsl.orange = { h: 2, s: -3, l: 4 };
+  r.portrait.global.skin.smooth = 42;
+  r.portrait.global.skin.neutralGray = 35;
+  r.portrait.global.skin.whiten = 18;
+  r.portrait.global.blemish.acne = 55;
+  r.portrait.global.liquify.slimFace = 25;
+  r.portrait.global.liquify.bigEyes = 15;
+  r.portrait.global.eyesTeeth.eyeBright = 30;
+  r.portrait.global.makeup.lipstick = 22;
+  r.portrait.global.hair.crownVolume = 10;
+  r.portrait.faceOverrides['face-1'] = { skin: { smooth: 60 } };
+  r.bodyBg.body.slimWaist = 20;
+  r.bodyBg.background.mode = 'solid';
+  r.bodyBg.background.solidColor = '#336699';
+  r.bodyBg.background.bokehBlur = 40;
+  r.bodyBg.relight.intensity = 25;
+  r.bodyBg.enhance.detail = 15;
+  r.geometry.crop = { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
+  r.geometry.rotation = 3.5;
+  r.geometry.flipH = true;
+  r.geometry.quarterTurns = 1;
+  r.manual.liquifyStrokes = [
+    {
+      id: 'stroke-1',
+      mode: 'push',
+      points: [
+        { x: 0.2, y: 0.3 },
+        { x: 0.25, y: 0.35 },
+      ],
+      radius: 0.08,
+      strength: 45,
+    },
   ];
-  const inv = 1 / (size - 1);
-  // Adobe .cube order: B outer, G middle, R inner (fastest)
-  for (let b = 0; b < size; b++) {
-    for (let g = 0; g < size; g++) {
-      for (let r = 0; r < size; r++) {
-        const [ro, go, bo] = fn(r * inv, g * inv, b * inv);
-        lines.push(`${ro.toFixed(6)} ${go.toFixed(6)} ${bo.toFixed(6)}`);
+  r.manual.eraseMaskDataUrl = 'data:image/png;base64,AAAA';
+  r.beautyAuto = { amount: 50, touched: ['skin.smooth'] };
+  r.ai = { deepRetouch: true };
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal browser-standard PNG decoder (8-bit RGB / RGBA) + trilinear LUT sampler
+// ---------------------------------------------------------------------------
+
+interface DecodedPng {
+  byteLength: number;
+  width: number;
+  height: number;
+  channels: 3 | 4;
+  pixels: Uint8Array;
+}
+
+const PNG_SIG = [137, 80, 78, 71, 13, 10, 26, 10];
+
+function dataUrlToBytes(dataUrl: string): Uint8Array {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) throw new Error('Expected base64 PNG data URL');
+  const bin = atob(dataUrl.slice(comma + 1));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+async function inflateZlib(compressed: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(compressed as BufferSource).then(() => writer.close());
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) chunks.push(value);
+  }
+  await writePromise;
+  return concatBytes(chunks);
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+async function decodeLutPng(styleId: string): Promise<DecodedPng> {
+  const dataUrl = INLINE_LUT_PNGS[`../luts/${styleId}.png`];
+  if (!dataUrl) {
+    throw new Error(`Missing bundled PNG strip for style '${styleId}'`);
+  }
+  const bytes = dataUrlToBytes(dataUrl);
+  if (bytes.length < 33 || !PNG_SIG.every((v, i) => bytes[i] === v)) {
+    throw new Error(`Invalid PNG signature for style '${styleId}'`);
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks: Uint8Array[] = [];
+
+  let offset = 8;
+  while (offset + 8 <= bytes.length) {
+    const length = view.getUint32(offset, false);
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7],
+    );
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (type === 'IHDR') {
+      width = view.getUint32(dataStart, false);
+      height = view.getUint32(dataStart + 4, false);
+      bitDepth = bytes[dataStart + 8];
+      colorType = bytes[dataStart + 9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(bytes.subarray(dataStart, dataEnd));
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4; // skip CRC
+  }
+
+  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6)) {
+    throw new Error(`Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType})`);
+  }
+  const channels: 3 | 4 = colorType === 6 ? 4 : 3;
+  const raw = await inflateZlib(concatBytes(idatChunks));
+  const rowBytes = width * channels;
+  const pixels = new Uint8Array(height * rowBytes);
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (rowBytes + 1)];
+    const srcOff = y * (rowBytes + 1) + 1;
+    const dstOff = y * rowBytes;
+    const prevOff = (y - 1) * rowBytes;
+    for (let x = 0; x < rowBytes; x++) {
+      const f = raw[srcOff + x];
+      const a = x >= channels ? pixels[dstOff + x - channels] : 0;
+      const b = y > 0 ? pixels[prevOff + x] : 0;
+      const c = y > 0 && x >= channels ? pixels[prevOff + x - channels] : 0;
+      let val = f;
+      if (filter === 1) val = (f + a) & 0xff;
+      else if (filter === 2) val = (f + b) & 0xff;
+      else if (filter === 3) val = (f + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (f + paethPredictor(a, b, c)) & 0xff;
+      else if (filter !== 0) throw new Error(`Unsupported PNG filter ${filter}`);
+      pixels[dstOff + x] = val;
+    }
+  }
+  return { byteLength: bytes.byteLength, width, height, channels, pixels };
+}
+
+/** Trilinear sample of a 1089x33 strip (x = b * 33 + r, y = g), rgb in [0, 1]. */
+function sampleLutStrip(png: DecodedPng, rgb: [number, number, number]): [number, number, number] {
+  const n = LUT_3D_SIZE;
+  const pr = Math.max(0, Math.min(1, rgb[0])) * (n - 1);
+  const pg = Math.max(0, Math.min(1, rgb[1])) * (n - 1);
+  const pb = Math.max(0, Math.min(1, rgb[2])) * (n - 1);
+  const r0 = Math.min(n - 2, Math.floor(pr));
+  const g0 = Math.min(n - 2, Math.floor(pg));
+  const b0 = Math.min(n - 2, Math.floor(pb));
+  const fr = pr - r0;
+  const fg = pg - g0;
+  const fb = pb - b0;
+
+  let outR = 0;
+  let outG = 0;
+  let outB = 0;
+  for (let dr = 0; dr <= 1; dr++) {
+    const wr = dr ? fr : 1 - fr;
+    for (let dg = 0; dg <= 1; dg++) {
+      const wg = dg ? fg : 1 - fg;
+      for (let db = 0; db <= 1; db++) {
+        const wb = db ? fb : 1 - fb;
+        const w = wr * wg * wb;
+        const x = (b0 + db) * n + (r0 + dr);
+        const y = g0 + dg;
+        const idx = (y * png.width + x) * png.channels;
+        outR += (png.pixels[idx] / 255) * w;
+        outG += (png.pixels[idx + 1] / 255) * w;
+        outB += (png.pixels[idx + 2] / 255) * w;
       }
     }
   }
-  return lines.join('\n');
+  return [outR, outG, outB];
 }
 
-describe('Builtin Presets Library (31 presets)', () => {
-  it('contains all 31 presets across the 5 required categories with exact counts', () => {
-    expect(BUILTIN_PRESETS.length).toBe(31);
+// ---------------------------------------------------------------------------
+// 1. computeImageStats
+// ---------------------------------------------------------------------------
 
-    const byCat = BUILTIN_PRESETS.reduce<Record<string, number>>((acc, p) => {
-      acc[p.category] = (acc[p.category] ?? 0) + 1;
-      return acc;
-    }, {});
-
-    expect(byCat.all_in_one).toBe(8);
-    expect(byCat.beauty).toBe(6);
-    expect(byCat.film).toBe(6);
-    expect(byCat.style).toBe(6);
-    expect(byCat.commercial).toBe(5);
+describe('computeImageStats', () => {
+  it('handles pure black RGBA image accurately', () => {
+    const stats = computeImageStats(makeSolidRgba(0, 0, 0));
+    expect(stats.sampleCount).toBe(32 * 32);
+    expect(stats.lumaMean).toBeCloseTo(0, 5);
+    expect(stats.p1).toBe(0);
+    expect(stats.p5).toBe(0);
+    expect(stats.p50).toBe(0);
+    expect(stats.p95).toBe(0);
+    expect(stats.p99).toBe(0);
+    expect(stats.shadowClip).toBe(1);
+    expect(stats.highlightClip).toBe(0);
+    expect(stats.meanChroma).toBeCloseTo(0, 5);
   });
 
-  it('has unique IDs, unique names, valid metadata, and distinct applied recipes', () => {
+  it('handles pure white RGBA image accurately', () => {
+    const stats = computeImageStats(makeSolidRgba(255, 255, 255));
+    expect(stats.sampleCount).toBe(32 * 32);
+    expect(stats.lumaMean).toBeCloseTo(1, 5);
+    expect(stats.p50).toBe(1);
+    expect(stats.p99).toBe(1);
+    expect(stats.highlightClip).toBe(1);
+    expect(stats.shadowClip).toBe(0);
+    expect(stats.meanChroma).toBeCloseTo(0, 4);
+  });
+
+  it('handles mid-gray neutral image with zero cast and no clipping', () => {
+    const stats = computeImageStats(makeSolidRgba(128, 128, 128));
+    expect(stats.lumaMean).toBeCloseTo(128 / 255, 3);
+    expect(stats.p50).toBeCloseTo(128 / 255, 2);
+    expect(stats.meanChroma).toBeLessThan(1e-3);
+    expect(Math.abs(stats.castA)).toBeLessThan(1e-3);
+    expect(Math.abs(stats.castB)).toBeLessThan(1e-3);
+    expect(stats.neutralFraction).toBe(1);
+    expect(stats.highlightClip).toBe(0);
+    expect(stats.shadowClip).toBe(0);
+  });
+
+  it('detects warm cast vs cool cast and green cast on near-neutral scenes', () => {
+    const warm = computeImageStats(makeSolidRgba(142, 130, 114));
+    const cool = computeImageStats(makeSolidRgba(114, 128, 144));
+    const green = computeImageStats(makeSolidRgba(118, 136, 120));
+
+    expect(warm.castB).toBeGreaterThan(0.01);
+    expect(solveWhiteBalance(warm.neutralRgb).temp).toBeLessThan(0);
+
+    expect(cool.castB).toBeLessThan(-0.01);
+    expect(solveWhiteBalance(cool.neutralRgb).temp).toBeGreaterThan(0);
+
+    expect(green.castA).toBeLessThan(-0.01);
+    expect(solveWhiteBalance(green.neutralRgb).tint).toBeGreaterThan(0);
+  });
+
+  it('measures clipped highlights and clipped shadows proportions accurately', () => {
+    const width = 40;
+    const height = 20;
+    const data = new Uint8ClampedArray(width * height * 4);
+    // 25% pure black, 25% pure white, 50% mid-gray
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        const v = x < 10 ? 0 : x < 20 ? 255 : 128;
+        data[idx] = v;
+        data[idx + 1] = v;
+        data[idx + 2] = v;
+        data[idx + 3] = 255;
+      }
+    }
+    const stats = computeImageStats({ data, width, height });
+    expect(stats.shadowClip).toBeCloseTo(0.25, 2);
+    expect(stats.highlightClip).toBeCloseTo(0.25, 2);
+    expect(stats.p5).toBe(0);
+    expect(stats.p95).toBe(1);
+    expect(stats.p50).toBeCloseTo(128 / 255, 2);
+  });
+
+  it('handles empty images gracefully and strides large inputs deterministically', () => {
+    const empty = computeImageStats({ data: new Uint8ClampedArray(0), width: 0, height: 0 });
+    expect(empty.sampleCount).toBe(0);
+    expect(empty.lumaMean).toBe(0.5);
+
+    const large = makeGradientRgba(10, 240, [1, 1, 1], 512, 512);
+    const s1 = computeImageStats(large);
+    const s2 = computeImageStats(large);
+    expect(s1.sampleCount).toBeGreaterThan(0);
+    expect(s1.sampleCount).toBeLessThanOrEqual(65536);
+    expect(s1).toEqual(s2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. computeAdaptiveBase
+// ---------------------------------------------------------------------------
+
+describe('computeAdaptiveBase', () => {
+  it('returns empty / zero adjustments for a balanced full-range neutral image', () => {
+    const balanced = makeGradientRgba(10, 238, [1, 1, 1], 128, 32);
+    const stats = computeImageStats(balanced);
+    const base = computeAdaptiveBase(stats);
+    expect(base.exposure ?? 0).toBe(0);
+    expect(base.temp ?? 0).toBe(0);
+    expect(base.tint ?? 0).toBe(0);
+    expect(base.contrast ?? 0).toBe(0);
+    expect(base.highlights ?? 0).toBe(0);
+    expect(base.shadows ?? 0).toBe(0);
+    expect(base.whites ?? 0).toBe(0);
+    expect(base.blacks ?? 0).toBe(0);
+  });
+
+  it('respects ADAPTIVE_LIMITS clamping bounds across extreme synthetic stats', () => {
+    const extremes: ImageStats[] = [
+      computeImageStats(makeSolidRgba(0, 0, 0)),
+      computeImageStats(makeSolidRgba(255, 255, 255)),
+      computeImageStats(makeSolidRgba(255, 200, 120)),
+      computeImageStats(makeSolidRgba(80, 190, 95)),
+      computeImageStats(makeSolidRgba(90, 110, 220)),
+      computeImageStats(makeSolidRgba(128, 128, 128)),
+      computeImageStats(makeGradientRgba(200, 255, [1, 1, 1])),
+      computeImageStats(makeGradientRgba(0, 40, [1, 1, 1])),
+    ];
+    for (const s of extremes) {
+      const b = computeAdaptiveBase(s);
+      if (b.exposure !== undefined) {
+        expect(b.exposure).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.exposureDown);
+        expect(b.exposure).toBeLessThanOrEqual(ADAPTIVE_LIMITS.exposure);
+      }
+      if (b.temp !== undefined) {
+        expect(Math.abs(b.temp)).toBeLessThanOrEqual(ADAPTIVE_LIMITS.temp);
+      }
+      if (b.tint !== undefined) {
+        expect(Math.abs(b.tint)).toBeLessThanOrEqual(ADAPTIVE_LIMITS.tint);
+      }
+      if (b.contrast !== undefined) {
+        expect(b.contrast).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.contrastDown);
+        expect(b.contrast).toBeLessThanOrEqual(ADAPTIVE_LIMITS.contrast);
+      }
+      if (b.highlights !== undefined) {
+        expect(b.highlights).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.highlights);
+        expect(b.highlights).toBeLessThanOrEqual(0);
+      }
+      if (b.shadows !== undefined) {
+        expect(b.shadows).toBeGreaterThanOrEqual(0);
+        expect(b.shadows).toBeLessThanOrEqual(ADAPTIVE_LIMITS.shadows);
+      }
+      if (b.whites !== undefined) {
+        expect(b.whites).toBeGreaterThanOrEqual(0);
+        expect(b.whites).toBeLessThanOrEqual(ADAPTIVE_LIMITS.whites);
+      }
+      if (b.blacks !== undefined) {
+        expect(b.blacks).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.blacks);
+        expect(b.blacks).toBeLessThanOrEqual(0);
+      }
+    }
+  });
+
+  it('boosts underexposed scenes safely without exceeding limits', () => {
+    const dark = makeGradientRgba(8, 110, [1, 1, 1]);
+    const base = computeAdaptiveBase(computeImageStats(dark));
+    expect(base.exposure).toBeDefined();
+    expect(base.exposure!).toBeGreaterThan(0.2);
+    expect(base.exposure!).toBeLessThanOrEqual(ADAPTIVE_LIMITS.exposure);
+  });
+
+  it('reduces overexposed scenes conservatively without crushing bright whites into muddy gray', () => {
+    const overexposed = makeGradientRgba(150, 255, [1, 1, 1]);
+    const base = computeAdaptiveBase(computeImageStats(overexposed));
+    expect(base.exposure).toBeDefined();
+    expect(base.exposure!).toBeLessThan(0);
+    expect(base.exposure!).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.exposureDown);
+    expect(Math.abs(base.highlights ?? 0)).toBeLessThanOrEqual(ADAPTIVE_LIMITS.highlights);
+  });
+
+  it('keeps high-key snow/white scenes cleaner than severely overexposed scenes', () => {
+    // High-key snow scene: dark subject (15% of pixels near 25) + bright snow (85% near 235)
+    const width = 40;
+    const height = 20;
+    const data = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const v = i % 10 === 0 ? 28 : 235;
+      data[i * 4] = v;
+      data[i * 4 + 1] = v;
+      data[i * 4 + 2] = v;
+      data[i * 4 + 3] = 255;
+    }
+    const snowBase = computeAdaptiveBase(computeImageStats({ data, width, height }));
+    const blownBase = computeAdaptiveBase(computeImageStats(makeSolidRgba(255, 255, 255)));
+    expect(Math.abs(snowBase.exposure ?? 0)).toBeLessThan(Math.abs(blownBase.exposure ?? 0));
+  });
+
+  it('corrects mild warm and green colour casts conservatively in the right direction', () => {
+    const warm = makeGradientRgba(25, 225, [1.08, 1.0, 0.88]);
+    const warmBase = computeAdaptiveBase(computeImageStats(warm));
+    expect(warmBase.temp).toBeDefined();
+    expect(warmBase.temp!).toBeLessThan(0);
+    expect(warmBase.temp!).toBeGreaterThanOrEqual(-ADAPTIVE_LIMITS.temp);
+
+    const green = makeGradientRgba(25, 225, [0.92, 1.06, 0.94]);
+    const greenBase = computeAdaptiveBase(computeImageStats(green));
+    expect(greenBase.tint).toBeDefined();
+    expect(greenBase.tint!).toBeGreaterThan(0);
+    expect(greenBase.tint!).toBeLessThanOrEqual(ADAPTIVE_LIMITS.tint);
+  });
+
+  it('returns empty object when stats have sampleCount === 0', () => {
+    const empty = computeImageStats({ data: new Uint8ClampedArray(0), width: 0, height: 0 });
+    expect(computeAdaptiveBase(empty)).toEqual({});
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. applyPresetToRecipe
+// ---------------------------------------------------------------------------
+
+describe('applyPresetToRecipe', () => {
+  it('is strictly colour-only: portrait, liquify, bodyBg, geometry, manual, ai are untouched', () => {
+    const baseline = makeRichRecipe();
+    const snapshot = deepClone(baseline);
+    const stats = computeImageStats(makeGradientRgba(20, 220, [1.06, 1.0, 0.92]));
+
+    for (const preset of BUILTIN_PRESETS) {
+      const result = applyPresetToRecipe(baseline, preset, 100, 'all', stats);
+      // Original baseline must never be mutated
+      expect(baseline).toEqual(snapshot);
+      // Non-color sections must remain byte-for-byte identical
+      expect(result.portrait).toEqual(snapshot.portrait);
+      expect(result.bodyBg).toEqual(snapshot.bodyBg);
+      expect(result.geometry).toEqual(snapshot.geometry);
+      expect(result.manual).toEqual(snapshot.manual);
+      expect(result.localMasks).toEqual(snapshot.localMasks);
+      expect(result.beautyAuto).toEqual(snapshot.beautyAuto);
+      expect(result.ai).toEqual(snapshot.ai);
+      // Preset metadata recorded
+      expect(result.preset.id).toBe(preset.id);
+      expect(result.preset.name).toBe(preset.name);
+      expect(result.preset.intensity).toBe(100);
+    }
+  });
+
+  it('intensity=0 acts as an exact identity no-op on recipe.color', () => {
+    const baseline = makeRichRecipe();
+    const stats = computeImageStats(makeGradientRgba(10, 120, [0.9, 1.06, 0.92]));
+
+    for (const preset of BUILTIN_PRESETS) {
+      const res = applyPresetToRecipe(baseline, preset, 0, 'color', stats);
+      expect(res.color).toEqual(baseline.color);
+      expect(res.preset.intensity).toBe(0);
+    }
+  });
+
+  it('leaves recipe.color untouched when scope is non-color (portrait / bodyBg)', () => {
+    const baseline = makeRichRecipe();
+    const preset = BUILTIN_PRESETS[1];
+    expect(applyPresetToRecipe(baseline, preset, 100, 'portrait').color).toEqual(baseline.color);
+    expect(applyPresetToRecipe(baseline, preset, 100, 'bodyBg').color).toEqual(baseline.color);
+  });
+
+  it('scales colour offsets and LUT intensity monotonically from 0 -> 50 -> 100', () => {
+    const baseline = createDefaultRecipe();
+    const stats = computeImageStats(makeGradientRgba(15, 170, [1.07, 1.0, 0.9]));
+
+    for (const preset of BUILTIN_PRESETS) {
+      const c0 = applyPresetToRecipe(baseline, preset, 0, 'color', stats).color;
+      const c25 = applyPresetToRecipe(baseline, preset, 25, 'color', stats).color;
+      const c50 = applyPresetToRecipe(baseline, preset, 50, 'color', stats).color;
+      const c100 = applyPresetToRecipe(baseline, preset, 100, 'color', stats).color;
+
+      // At intensity=0 no LUT is attached (identity); for >0 LUT intensity scales monotonically
+      expect(c0.lutDataUrl).toBeNull();
+      expect(c25.lutDataUrl).toBeTruthy();
+      expect(c50.lutDataUrl).toBe(c25.lutDataUrl);
+      expect(c100.lutDataUrl).toBe(c25.lutDataUrl);
+      expect(c25.lutIntensity).toBe(Math.round((preset.lutIntensity ?? 100) * 0.25));
+      expect(c50.lutIntensity).toBe(Math.round((preset.lutIntensity ?? 100) * 0.5));
+      expect(c100.lutIntensity).toBe(Math.round(preset.lutIntensity ?? 100));
+      expect(c25.lutIntensity).toBeGreaterThan(0);
+      expect(c50.lutIntensity).toBeGreaterThanOrEqual(c25.lutIntensity);
+      expect(c100.lutIntensity).toBeGreaterThanOrEqual(c50.lutIntensity);
+
+      // Every resolved numeric offset moves monotonically from 0 -> 50 -> 100
+      const offsets = resolvePresetOffsets(preset, stats);
+      for (const [key, delta] of Object.entries(offsets)) {
+        if (!delta) continue;
+        const k = key as keyof typeof c0;
+        const v0 = c0[k] as number;
+        const v50 = c50[k] as number;
+        const v100 = c100[k] as number;
+        if (delta > 0) {
+          expect(v50).toBeGreaterThanOrEqual(v0);
+          expect(v100).toBeGreaterThanOrEqual(v50);
+        } else {
+          expect(v50).toBeLessThanOrEqual(v0);
+          expect(v100).toBeLessThanOrEqual(v50);
+        }
+      }
+    }
+  });
+
+  it('applies adaptive base only when stats are provided and respects preset.adaptive weights', () => {
+    const baseline = createDefaultRecipe();
+    // Underexposed + green cast -> adaptive wants positive exposure and positive tint
+    const stats = computeImageStats(makeGradientRgba(12, 120, [0.91, 1.07, 0.93]));
+    const adaptive = computeAdaptiveBase(stats);
+    expect(adaptive.exposure).toBeGreaterThan(0.2);
+    expect(adaptive.tint).toBeGreaterThan(2);
+
+    const natural = BUILTIN_PRESETS.find((p) => p.id === 'portrait-natural')!;
+    const sunset = BUILTIN_PRESETS.find((p) => p.id === 'mood-sunsetgold')!;
+    const darkforest = BUILTIN_PRESETS.find((p) => p.id === 'mood-darkforest')!;
+    const bwSoft = BUILTIN_PRESETS.find((p) => p.id === 'bw-soft')!;
+
+    // Omitted stats -> no adaptive exposure/WB offsets
+    const natNoStats = applyPresetToColor(baseline.color, natural, 100, undefined);
+    const natWithStats = applyPresetToColor(baseline.color, natural, 100, stats);
+    expect(natNoStats.exposure).toBe(0);
+    expect(natNoStats.tint).toBe(0);
+    expect(natWithStats.exposure).toBeGreaterThan(0.2);
+    expect(natWithStats.tint).toBeGreaterThan(2);
+
+    // bw-soft sets adaptive.wb = 0 -> tint/temp stay 0 even with green-cast stats
+    const bwWithStats = applyPresetToColor(baseline.color, bwSoft, 100, stats);
+    expect(bwWithStats.temp).toBe(0);
+    expect(bwWithStats.tint).toBe(0);
+    expect(bwWithStats.bw).toBe(true);
+
+    // mood-sunsetgold lowers wb weight (0.25) relative to portrait-natural (1.0)
+    const sunsetWithStats = applyPresetToColor(baseline.color, sunset, 100, stats);
+    expect(Math.abs(sunsetWithStats.tint)).toBeLessThan(Math.abs(natWithStats.tint));
+
+    // mood-darkforest lowers exposure weight (0.6) relative to portrait-natural (1.0)
+    const forestWithStats = applyPresetToColor(baseline.color, darkforest, 100, stats);
+    expect(forestWithStats.exposure).toBeLessThan(natWithStats.exposure);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Built-in 16 presets, LUT PNG assets & Fitzpatrick I-VI skin protection
+// ---------------------------------------------------------------------------
+
+describe('BUILTIN_PRESETS and shipped 33^3 LUT strips', () => {
+  const VALID_CATEGORIES = new Set<PresetCategory>(['portrait', 'film', 'mood', 'bw']);
+
+  it('ships 16 unique presets covering all 4 contract categories', () => {
+    expect(BUILTIN_PRESETS).toHaveLength(16);
+    expect(PRESET_CATEGORIES.map((c) => c.id)).toEqual(['portrait', 'film', 'mood', 'bw']);
+
     const ids = new Set<string>();
-    const names = new Set<string>();
-    const appliedFingerprints = new Set<string>();
+    const counts: Record<PresetCategory, number> = { portrait: 0, film: 0, mood: 0, bw: 0 };
 
     for (const preset of BUILTIN_PRESETS) {
       expect(ids.has(preset.id)).toBe(false);
       ids.add(preset.id);
-
-      expect(names.has(preset.name)).toBe(false);
-      names.add(preset.name);
-
-      expect(preset.name.trim().length).toBeGreaterThan(0);
-      expect(preset.subtitle.trim().length).toBeGreaterThan(0);
-      expect(preset.previewGradient).toContain('linear-gradient');
-      expect(preset.tags.length).toBeGreaterThan(0);
-
-      const applied = applyPresetToRecipe(createDefaultRecipe(), preset, 100);
-      // Strip preset name/id/lutDataUrl length when fingerprinting recipe parameters
-      const fp = JSON.stringify({
-        color: { ...applied.color, lutDataUrl: applied.color.lutDataUrl ? 'LUT' : null },
-        portrait: applied.portrait.global,
-        bodyBg: applied.bodyBg,
-      });
-      expect(appliedFingerprints.has(fp)).toBe(false);
-      appliedFingerprints.add(fp);
-    }
-  });
-
-  it('ensures pure beauty presets never alter color parameters', () => {
-    const beautyPresets = BUILTIN_PRESETS.filter((p) => p.category === 'beauty');
-    expect(beautyPresets.length).toBe(6);
-
-    const base = createDefaultRecipe();
-    base.color.temp = 22;
-    base.color.exposure = 0.45;
-    base.color.contrast = 15;
-
-    for (const preset of beautyPresets) {
-      expect(preset.recipePatch.color).toBeUndefined();
-      expect(preset.lutStyleId).toBeUndefined();
-
-      const result = applyPresetToRecipe(base, preset, 100, 'all');
-      expect(result.color).toEqual(base.color);
+      expect(VALID_CATEGORIES.has(preset.category)).toBe(true);
+      counts[preset.category]++;
+      expect(preset.scope).toBe('color');
+      expect(preset.name.length).toBeGreaterThan(0);
+      expect(preset.subtitle.length).toBeGreaterThan(0);
+      expect(preset.previewGradient.length).toBeGreaterThan(0);
+      expect(preset.lutStyleId).toBeTruthy();
+      expect(isLutStyleId(preset.lutStyleId)).toBe(true);
+      expect(getLutStripForStyle(preset.lutStyleId)).toBeTruthy();
     }
 
-    // Full-body preset explicitly enables bgProtect
-    const fullBody = beautyPresets.find((p) => p.id === 'beauty_fullbody_ratio');
-    expect(fullBody).toBeDefined();
-    const appliedBody = applyPresetToRecipe(base, fullBody!, 100);
-    expect(appliedBody.bodyBg.body.bgProtect).toBe(true);
-    expect(appliedBody.bodyBg.body.longLegs).toBeGreaterThan(40);
-    expect(appliedBody.bodyBg.body.slimWaist).toBeGreaterThan(40);
+    expect(counts).toEqual({ portrait: 5, film: 4, mood: 4, bw: 3 });
+    expect(getLutStripForStyle('non-existent-lut')).toBeNull();
+    expect(getLutStripForStyle(null)).toBeNull();
+    expect(LUT_STYLE_IDS).toHaveLength(16);
+    expect(Object.keys(LUT_STRIP_URLS)).toHaveLength(16);
   });
 
-  it('ensures all 12 film and style presets attach valid baked 1089x33 3D LUTs', () => {
-    const lutPresets = BUILTIN_PRESETS.filter(
-      (p) => p.category === 'film' || p.category === 'style',
-    );
-    expect(lutPresets.length).toBe(12);
+  it('every shipped LUT PNG is a valid 1089x33 strip and total asset size is under 1.5 MB', async () => {
+    let totalBytes = 0;
 
-    const usedLutIds = new Set<string>();
-    for (const preset of lutPresets) {
-      expect(preset.lutStyleId).toBeDefined();
-      usedLutIds.add(preset.lutStyleId!);
-
-      const applied = applyPresetToRecipe(createDefaultRecipe(), preset, 100);
-      expect(applied.color.lutDataUrl).toBeTruthy();
-      expect(applied.color.lutIntensity).toBeGreaterThan(0);
-
-      const dims = readPngDimensionsFromDataUrl(applied.color.lutDataUrl!);
-      expect(dims).toEqual({ width: LUT_STRIP_WIDTH, height: LUT_STRIP_HEIGHT });
-    }
-    expect(usedLutIds.size).toBe(12);
-  });
-
-  it('configures commercial presets with accurate background, dewrinkle, and pure-bg parameters', () => {
-    const byId = new Map(BUILTIN_PRESETS.map((p) => [p.id, p]));
-
-    const haimaBlue = applyPresetToRecipe(createDefaultRecipe(), byId.get('comm_id_haima_blue')!, 100);
-    expect(haimaBlue.bodyBg.background.mode).toBe('solid');
-    expect(haimaBlue.bodyBg.background.solidColor).toBe('#4B89DC');
-    expect(haimaBlue.bodyBg.clothing.dewrinkle).toBeGreaterThan(50);
-
-    const pureWhite = applyPresetToRecipe(createDefaultRecipe(), byId.get('comm_id_pure_white')!, 100);
-    expect(pureWhite.bodyBg.background.mode).toBe('solid');
-    expect(pureWhite.bodyBg.background.solidColor).toBe('#FFFFFF');
-
-    const ecom = applyPresetToRecipe(createDefaultRecipe(), byId.get('comm_ecommerce_apparel')!, 100);
-    expect(ecom.bodyBg.clothing.dewrinkle).toBeGreaterThanOrEqual(85);
-    expect(ecom.bodyBg.clothing.textureProtect).toBeGreaterThanOrEqual(80);
-    expect(ecom.color.sharpen).toBeGreaterThanOrEqual(30);
-
-    const studio = applyPresetToRecipe(createDefaultRecipe(), byId.get('comm_studio_solid')!, 100);
-    expect(studio.bodyBg.background.pureBgClean).toBeGreaterThanOrEqual(75);
-    expect(studio.bodyBg.relight.intensity).toBeGreaterThan(20);
-  });
-});
-
-describe('33×33×33 3D LUT Bakery (lutBakery.ts)', () => {
-  it('bakes all 12 film/cinematic styles into valid 1089×33 PNG DataURLs with caching', () => {
-    clearLutCache();
-    expect(LUT_STYLE_IDS.length).toBe(12);
-
-    const uniqueDataUrls = new Set<string>();
     for (const styleId of LUT_STYLE_IDS) {
-      const url1 = getLutStripForStyle(styleId);
-      expect(url1).toBeTruthy();
-      expect(url1!.startsWith('data:image/png;base64,')).toBe(true);
-      uniqueDataUrls.add(url1!);
+      const png = await decodeLutPng(styleId);
+      totalBytes += png.byteLength;
+      expect(png.width).toBe(LUT_STRIP_WIDTH);
+      expect(png.height).toBe(LUT_STRIP_HEIGHT);
 
-      const dims = readPngDimensionsFromDataUrl(url1!);
-      expect(dims).toEqual({ width: 1089, height: 33 });
-
-      // Second call hits in-memory cache and returns exact same reference
-      const url2 = getLutStripForStyle(styleId);
-      expect(url2).toBe(url1);
+      // Verify monotonic neutral ramp (black < mid < white)
+      const [blkL] = srgbToOklch(...sampleLutStrip(png, [0, 0, 0]));
+      const [midL] = srgbToOklch(...sampleLutStrip(png, [0.5, 0.5, 0.5]));
+      const [whtL] = srgbToOklch(...sampleLutStrip(png, [1, 1, 1]));
+      expect(blkL).toBeLessThan(0.12);
+      expect(midL).toBeGreaterThan(blkL + 0.25);
+      expect(whtL).toBeGreaterThan(0.92);
+      expect(whtL).toBeGreaterThan(midL + 0.25);
     }
-    expect(uniqueDataUrls.size).toBe(12);
 
-    expect(getLutStripForStyle('')).toBeNull();
-    expect(getLutStripForStyle('nonexistent_style')).toBeNull();
+    expect(totalBytes).toBeLessThan(1.5 * 1024 * 1024);
   });
 
-  it('strictly obeys unified coordinate layout x = bIdx * 33 + rIdx, y = gIdx', () => {
-    const rgba = bakeLutRgba('identity');
-    expect(rgba.length).toBe(1089 * 33 * 4);
-
-    const checkPoint = (rIdx: number, gIdx: number, bIdx: number) => {
-      const x = bIdx * 33 + rIdx;
-      const y = gIdx;
-      const off = (y * 1089 + x) * 4;
-      expect(rgba[off]).toBe(Math.round((rIdx / 32) * 255));
-      expect(rgba[off + 1]).toBe(Math.round((gIdx / 32) * 255));
-      expect(rgba[off + 2]).toBe(Math.round((bIdx / 32) * 255));
-      expect(rgba[off + 3]).toBe(255);
-    };
-
-    checkPoint(0, 0, 0);
-    checkPoint(32, 0, 0);
-    checkPoint(0, 32, 0);
-    checkPoint(0, 0, 32);
-    checkPoint(32, 32, 32);
-    checkPoint(11, 22, 7);
-    checkPoint(29, 5, 19);
-  });
-
-  it('produces genuinely distinct film color-science responses across styles', () => {
-    // Ilford HP5 should produce monochrome silver output on saturated red/green/blue
-    const [hr, hg, hb] = evaluateLutStyleRgb('ilford_hp5', 0.9, 0.2, 0.1);
-    expect(Math.abs(hr - hg)).toBeLessThan(0.02);
-    expect(Math.abs(hg - hb)).toBeLessThan(0.02);
-
-    // Wong Kar-Wai: dark shadow shifts cyan/teal (G & B > R), bright highlight shifts warm amber (R > B)
-    const [wsr, wsg, wsb] = evaluateLutStyleRgb('wong_kar_wai', 0.15, 0.15, 0.15);
-    expect(wsg).toBeGreaterThan(wsr);
-    expect(wsb).toBeGreaterThan(wsr);
-
-    const [whr, , whb] = evaluateLutStyleRgb('wong_kar_wai', 0.85, 0.85, 0.85);
-    expect(whr).toBeGreaterThan(whb + 0.04);
-
-    // California Sunset: warm golden boost on neutral midtones
-    const [csr, , csb] = evaluateLutStyleRgb('california_sunset', 0.6, 0.6, 0.6);
-    expect(csr).toBeGreaterThan(csb + 0.05);
-
-    // Cyber Neon: deep electric blue shadows
-    const [cnr, , cnb] = evaluateLutStyleRgb('cyber_neon', 0.15, 0.15, 0.15);
-    expect(cnb).toBeGreaterThan(cnr + 0.05);
-
-    // Kodak Portra 400 lifts black toe cleanly
-    const [pr, pg, pb] = evaluateLutStyleRgb('kodak_portra400', 0, 0, 0);
-    expect(pr).toBeGreaterThan(0.02);
-    expect(pg).toBeGreaterThan(0.02);
-    expect(pb).toBeGreaterThan(0.02);
-  });
-});
-
-describe('.cube 3D LUT Parser (cubeParser.ts)', () => {
-  it('parses 17³ .cube and trilinearly resamples accurately to 1089×33 strip', () => {
-    const cube17 = generateSyntheticCube(
-      17,
-      'Warm Swap 17',
-      (r, g, b) => [
-        Math.min(1, r * 0.9 + 0.08),
-        g * 0.85 + 0.05,
-        b * 0.75,
-      ],
-    );
-
-    const parsed = parseCubeText(cube17);
-    expect(parsed.title).toBe('Warm Swap 17');
-    expect(parsed.type).toBe('3d');
-    expect(parsed.sourceSize).toBe(17);
-
-    const dims = readPngDimensionsFromDataUrl(parsed.lutDataUrl);
-    expect(dims).toEqual({ width: 1089, height: 33 });
-
-    // Check midpoint (r=0.5, g=0.5, b=0.5) => rIdx=16, gIdx=16, bIdx=16
-    const off = (16 * 1089 + 16 * 33 + 16) * 4;
-    expect(Math.abs(parsed.rgba[off] - Math.round((0.5 * 0.9 + 0.08) * 255))).toBeLessThanOrEqual(2);
-    expect(Math.abs(parsed.rgba[off + 1] - Math.round((0.5 * 0.85 + 0.05) * 255))).toBeLessThanOrEqual(2);
-    expect(Math.abs(parsed.rgba[off + 2] - Math.round(0.5 * 0.75 * 255))).toBeLessThanOrEqual(2);
-  });
-
-  it('parses 33³ and 65³ .cube preserving Adobe R-fastest / B-slowest channel axis mapping', () => {
-    // Channel permutation (R, G, B) -> (B, R, G) specifically tests R/G/B axis correctness!
-    const cube33 = generateSyntheticCube(33, 'Axis Test 33', (r, g, b) => [b, r, g]);
-    const parsed33 = parseCubeText(cube33);
-    expect(parsed33.sourceSize).toBe(33);
-
-    // Pure input R=1, G=0, B=0 => (rIdx=32, gIdx=0, bIdx=0) should output (0, 255, 0)
-    const offRed = (0 * 1089 + 0 * 33 + 32) * 4;
-    expect(parsed33.rgba[offRed]).toBe(0);
-    expect(parsed33.rgba[offRed + 1]).toBe(255);
-    expect(parsed33.rgba[offRed + 2]).toBe(0);
-
-    // Pure input R=0, G=0, B=1 => (rIdx=0, gIdx=0, bIdx=32) should output (255, 0, 0)
-    const offBlue = (0 * 1089 + 32 * 33 + 0) * 4;
-    expect(parsed33.rgba[offBlue]).toBe(255);
-    expect(parsed33.rgba[offBlue + 1]).toBe(0);
-    expect(parsed33.rgba[offBlue + 2]).toBe(0);
-
-    // Test 65³ downsampling to 33³
-    const cube65 = generateSyntheticCube(65, 'Studio 65', (r, g, b) => [r, g, b]);
-    const parsed65 = parseCubeText(cube65);
-    expect(parsed65.sourceSize).toBe(65);
-    expect(readPngDimensionsFromDataUrl(parsed65.lutDataUrl)).toEqual({
-      width: 1089,
-      height: 33,
-    });
-    const midOff = (16 * 1089 + 16 * 33 + 16) * 4;
-    expect(Math.abs(parsed65.rgba[midOff] - 128)).toBeLessThanOrEqual(1);
-  });
-
-  it('converts .cube directly into a PresetItem and rejects invalid .cube files', () => {
-    const cube = generateSyntheticCube(5, 'Quick Look', (r, g, b) => [r, g * 0.9, b * 0.8]);
-    const preset = parseCubeToPreset(cube, 'quick_look.cube');
-
-    expect(preset.name).toBe('Quick Look');
-    expect(preset.category).toBe('custom');
-    expect(preset.scope).toBe('color');
-    expect(preset.isCustom).toBe(true);
-    expect(preset.recipePatch.color?.lutDataUrl).toBeTruthy();
-
-    const applied = applyPresetToRecipe(createDefaultRecipe(), preset, 100);
-    expect(applied.color.lutDataUrl).toBe(preset.recipePatch.color?.lutDataUrl);
-    expect(applied.color.lutIntensity).toBe(85);
-
-    expect(() => parseCubeText('')).toThrow();
-    expect(() => parseCubeText('LUT_3D_SIZE 17\n0 0 0\n')).toThrow(/不完整/);
-  });
-
-  it('supports 1D .cube files (LUT_1D_SIZE) and packs them into 1089×33 strip', () => {
-    const cube1D = [
-      'TITLE "Warm 1D Curve"',
-      'LUT_1D_SIZE 3',
-      '0.00 0.00 0.00',
-      '0.60 0.50 0.40',
-      '1.00 0.95 0.90',
-    ].join('\n');
-
-    const parsed = parseCubeText(cube1D);
-    expect(parsed.type).toBe('1d');
-    expect(parsed.sourceSize).toBe(3);
-    expect(readPngDimensionsFromDataUrl(parsed.lutDataUrl)).toEqual({
-      width: 1089,
-      height: 33,
-    });
-    // Midtone (16, 16, 16) -> R=0.60, G=0.50, B=0.40
-    const midOff = (16 * 1089 + 16 * 33 + 16) * 4;
-    expect(parsed.rgba[midOff]).toBe(Math.round(0.6 * 255));
-    expect(parsed.rgba[midOff + 1]).toBe(Math.round(0.5 * 255));
-    expect(parsed.rgba[midOff + 2]).toBe(Math.round(0.4 * 255));
-  });
-});
-
-describe('Lightroom .xmp Preset Parser (xmpParser.ts)', () => {
-  it('parses real Adobe Camera Raw .xmp attributes, HSL, split toning, and ToneCurvePV2012', () => {
-    const sampleXmp = `<?xml version="1.0" encoding="UTF-8"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/">
-  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-    <rdf:Description rdf:about=""
-      xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-      crs:WhiteBalance="Custom"
-      crs:Temperature="6400"
-      crs:Tint="+12"
-      crs:Exposure2012="+0.65"
-      crs:Contrast2012="+18"
-      crs:Highlights2012="-35"
-      crs:Shadows2012="+42"
-      crs:Whites2012="+15"
-      crs:Blacks2012="-12"
-      crs:Clarity2012="+10"
-      crs:Dehaze="+8"
-      crs:Vibrance="+22"
-      crs:Saturation="-6"
-      crs:HueAdjustmentOrange="-4"
-      crs:SaturationAdjustmentOrange="-10"
-      crs:LuminanceAdjustmentOrange="+14"
-      crs:HueAdjustmentBlue="-15"
-      crs:SaturationAdjustmentBlue="+20"
-      crs:LuminanceAdjustmentBlue="-8"
-      crs:SplitToningShadowHue="210"
-      crs:SplitToningShadowSaturation="18"
-      crs:SplitToningHighlightHue="42"
-      crs:SplitToningHighlightSaturation="24"
-      crs:SplitToningBalance="-15"
-      crs:GrainAmount="25"
-      crs:PostCropVignetteAmount="-18">
-      <crs:Name>
-        <rdf:Alt>
-          <rdf:li xml:lang="x-default">法式胶片暖调 LR</rdf:li>
-        </rdf:Alt>
-      </crs:Name>
-      <crs:ToneCurvePV2012>
-        <rdf:Seq>
-          <rdf:li>0, 12</rdf:li>
-          <rdf:li>64, 58</rdf:li>
-          <rdf:li>192, 204</rdf:li>
-          <rdf:li>255, 248</rdf:li>
-        </rdf:Seq>
-      </crs:ToneCurvePV2012>
-    </rdf:Description>
-  </rdf:RDF>
-</x:xmpmeta>`;
-
-    const parsed = parseXmpText(sampleXmp);
-    expect(parsed.name).toBe('法式胶片暖调 LR');
-    expect(parsed.colorPatch.wbPreset).toBe('custom');
-    // 6400K relative to 5500K => (6400-5500)/45 = +20
-    expect(parsed.colorPatch.temp).toBe(20);
-    expect(parsed.colorPatch.tint).toBe(12);
-    expect(parsed.colorPatch.exposure).toBe(0.65);
-    expect(parsed.colorPatch.contrast).toBe(18);
-    expect(parsed.colorPatch.highlights).toBe(-35);
-    expect(parsed.colorPatch.shadows).toBe(42);
-    expect(parsed.colorPatch.whites).toBe(15);
-    expect(parsed.colorPatch.blacks).toBe(-12);
-    expect(parsed.colorPatch.clarity).toBe(10);
-    expect(parsed.colorPatch.dehaze).toBe(8);
-    expect(parsed.colorPatch.vibrance).toBe(22);
-    expect(parsed.colorPatch.saturation).toBe(-6);
-    expect(parsed.colorPatch.grain).toBe(25);
-    expect(parsed.colorPatch.vignette).toBe(-18);
-
-    // HSL checks
-    expect(parsed.colorPatch.hsl?.orange).toEqual({ h: -4, s: -10, l: 14 });
-    expect(parsed.colorPatch.hsl?.blue).toEqual({ h: -15, s: 20, l: -8 });
-
-    // Color Grading checks
-    expect(parsed.colorPatch.colorGrading?.shadows).toEqual({ hue: 210, sat: 18, lum: 0 });
-    expect(parsed.colorPatch.colorGrading?.highlights).toEqual({ hue: 42, sat: 24, lum: 0 });
-    expect(parsed.colorPatch.colorGrading?.balance).toBe(-15);
-
-    // Curve normalization 0..255 -> 0..1
-    const curveRgb = parsed.colorPatch.curve?.rgb;
-    expect(curveRgb).toBeDefined();
-    expect(curveRgb!.length).toBe(4);
-    expect(curveRgb![0].x).toBe(0);
-    expect(curveRgb![0].y).toBeCloseTo(12 / 255, 2);
-    expect(curveRgb![3].x).toBe(1);
-    expect(curveRgb![3].y).toBeCloseTo(248 / 255, 2);
-
-    // Preset conversion & application
-    const preset = parseXmpToPreset(sampleXmp, 'french_warm.xmp');
-    expect(preset.category).toBe('custom');
-    expect(preset.scope).toBe('color');
-    const applied = applyPresetToRecipe(createDefaultRecipe(), preset, 100);
-    expect(applied.color.exposure).toBe(0.65);
-    expect(applied.color.hsl.orange.l).toBe(14);
-  });
-
-  it('parses child-element XMP syntax and rejects invalid XML', () => {
-    const elemXmp = `<rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
-      <crs:Exposure2012>-0.40</crs:Exposure2012>
-      <crs:IncrementalTemperature>-25</crs:IncrementalTemperature>
-      <crs:Contrast2012>30</crs:Contrast2012>
-      <crs:ConvertToGrayscale>True</crs:ConvertToGrayscale>
-    </rdf:Description>`;
-
-    const preset = parseXmpToPreset(elemXmp, 'mono_cool.xmp');
-    expect(preset.name).toBe('mono_cool');
-    expect(preset.recipePatch.color?.exposure).toBe(-0.4);
-    expect(preset.recipePatch.color?.temp).toBe(-25);
-    expect(preset.recipePatch.color?.contrast).toBe(30);
-    expect(preset.recipePatch.color?.bw).toBe(true);
-
-    expect(() => parseXmpText('not xml at all')).toThrow();
-    expect(() => parseXmpText('<empty></empty>')).toThrow();
-  });
-});
-
-describe('Preset Engine: Interpolation, Scope Isolation, Custom Presets & Share Codes', () => {
-  it('interpolates linearly at 0%, 50%, and 100% intensity across color, portrait, curves, and LUT', () => {
-    const preset = BUILTIN_PRESETS.find((p) => p.id === 'all_french_vintage')!;
-    expect(preset).toBeDefined();
-    const base = createDefaultRecipe();
-
-    const r0 = applyPresetToRecipe(base, preset, 0, 'all');
-    const r50 = applyPresetToRecipe(base, preset, 50, 'all');
-    const r100 = applyPresetToRecipe(base, preset, 100, 'all');
-
-    // 0% matches base values
-    expect(r0.color.temp).toBe(0);
-    expect(r0.color.exposure).toBe(0);
-    expect(r0.color.grain).toBe(0);
-    expect(r0.portrait.global.skin.neutralGray).toBe(0);
-    expect(r0.portrait.global.makeup.lipstick).toBe(0);
-    expect(r0.preset.intensity).toBe(0);
-
-    // 100% matches full preset target
-    expect(r100.color.temp).toBe(18);
-    expect(r100.color.exposure).toBe(-0.1);
-    expect(r100.color.grain).toBe(28);
-    expect(r100.color.lutIntensity).toBe(72);
-    expect(r100.portrait.global.skin.neutralGray).toBe(62);
-    expect(r100.portrait.global.makeup.lipstick).toBe(58);
-    expect(r100.color.colorGrading.shadows.hue).toBe(28);
-    expect(r100.color.colorGrading.shadows.sat).toBe(22);
-
-    // 50% sits exactly at the midpoint (and preserves color wheel hue angle!)
-    expect(r50.color.temp).toBe(9);
-    expect(r50.color.exposure).toBe(-0.05);
-    expect(r50.color.grain).toBe(14);
-    expect(r50.color.lutIntensity).toBe(36);
-    expect(r50.portrait.global.skin.neutralGray).toBe(31);
-    expect(r50.portrait.global.makeup.lipstick).toBe(29);
-    expect(r50.color.colorGrading.shadows.hue).toBe(28);
-    expect(r50.color.colorGrading.shadows.sat).toBe(11);
-
-    // Curve point at x=0 (target y=0.04) should be 0.02 at 50%
-    expect(r50.color.curve.rgb[0].y).toBeCloseTo(0.02, 2);
-  });
-
-  it('strictly isolates scopes and preserves geometry, localMasks, faceOverrides, and manual strokes', () => {
-    const allInOne = BUILTIN_PRESETS.find((p) => p.id === 'all_wedding_couture')!;
-    const current = createDefaultRecipe();
-    // User's precious existing edits
-    current.color.temp = -30;
-    current.color.exposure = -0.5;
-    current.portrait.activeFaceId = 'face_1';
-    current.portrait.global.liquify.slimFace = 45;
-    current.portrait.global.skin.neutralGray = 80;
-    current.portrait.faceOverrides = { face_1: { liquify: { bigEyes: 33 } } };
-    current.bodyBg.body.longLegs = 50;
-    current.geometry.crop = { x: 0.1, y: 0.1, w: 0.8, h: 0.8 };
-    current.geometry.rotation = 4.5;
-    current.geometry.flipH = true;
-    current.localMasks = [createDefaultLocalMask('skin', '皮肤提亮', 'm1')];
-    current.manual.liquifyStrokes = [
-      { id: 's1', mode: 'push', points: [{ x: 0.4, y: 0.5 }], radius: 0.08, strength: 60 },
+  it('all 13 colour LUT PNGs protect Fitzpatrick I-VI skin tones (bounded OKLCh hue shift & non-clipped)', async () => {
+    // Representative Fitzpatrick I–VI skin tones (sRGB 0..255)
+    const litSkinSwatches: Array<{ name: string; rgb: [number, number, number] }> = [
+      { name: 'F1 fair pink', rgb: [245, 214, 198] },
+      { name: 'F1 fair warm', rgb: [240, 210, 185] },
+      { name: 'F2 east asian', rgb: [226, 188, 162] },
+      { name: 'F3 medium', rgb: [209, 163, 129] },
+      { name: 'F4 olive', rgb: [178, 129, 95] },
+      { name: 'F5 brown', rgb: [136, 87, 60] },
+      { name: 'F6 deep', rgb: [84, 52, 38] },
     ];
-    current.manual.inpaintResultUrl = '/api/cache/abc/inpaint.png';
-    current.manual.eraseMaskDataUrl = 'data:image/png;base64,AAAA';
+    const shadowSkinSwatches: Array<{ name: string; rgb: [number, number, number] }> = [
+      { name: 'F2 shadow', rgb: [165, 128, 108] },
+      { name: 'F6 deep shadow', rgb: [54, 34, 26] },
+    ];
 
-    const snapshotBefore = JSON.stringify(current);
+    expect(COLOR_LUT_STYLE_IDS).toHaveLength(13);
 
-    // 1. Scope = 'color': MUST update color ONLY; portrait & bodyBg untouched!
-    const colorOnly = applyPresetToRecipe(current, allInOne, 100, 'color');
-    expect(colorOnly.color.temp).toBe(8);
-    expect(colorOnly.color.exposure).toBe(0.14);
-    expect(colorOnly.color.temp).toBe(allInOne.recipePatch.color?.temp);
-    expect(colorOnly.color.exposure).toBe(allInOne.recipePatch.color?.exposure);
-    expect(colorOnly.portrait).toEqual(current.portrait);
-    expect(colorOnly.bodyBg).toEqual(current.bodyBg);
-    expect(colorOnly.geometry).toEqual(current.geometry);
-    expect(colorOnly.localMasks).toEqual(current.localMasks);
-    expect(colorOnly.manual).toEqual(current.manual);
+    for (const styleId of COLOR_LUT_STYLE_IDS) {
+      const png = await decodeLutPng(styleId);
 
-    // 2. Scope = 'portrait': MUST update portrait.global ONLY; color, bodyBg & faceOverrides untouched!
-    const portraitOnly = applyPresetToRecipe(current, allInOne, 100, 'portrait');
-    expect(portraitOnly.color).toEqual(current.color);
-    expect(portraitOnly.bodyBg).toEqual(current.bodyBg);
-    expect(portraitOnly.portrait.global.skin.whiten).toBe(24);
-    expect(portraitOnly.portrait.global.skin.neutralGray).toBe(84);
-    expect(portraitOnly.portrait.global.skin.whiten).toBe(
-      allInOne.recipePatch.portrait?.global?.skin?.whiten
-    );
-    expect(portraitOnly.portrait.activeFaceId).toBe('face_1');
-    expect(portraitOnly.portrait.faceOverrides).toEqual(current.portrait.faceOverrides);
-    expect(portraitOnly.geometry).toEqual(current.geometry);
-    expect(portraitOnly.manual).toEqual(current.manual);
+      for (const swatch of litSkinSwatches) {
+        const rgbIn: [number, number, number] = [
+          swatch.rgb[0] / 255,
+          swatch.rgb[1] / 255,
+          swatch.rgb[2] / 255,
+        ];
+        const rgbOut = sampleLutStrip(png, rgbIn);
+        // Non-clipped output (neither crushed to black nor blown to white)
+        for (const ch of rgbOut) {
+          expect(ch, `${styleId} on ${swatch.name}`).toBeGreaterThan(0.03);
+          expect(ch, `${styleId} on ${swatch.name}`).toBeLessThan(0.995);
+        }
 
-    // 3. Original input object was never mutated
-    expect(JSON.stringify(current)).toBe(snapshotBefore);
+        const [L0, C0, h0] = srgbToOklch(...rgbIn);
+        const [L1, C1, h1] = srgbToOklch(...rgbOut);
+        const dh = Math.abs(hueDelta(h1, h0));
+        const chromaRatio = C1 / C0;
+        const dL = Math.abs(L1 - L0);
+
+        expect(dh, `${styleId} hue shift on ${swatch.name}`).toBeLessThanOrEqual(7.0);
+        expect(chromaRatio, `${styleId} chroma ratio on ${swatch.name}`).toBeGreaterThanOrEqual(0.75);
+        expect(chromaRatio, `${styleId} chroma ratio on ${swatch.name}`).toBeLessThanOrEqual(1.25);
+        expect(dL, `${styleId} lightness delta on ${swatch.name}`).toBeLessThanOrEqual(0.1);
+      }
+
+      for (const swatch of shadowSkinSwatches) {
+        const rgbIn: [number, number, number] = [
+          swatch.rgb[0] / 255,
+          swatch.rgb[1] / 255,
+          swatch.rgb[2] / 255,
+        ];
+        const rgbOut = sampleLutStrip(png, rgbIn);
+        for (const ch of rgbOut) {
+          expect(ch, `${styleId} on ${swatch.name}`).toBeGreaterThan(0.02);
+          expect(ch, `${styleId} on ${swatch.name}`).toBeLessThan(0.99);
+        }
+        const [, C0, h0] = srgbToOklch(...rgbIn);
+        const [, C1, h1] = srgbToOklch(...rgbOut);
+        expect(Math.abs(hueDelta(h1, h0)), `${styleId} hue shift on ${swatch.name}`).toBeLessThanOrEqual(
+          11.5,
+        );
+        expect(C1 / C0, `${styleId} chroma ratio on ${swatch.name}`).toBeGreaterThanOrEqual(0.7);
+      }
+    }
   });
 
-  it('creates custom presets from edited recipes and roundtrips CEIVI-V1 share codes losslessly', () => {
-    const filmPreset = BUILTIN_PRESETS.find((p) => p.id === 'film_wong_kar_wai') ??
-      BUILTIN_PRESETS.find((p) => p.id === 'style_wong_kar_wai')!;
-    let edited = applyPresetToRecipe(createDefaultRecipe(), filmPreset, 100);
-    edited.portrait.global.blemish.acne = 72;
-    edited.portrait.global.skin.neutralGray = 65;
-    edited.portrait.global.liquify.slimFace = 22;
-    edited.bodyBg.clothing.dewrinkle = 60;
-    edited.geometry.rotation = 12; // must NOT be included in custom preset
-
-    const custom = createCustomPresetFromRecipe('我的港风精修', edited, 'all');
-    expect(custom.name).toBe('我的港风精修');
-    expect(custom.category).toBe('custom');
-    expect(custom.isCustom).toBe(true);
-    expect(custom.lutStyleId).toBe('wong_kar_wai');
-    expect(custom.recipePatch.geometry).toBeUndefined();
-    expect(custom.recipePatch.manual).toBeUndefined();
-    expect(custom.recipePatch.portrait?.global?.blemish?.acne).toBe(72);
-    expect(custom.recipePatch.bodyBg?.clothing?.dewrinkle).toBe(60);
-
-    // Encode to CEIVI-V1 share code
-    const code = encodePresetShareCode(custom);
-    expect(code.startsWith(SHARE_CODE_PREFIX)).toBe(true);
-    // Compact because built-in LUT is referenced by lutStyleId instead of embedding base64 PNG
-    expect(code.length).toBeLessThan(1200);
-
-    // Decode even when wrapped in chat text
-    const decoded = decodePresetShareCode(`分享给你我的修图口令：${code} 快来试试！`);
-    expect(decoded.name).toBe('我的港风精修');
-    expect(decoded.scope).toBe('all');
-    expect(decoded.lutStyleId).toBe('wong_kar_wai');
-    expect(decoded.recipePatch.portrait?.global?.blemish?.acne).toBe(72);
-    expect(decoded.recipePatch.portrait?.global?.skin?.neutralGray).toBe(65);
-    expect(decoded.recipePatch.bodyBg?.clothing?.dewrinkle).toBe(60);
-
-    // Re-applying decoded preset hydrates the 1089x33 3D LUT and produces identical parameters!
-    const reapplied = applyPresetToRecipe(createDefaultRecipe(), decoded, 100);
-    expect(reapplied.color.lutDataUrl).toBe(getLutStripForStyle('wong_kar_wai'));
-    expect(reapplied.color.lutIntensity).toBe(edited.color.lutIntensity);
-    expect(reapplied.color.grain).toBe(edited.color.grain);
-    expect(reapplied.portrait.global.blemish.acne).toBe(72);
-    expect(reapplied.bodyBg.clothing.dewrinkle).toBe(60);
-
-    // Error handling for bad share codes
-    expect(() => decodePresetShareCode('')).toThrow();
-    expect(() => decodePresetShareCode('INVALID-CODE')).toThrow(/CEIVI-V1:/);
-    expect(() => decodePresetShareCode('CEIVI-V1:!!!not-valid-base64!!!')).toThrow();
+  it('monochrome LUT strips keep saturated inputs near-neutral monochrome', async () => {
+    const bwIds = LUT_STYLE_IDS.filter((id) => id.startsWith('bw'));
+    expect(bwIds).toHaveLength(3);
+    const probes: Array<[number, number, number]> = [
+      [0.85, 0.2, 0.15],
+      [0.15, 0.75, 0.25],
+      [0.2, 0.35, 0.85],
+    ];
+    for (const styleId of bwIds) {
+      const png = await decodeLutPng(styleId);
+      for (const p of probes) {
+        const [, C] = srgbToOklch(...sampleLutStrip(png, p));
+        // Subtle warm/silver paper split-toning stays under 0.015 OKLab chroma
+        expect(C, `${styleId} chroma`).toBeLessThan(0.015);
+      }
+    }
   });
 });

@@ -1,1610 +1,1302 @@
+import { produce } from 'immer';
 import { create } from 'zustand';
-import { immer } from 'zustand/middleware/immer';
-import { aiClient } from '../api/aiClient';
-import { DEMO_PHOTO_MANIFEST } from '../data/demoManifest';
+import { aiClient, analysisToAssets, isAbortError } from '../api/aiClient';
+import { getApiBase, setApiBase } from '../api/config';
 import {
-  BUILTIN_PRESETS,
-  applyPresetToRecipe,
-  createCustomPresetFromRecipe,
-  decodePresetShareCode,
-  encodePresetShareCode,
-  getLutStripForStyle,
-} from '../presets/presetEngine';
+  DEFAULT_TAB,
+  isAtRoot,
+  resolveBack,
+  type EditorTab,
+  type SheetId,
+} from '../app/backNav';
+import {
+  applyBeautyTool,
+  type BeautyTool,
+} from '../features/beauty/beautyModel';
+import {
+  computeImageStats,
+  findPreset,
+  type ImageStatsLike,
+} from '../features/presets/presetApi';
+import { sharedPresetThumbRenderer } from '../features/presets/thumbnailRenderer';
+import {
+  aspectRatioValue,
+  cropForAspect,
+  effectiveCrop,
+  fitCropToRotation,
+  frameSize,
+  mirrorCropH,
+  normalizeQuarterTurns,
+  rotateCropClockwise,
+  swapAspectId,
+} from '../lib/geometry';
+import {
+  blobToDataUrl,
+  blobToImageData,
+  decodeImage,
+  downscaleBlob,
+  ImageDecodeError,
+  importImage,
+  releaseDecoded,
+  resizeToBlob,
+  urlToBlob,
+} from '../lib/imageProcessing';
+import {
+  ANALYSIS_LONG_EDGE,
+  computeProxyLongEdge,
+  detectDeviceClass,
+  getMaxTextureSize,
+  photoStore,
+  platform,
+  type PhotoRecord,
+  type PickedImage,
+} from '../platform';
 import {
   createDefaultAiAssets,
-  createDefaultBodyBgSettings,
   createDefaultColorSettings,
-  createDefaultLocalMask,
-  createDefaultPortraitSettings,
+  createDefaultCurve,
+  createDefaultHsl,
   createDefaultRecipe,
-  deepClone,
-  resolvePortraitForFace,
-  type BodyBgSettings,
-  type ColorLabel,
+  type BackgroundMode,
+  type BackgroundSettings,
   type ColorSettings,
-  type DeepPartial,
+  type CropRect,
+  type CurveChannel,
+  type CurvePoint,
   type EditRecipe,
-  type EditorTool,
   type GeometrySettings,
   type HealthResponse,
-  type HistogramData,
-  type InspectorTab,
-  type LiquifyStroke,
-  type LiquifyStrokeMode,
-  type LocalMaskItem,
-  type LocalMaskType,
+  type HslColor,
   type PhotoAiAssets,
-  type PhotoItem,
-  type PortraitSettings,
-  type PresetItem,
-  type PresetScope,
-  type SyncScopes,
   type ToastItem,
-  type ViewMode,
 } from '../types/recipe';
+import {
+  beginTransaction as historyBegin,
+  canRedo as historyCanRedo,
+  canUndo as historyCanUndo,
+  commitTransaction as historyCommit,
+  createHistory,
+  redo as historyRedo,
+  setPresent as historySetPresent,
+  undo as historyUndo,
+  type History,
+} from './history';
+import { normalizeRecipe } from './recipeUtils';
 
-const CUSTOM_PRESETS_STORAGE_KEY = 'ceivi_studio_custom_presets_v1';
-const LEGACY_CUSTOM_PRESETS_STORAGE_KEY = 'pixcake_web_custom_presets_v1';
-const MAX_HISTORY_STEPS = 50;
-const RAW_EXTENSIONS = new Set([
-  'dng',
-  'cr2',
-  'cr3',
-  'nef',
-  'nrw',
-  'arw',
-  'raf',
-  'orf',
-  'rw2',
-  'pef',
-  'srw',
-]);
-
-interface HistoryBucket {
-  past: EditRecipe[];
-  future: EditRecipe[];
+export interface LibraryEntry {
+  record: PhotoRecord;
+  thumbUrl: string | null;
 }
 
-interface TransactionSnapshot {
-  photoId: string;
-  recipe: EditRecipe;
+export interface ActivePhotoSession {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  proxyWidth: number;
+  proxyHeight: number;
+  mimeType: string;
+  proxyUrl: string;
+  thumbUrl: string;
+  createdAt: number;
+  updatedAt: number;
+  stats: ImageStatsLike | null;
+  aiAssets: PhotoAiAssets;
+  mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
+  mattingError?: string;
+  deepRetouchApplied: boolean;
 }
 
-function loadCustomPresetsFromStorage(): PresetItem[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY) ?? window.localStorage.getItem(LEGACY_CUSTOM_PRESETS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PresetItem[]) : [];
-  } catch {
-    return [];
-  }
-}
+export type AiTaskKind = null | 'autoColor' | 'inpaint' | 'matting' | 'deepRetouch';
 
-function persistCustomPresetsToStorage(presets: PresetItem[]): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    window.localStorage.setItem(CUSTOM_PRESETS_STORAGE_KEY, JSON.stringify(presets));
-  } catch {
-    // Ignore storage quota errors in restricted environments
-  }
-}
+interface EditorStoreState {
+  // Navigation & sheets
+  route: 'home' | 'editor';
+  activeTab: EditorTab;
+  sheets: SheetId[];
+  photoActionTargetId: string | null;
 
-function buildInitialDemoPhotos(): PhotoItem[] {
-  const now = Date.now();
-  return DEMO_PHOTO_MANIFEST.map((entry, idx) => ({
-    id: entry.id,
-    name: entry.name,
-    originalUrl: entry.url,
-    thumbnailUrl: entry.url,
-    width: entry.width,
-    height: entry.height,
-    fileFormat: entry.fileFormat,
-    rating: idx === 0 ? 5 : idx < 3 ? 4 : 3,
-    colorLabel: 'none',
-    exif: { ...entry.exif },
-    recipe: createDefaultRecipe(),
-    aiAssets: createDefaultAiAssets(),
-    createdAt: now - (DEMO_PHOTO_MANIFEST.length - idx) * 60_000,
-    updatedAt: now - (DEMO_PHOTO_MANIFEST.length - idx) * 60_000,
-  }));
-}
+  // Library ("最近编辑")
+  library: LibraryEntry[];
+  libraryLoaded: boolean;
+  importing: boolean;
 
-function readImageDimensions(url: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () =>
-      resolve({
-        width: img.naturalWidth || 1280,
-        height: img.naturalHeight || 960,
-      });
-    img.onerror = () => resolve({ width: 1280, height: 960 });
-    img.src = url;
-  });
-}
+  // Active editing session
+  activePhoto: ActivePhotoSession | null;
+  history: History<EditRecipe>;
 
-function getFileExtension(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : '';
-}
-
-function diffPortraitGroup<T extends object>(
-  before: T,
-  after: T
-): Partial<T> | undefined {
-  const out: Partial<T> = {};
-  let changed = false;
-  for (const key of Object.keys(after) as Array<keyof T>) {
-    if (before[key] !== after[key]) {
-      out[key] = after[key];
-      changed = true;
-    }
-  }
-  return changed ? out : undefined;
-}
-
-function mergePartialGroup<T extends object>(
-  existing: Partial<T> | undefined,
-  delta: Partial<T> | undefined
-): Partial<T> | undefined {
-  if (!delta) return existing;
-  return { ...(existing ?? {}), ...delta };
-}
-
-function isRecipeEdited(recipe: EditRecipe): boolean {
-  const def = createDefaultRecipe();
-  return JSON.stringify(recipe) !== JSON.stringify(def);
-}
-
-const initialPhotos = buildInitialDemoPhotos();
-
-export interface EditorModalsState {
-  batchSync: boolean;
-  export: boolean;
-  shareCode: boolean;
-  shortcuts: boolean;
-}
-
-export interface EditorState {
-  // Photos & selection
-  photos: PhotoItem[];
-  activePhotoId: string;
-  selectedPhotoIds: string[];
-
-  // Per-photo transactional Undo/Redo
-  historyByPhoto: Record<string, HistoryBucket>;
-  _txSnapshot: TransactionSnapshot | null;
-
-  // Presets & intensity baseline
-  customPresets: PresetItem[];
-  presetBaseRecipeByPhoto: Record<string, EditRecipe>;
-
-  // Clipboard
-  copiedRecipe: EditRecipe | null;
-
-  // Masks & Tools
-  activeMaskId: string | null;
-  showMaskOverlay: boolean;
-  activeTool: EditorTool;
-  liquifyBrushMode: LiquifyStrokeMode;
-  brushSize: number;
-  brushStrength: number;
-
-  // Layout & viewport
-  inspectorTab: InspectorTab;
-  leftTab: 'presets' | 'library';
-  leftSidebarOpen: boolean;
-  filmstripOpen: boolean;
-  viewMode: ViewMode;
-  splitPosition: number;
+  // Viewport transient state
   comparingOriginal: boolean;
   zoom: number;
-  zoomMode: 'fit' | 'custom';
   pan: { x: number; y: number };
-  showFaceOverlay: boolean;
-  showHistogram: boolean;
-  modals: EditorModalsState;
 
-  // Telemetry / Histogram / Health / Tasks / Toasts
-  histogram: HistogramData | null;
-  backendHealth: {
-    connected: boolean;
-    checking: boolean;
-    info: HealthResponse | null;
+  // Erase tool transient UI state
+  eraseMode: 'paint' | 'eraser';
+  eraseBrushSize: number;
+  eraseHasStrokes: boolean;
+  eraseClearSeq: number;
+
+  // Backend / server state
+  apiBase: string;
+  backendStatus: 'checking' | 'online' | 'offline';
+  backendInfo: HealthResponse | null;
+  serverFeatures: {
+    deepRetouch: boolean;
   };
-  aiTaskLoading: Record<string, boolean>;
+  aiTaskLoading: AiTaskKind;
+  webglContextLost: boolean;
+
+  // Notifications
   toasts: ToastItem[];
 
-  // ---- Selectors / Helpers ----
-  getActivePhoto: () => PhotoItem | undefined;
-  getAllPresets: () => PresetItem[];
-  canUndo: () => boolean;
-  canRedo: () => boolean;
-  isPhotoEdited: (photoId: string) => boolean;
+  // Actions: Navigation & sheets
+  openSheet: (sheet: SheetId, photoTargetId?: string | null) => void;
+  closeSheet: (sheet?: SheetId) => void;
+  setActiveTab: (tab: EditorTab) => void;
+  goHome: () => void;
+  handleBack: () => boolean;
 
-  // ---- Photo Management ----
-  selectPhoto: (photoId: string) => void;
-  toggleSelectPhotoId: (photoId: string) => void;
-  selectAllPhotos: () => void;
-  createVirtualCopy: (photoId?: string) => string | null;
-  deletePhoto: (photoId: string) => void;
-  setPhotoRating: (photoId: string, rating: number) => void;
-  setPhotoColorLabel: (photoId: string, label: ColorLabel) => void;
-  importFiles: (files: FileList | File[]) => Promise<void>;
+  // Actions: Library & photo lifecycle
+  loadLibrary: () => Promise<void>;
+  importPhotos: (picked: PickedImage[]) => Promise<void>;
+  openPhoto: (id: string) => Promise<void>;
+  deletePhoto: (id: string) => Promise<void>;
 
-  // ---- Transactional Recipe Editing & Undo/Redo ----
+  // Actions: History & recipe mutations
   beginTransaction: () => void;
   commitTransaction: () => void;
-  updateRecipe: (updater: (draft: EditRecipe) => void, recordHistory?: boolean) => void;
   undo: () => void;
   redo: () => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+  mutateRecipe: (mutator: (draft: EditRecipe) => void, record?: boolean) => void;
+  resetRecipe: () => void;
 
-  // ---- Domain Updaters ----
-  setColorParam: (updater: (color: ColorSettings) => void) => void;
-  setGeometryParam: (updater: (geometry: GeometrySettings) => void) => void;
-  setPortraitParam: (updater: (portrait: PortraitSettings) => void) => void;
-  setActiveFaceId: (faceId: 'all' | string) => void;
-  resetFaceOverride: (faceId: string) => void;
-  setBodyBgParam: (updater: (bodyBg: BodyBgSettings) => void) => void;
-  resetColor: () => void;
-  resetPortrait: () => void;
-  resetBodyBg: () => void;
-  resetAllRecipe: () => void;
-
-  // ---- Local Masks ----
-  setActiveMaskId: (id: string | null) => void;
-  setShowMaskOverlay: (show: boolean) => void;
-  addLocalMask: (type: LocalMaskType, name?: string) => string;
-  updateLocalMask: (maskId: string, updater: (mask: LocalMaskItem) => void) => void;
-  removeLocalMask: (maskId: string) => void;
-
-  // ---- Manual Brush Strokes & Masks ----
-  addLiquifyStroke: (stroke: LiquifyStroke) => void;
-  undoLiquifyStroke: () => void;
-  clearLiquifyStrokes: () => void;
-  setInpaintMask: (dataUrl: string | null) => void;
-  clearInpaintResult: () => void;
-  setEraseMask: (dataUrl: string | null) => void;
-
-  // ---- Presets ----
-  applyPreset: (preset: PresetItem, intensity?: number, scope?: PresetScope) => void;
+  // Actions: Presets
+  selectPreset: (presetId: string | null) => void;
   setPresetIntensity: (intensity: number) => void;
-  setPresetScope: (scope: PresetScope) => void;
-  clearPreset: () => void;
-  saveCustomPreset: (name: string, scope?: PresetScope, subtitle?: string) => PresetItem;
-  deleteCustomPreset: (presetId: string) => void;
-  importCustomPreset: (preset: PresetItem) => void;
-  exportPresetCode: (preset: PresetItem) => string;
-  importPresetCode: (code: string) => PresetItem | null;
 
-  // ---- Copy / Paste / Batch Sync ----
-  copyRecipe: (photoId?: string) => void;
-  pasteRecipe: (targetPhotoId?: string) => void;
-  syncRecipeToPhotos: (targetIds: string[], scopes: SyncScopes) => void;
+  // Actions: Beauty
+  setBeautyToolValue: (tool: BeautyTool, value: number) => void;
+  toggleDeepRetouch: (enabled: boolean) => Promise<void>;
 
-  // ---- UI & Viewport Controls ----
-  setActiveTool: (tool: EditorTool) => void;
-  setLiquifyBrushMode: (mode: LiquifyStrokeMode) => void;
-  setBrushSize: (size: number) => void;
-  setBrushStrength: (strength: number) => void;
-  setInspectorTab: (tab: InspectorTab) => void;
-  setLeftTab: (tab: 'presets' | 'library') => void;
-  setLeftSidebarOpen: (open: boolean) => void;
-  setFilmstripOpen: (open: boolean) => void;
-  setViewMode: (mode: ViewMode) => void;
-  setSplitPosition: (pos: number) => void;
-  setComparingOriginal: (comparing: boolean) => void;
-  setZoom: (zoom: number, mode?: 'fit' | 'custom') => void;
-  setPan: (pan: { x: number; y: number }) => void;
+  // Actions: Adjust & Pro (Curve / HSL)
+  setColorField: <K extends keyof ColorSettings>(key: K, value: ColorSettings[K], record?: boolean) => void;
+  setCurvePoints: (channel: CurveChannel, points: CurvePoint[], record?: boolean) => void;
+  setHslValue: (color: HslColor, prop: 'h' | 's' | 'l', value: number, record?: boolean) => void;
+  resetProAdjust: () => void;
+  runAutoColor: () => Promise<void>;
+
+  // Actions: Background
+  setBackgroundMode: (mode: BackgroundMode, extra?: Partial<BackgroundSettings>) => void;
+  setBackgroundParam: <K extends keyof BackgroundSettings>(
+    key: K,
+    value: BackgroundSettings[K],
+    record?: boolean
+  ) => void;
+  pickCustomBackground: () => Promise<void>;
+  ensureMatting: (force?: boolean) => Promise<void>;
+
+  // Actions: Crop & Geometry
+  setCropRect: (crop: CropRect | null, record?: boolean) => void;
+  setStraighten: (deg: number, record?: boolean) => void;
+  setAspectRatio: (aspectId: string) => void;
+  rotate90: () => void;
+  flipHorizontal: () => void;
+  resetCrop: () => void;
+
+  // Actions: Erase / Inpaint
+  setEraseMode: (mode: 'paint' | 'eraser') => void;
+  setEraseBrushSize: (size: number) => void;
+  setEraseHasStrokes: (has: boolean) => void;
+  requestClearEraseStrokes: () => void;
+  runInpaint: (maskBlob: Blob, maskDataUrl: string) => Promise<boolean>;
+  clearInpaintResult: () => void;
+
+  // Actions: Viewport & AI
+  setComparingOriginal: (v: boolean) => void;
+  setZoomPan: (zoom: number, pan: { x: number; y: number }) => void;
   resetView: () => void;
-  setShowFaceOverlay: (show: boolean) => void;
-  setShowHistogram: (show: boolean) => void;
-  setModalOpen: (modal: keyof EditorModalsState, open: boolean) => void;
-  setHistogram: (data: HistogramData | null) => void;
+  setWebglContextLost: (lost: boolean) => void;
+  analyzeCurrentPhoto: (opts?: { deepRetouch?: boolean; force?: boolean }) => Promise<void>;
 
-  // ---- AI Backend Triggers ----
-  checkBackendHealth: () => Promise<void>;
-  setPhotoAiAssets: (photoId: string, patch: Partial<PhotoAiAssets>) => void;
-  triggerAnalyzePortrait: (photoId?: string, force?: boolean) => Promise<void>;
-  triggerMatting: (photoId?: string) => Promise<void>;
-  triggerClothingDewrinkle: (photoId?: string) => Promise<void>;
-  triggerPureBgClean: (photoId?: string) => Promise<void>;
-  triggerInpaint: (photoId?: string, maskDataUrl?: string) => Promise<void>;
-  triggerColorMatch: (
-    refSource: File | Blob | string,
-    refMeta?: { id?: string; name?: string },
-    photoId?: string
-  ) => Promise<void>;
-  triggerAutoColor: (photoId?: string) => Promise<void>;
-  triggerEnhance: (photoId?: string) => Promise<void>;
+  // Actions: Server & Settings
+  checkBackendHealth: () => Promise<boolean>;
+  updateApiBase: (url: string | null) => Promise<boolean>;
 
-  // ---- Toasts ----
-  addToast: (message: string, type?: ToastItem['type'], durationMs?: number) => void;
-  removeToast: (id: string) => void;
+  // Actions: Export helpers
+  getActiveOriginalBlob: () => Promise<Blob | null>;
+
+  // Actions: Toasts
+  addToast: (type: ToastItem['type'], message: string, durationMs?: number) => void;
+  dismissToast: (id: string) => void;
 }
 
-export const useEditorStore = create<EditorState>()(
-  immer((set, get) => {
-    const pushHistorySnapshot = (
-      state: EditorState,
-      photoId: string,
-      snapshot: EditRecipe
-    ) => {
-      if (!state.historyByPhoto[photoId]) {
-        state.historyByPhoto[photoId] = { past: [], future: [] };
-      }
-      const bucket = state.historyByPhoto[photoId];
-      bucket.past.push(deepClone(snapshot));
-      if (bucket.past.length > MAX_HISTORY_STEPS) {
-        bucket.past.shift();
-      }
-      bucket.future = [];
-    };
+// Module-level transient resources (non-serializable blobs, object URLs, abort controllers)
+let activeProxyBlob: Blob | null = null;
+let activeAnalysisBlobCache: { photoId: string; blob: Blob } | null = null;
+let portraitAbort: AbortController | null = null;
+let mattingAbort: AbortController | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let toastSeq = 0;
 
-    const setTaskLoading = (key: string, loading: boolean) => {
-      set((draft) => {
-        draft.aiTaskLoading[key] = loading;
+function makeId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function isLikelyHeic(name: string, mime: string): boolean {
+  return /\.(heic|heif)$/i.test(name) || /heic|heif/i.test(mime);
+}
+
+function revokeUrlSafe(url: string | null | undefined): void {
+  if (url && url.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function syncBackIntercept(state: { route: 'home' | 'editor'; sheets: SheetId[]; activeTab: EditorTab }): void {
+  platform.setBackInterceptEnabled(!isAtRoot(state));
+}
+
+async function getAnalysisBlob(photoId: string): Promise<Blob> {
+  if (activeAnalysisBlobCache && activeAnalysisBlobCache.photoId === photoId) {
+    return activeAnalysisBlobCache.blob;
+  }
+  if (!activeProxyBlob) {
+    const stored = (await photoStore.getBlob(photoId, 'proxy')) ?? (await photoStore.getBlob(photoId, 'original'));
+    if (!stored) throw new Error('图片资源不可用');
+    activeProxyBlob = stored;
+  }
+  const scaled = await downscaleBlob(activeProxyBlob, ANALYSIS_LONG_EDGE, 0.9);
+  activeAnalysisBlobCache = { photoId, blob: scaled };
+  return scaled;
+}
+
+async function mergeCumulativeMask(prevUrl: string | null, nextUrl: string): Promise<string> {
+  if (!prevUrl) return nextUrl;
+  try {
+    const [prevBlob, nextBlob] = await Promise.all([urlToBlob(prevUrl), urlToBlob(nextUrl)]);
+    const [prevImg, nextImg] = await Promise.all([decodeImage(prevBlob), decodeImage(nextBlob)]);
+    try {
+      const w = 'naturalWidth' in nextImg ? nextImg.naturalWidth || nextImg.width : nextImg.width;
+      const h = 'naturalHeight' in nextImg ? nextImg.naturalHeight || nextImg.height : nextImg.height;
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, w);
+      c.height = Math.max(1, h);
+      const ctx = c.getContext('2d');
+      if (!ctx) return nextUrl;
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.drawImage(prevImg, 0, 0, c.width, c.height);
+      ctx.drawImage(nextImg, 0, 0, c.width, c.height);
+      const out = c.toDataURL('image/png');
+      c.width = c.height = 0;
+      return out;
+    } finally {
+      releaseDecoded(prevImg);
+      releaseDecoded(nextImg);
+    }
+  } catch {
+    return nextUrl;
+  }
+}
+
+export const useEditorStore = create<EditorStoreState>((set, get) => {
+  const schedulePersistRecipe = () => {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      const st = get();
+      const photo = st.activePhoto;
+      if (!photo) return;
+      const now = Date.now();
+      const record: PhotoRecord = {
+        id: photo.id,
+        name: photo.name,
+        width: photo.width,
+        height: photo.height,
+        proxyWidth: photo.proxyWidth,
+        proxyHeight: photo.proxyHeight,
+        mimeType: photo.mimeType,
+        createdAt: photo.createdAt,
+        updatedAt: now,
+        recipe: st.history.present,
+      };
+      void photoStore.put(record).catch((err) => console.warn('[store] persist recipe failed', err));
+      set((s) => ({
+        activePhoto: s.activePhoto && s.activePhoto.id === photo.id ? { ...s.activePhoto, updatedAt: now } : s.activePhoto,
+        library: s.library
+          .map((item) => (item.record.id === photo.id ? { ...item, record } : item))
+          .sort((a, b) => b.record.updatedAt - a.record.updatedAt),
+      }));
+    }, 320);
+  };
+
+  return {
+    route: 'home',
+    activeTab: DEFAULT_TAB,
+    sheets: [],
+    photoActionTargetId: null,
+
+    library: [],
+    libraryLoaded: false,
+    importing: false,
+
+    activePhoto: null,
+    history: createHistory(createDefaultRecipe()),
+
+    comparingOriginal: false,
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+
+    eraseMode: 'paint',
+    eraseBrushSize: 32,
+    eraseHasStrokes: false,
+    eraseClearSeq: 0,
+
+    apiBase: getApiBase(),
+    backendStatus: 'checking',
+    backendInfo: null,
+    serverFeatures: { deepRetouch: false },
+    aiTaskLoading: null,
+    webglContextLost: false,
+
+    toasts: [],
+
+    // -----------------------------------------------------------------------
+    // Navigation & Sheets
+    // -----------------------------------------------------------------------
+
+    openSheet(sheet, photoTargetId = null) {
+      set((s) => {
+        const sheets = s.sheets.includes(sheet) ? s.sheets : [...s.sheets, sheet];
+        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
+        return { sheets, photoActionTargetId: photoTargetId ?? s.photoActionTargetId };
       });
-    };
+    },
 
-    return {
-      // Initial state
-      photos: initialPhotos,
-      activePhotoId: initialPhotos[0]?.id ?? '',
-      selectedPhotoIds: initialPhotos[0] ? [initialPhotos[0].id] : [],
-      historyByPhoto: {},
-      _txSnapshot: null,
-      customPresets: loadCustomPresetsFromStorage(),
-      presetBaseRecipeByPhoto: {},
-      copiedRecipe: null,
-
-      activeMaskId: null,
-      showMaskOverlay: false,
-      activeTool: 'select',
-      liquifyBrushMode: 'push',
-      brushSize: 48,
-      brushStrength: 55,
-
-      inspectorTab: 'portrait',
-      leftTab: 'presets',
-      leftSidebarOpen: true,
-      filmstripOpen: true,
-      viewMode: 'single',
-      splitPosition: 0.5,
-      comparingOriginal: false,
-      zoom: 1,
-      zoomMode: 'fit',
-      pan: { x: 0, y: 0 },
-      showFaceOverlay: false,
-      showHistogram: true,
-      modals: {
-        batchSync: false,
-        export: false,
-        shareCode: false,
-        shortcuts: false,
-      },
-
-      histogram: null,
-      backendHealth: {
-        connected: false,
-        checking: false,
-        info: null,
-      },
-      aiTaskLoading: {},
-      toasts: [],
-
-      // ---- Selectors ----
-      getActivePhoto: () => {
-        const s = get();
-        return s.photos.find((p) => p.id === s.activePhotoId);
-      },
-
-      getAllPresets: () => {
-        const s = get();
-        return [...BUILTIN_PRESETS, ...s.customPresets];
-      },
-
-      canUndo: () => {
-        const s = get();
-        const bucket = s.historyByPhoto[s.activePhotoId];
-        return Boolean(bucket && bucket.past.length > 0);
-      },
-
-      canRedo: () => {
-        const s = get();
-        const bucket = s.historyByPhoto[s.activePhotoId];
-        return Boolean(bucket && bucket.future.length > 0);
-      },
-
-      isPhotoEdited: (photoId: string) => {
-        const photo = get().photos.find((p) => p.id === photoId);
-        return photo ? isRecipeEdited(photo.recipe) : false;
-      },
-
-      // ---- Photo Management ----
-      selectPhoto: (photoId) => {
-        set((draft) => {
-          if (!draft.photos.some((p) => p.id === photoId)) return;
-          draft.activePhotoId = photoId;
-          draft.selectedPhotoIds = [photoId];
-          draft.activeMaskId = null;
-          draft._txSnapshot = null;
-        });
-      },
-
-      toggleSelectPhotoId: (photoId) => {
-        set((draft) => {
-          const idx = draft.selectedPhotoIds.indexOf(photoId);
-          if (idx >= 0) {
-            if (draft.selectedPhotoIds.length > 1) {
-              draft.selectedPhotoIds.splice(idx, 1);
-            }
-          } else {
-            draft.selectedPhotoIds.push(photoId);
-          }
-        });
-      },
-
-      selectAllPhotos: () => {
-        set((draft) => {
-          draft.selectedPhotoIds = draft.photos.map((p) => p.id);
-        });
-      },
-
-      createVirtualCopy: (photoId) => {
-        const s = get();
-        const targetId = photoId ?? s.activePhotoId;
-        const src = s.photos.find((p) => p.id === targetId);
-        if (!src) return null;
-
-        const copyId = `copy_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const now = Date.now();
-        const newPhoto: PhotoItem = {
-          ...deepClone(src),
-          id: copyId,
-          name: `${src.name.replace(/(\.[^.]+)$/, '')} (副本)${src.name.match(/\.[^.]+$/)?.[0] ?? ''}`,
-          isVirtualCopy: true,
-          parentPhotoId: src.parentPhotoId ?? src.id,
-          createdAt: now,
-          updatedAt: now,
+    closeSheet(sheet) {
+      set((s) => {
+        if (s.sheets.length === 0) return s;
+        const sheets = sheet ? s.sheets.filter((id) => id !== sheet) : s.sheets.slice(0, -1);
+        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
+        return {
+          sheets,
+          photoActionTargetId: sheets.includes('photoActions') ? s.photoActionTargetId : null,
         };
+      });
+    },
 
-        set((draft) => {
-          const srcIndex = draft.photos.findIndex((p) => p.id === targetId);
-          draft.photos.splice(srcIndex + 1, 0, newPhoto);
-          draft.activePhotoId = copyId;
-          draft.selectedPhotoIds = [copyId];
-        });
-        get().addToast(`已创建虚拟副本「${newPhoto.name}」`, 'success');
-        return copyId;
-      },
+    setActiveTab(tab) {
+      const prev = get().activeTab;
+      if (prev === tab) return;
+      platform.haptic('selection');
+      set((s) => {
+        syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab });
+        return {
+          activeTab: tab,
+          // Reset zoom/pan when entering crop so handles align cleanly
+          ...(tab === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+        };
+      });
+      if (tab === 'background') {
+        void get().ensureMatting(false);
+      }
+    },
 
-      deletePhoto: (photoId) => {
-        const s = get();
-        if (s.photos.length <= 1) {
-          s.addToast('项目至少保留 1 张照片', 'warning');
-          return;
+    goHome() {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const cur = get().activePhoto;
+      if (cur) {
+        // Flush final recipe synchronously before leaving editor
+        const record: PhotoRecord = {
+          id: cur.id,
+          name: cur.name,
+          width: cur.width,
+          height: cur.height,
+          proxyWidth: cur.proxyWidth,
+          proxyHeight: cur.proxyHeight,
+          mimeType: cur.mimeType,
+          createdAt: cur.createdAt,
+          updatedAt: Date.now(),
+          recipe: get().history.present,
+        };
+        void photoStore.put(record).catch(() => {});
+        revokeUrlSafe(cur.proxyUrl);
+        revokeUrlSafe(cur.thumbUrl);
+      }
+      activeProxyBlob = null;
+      activeAnalysisBlobCache = null;
+      sharedPresetThumbRenderer.cancel();
+      set((s) => {
+        const next = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        syncBackIntercept(next);
+        return {
+          ...next,
+          activePhoto: null,
+          comparingOriginal: false,
+          zoom: 1,
+          pan: { x: 0, y: 0 },
+          aiTaskLoading: null,
+          eraseHasStrokes: false,
+          library: cur
+            ? s.library
+                .map((entry) =>
+                  entry.record.id === cur.id
+                    ? { ...entry, record: { ...entry.record, recipe: s.history.present, updatedAt: Date.now() } }
+                    : entry
+                )
+                .sort((a, b) => b.record.updatedAt - a.record.updatedAt)
+            : s.library,
+        };
+      });
+    },
+
+    handleBack() {
+      const s = get();
+      const action = resolveBack({ route: s.route, sheets: s.sheets, activeTab: s.activeTab });
+      if (action === 'closeSheet') {
+        get().closeSheet();
+        return true;
+      }
+      if (action === 'exitTool') {
+        get().setActiveTab(DEFAULT_TAB);
+        return true;
+      }
+      if (action === 'goHome') {
+        get().goHome();
+        return true;
+      }
+      return false;
+    },
+
+    // -----------------------------------------------------------------------
+    // Library & Photo Lifecycle
+    // -----------------------------------------------------------------------
+
+    async loadLibrary() {
+      try {
+        const records = await photoStore.list();
+        const prevMap = new Map(get().library.map((e) => [e.record.id, e.thumbUrl]));
+        const entries: LibraryEntry[] = [];
+        const keepIds = new Set<string>();
+        for (const rec of records) {
+          keepIds.add(rec.id);
+          let thumbUrl = prevMap.get(rec.id) ?? null;
+          if (!thumbUrl) {
+            const thumbBlob = await photoStore.getBlob(rec.id, 'thumb');
+            thumbUrl = thumbBlob ? URL.createObjectURL(thumbBlob) : null;
+          }
+          entries.push({ record: { ...rec, recipe: normalizeRecipe(rec.recipe) }, thumbUrl });
         }
-        const target = s.photos.find((p) => p.id === photoId);
-        const canRevokeBlob =
-          target &&
-          target.originalUrl.startsWith('blob:') &&
-          s.photos.filter((p) => p.originalUrl === target.originalUrl).length === 1;
-
-        set((draft) => {
-          const idx = draft.photos.findIndex((p) => p.id === photoId);
-          if (idx < 0) return;
-          draft.photos.splice(idx, 1);
-          delete draft.historyByPhoto[photoId];
-          delete draft.presetBaseRecipeByPhoto[photoId];
-          draft.selectedPhotoIds = draft.selectedPhotoIds.filter((id) => id !== photoId);
-          if (draft.activePhotoId === photoId) {
-            const next = draft.photos[Math.min(idx, draft.photos.length - 1)];
-            draft.activePhotoId = next.id;
-            if (draft.selectedPhotoIds.length === 0) {
-              draft.selectedPhotoIds = [next.id];
-            }
-          }
-        });
-        if (canRevokeBlob && target && typeof URL !== 'undefined') {
-          URL.revokeObjectURL(target.originalUrl);
+        // Revoke stale URLs
+        for (const [id, url] of prevMap.entries()) {
+          if (!keepIds.has(id)) revokeUrlSafe(url);
         }
-      },
+        set({ library: entries, libraryLoaded: true });
+      } catch (err) {
+        console.warn('[store] loadLibrary failed', err);
+        set({ libraryLoaded: true });
+      }
+    },
 
-      setPhotoRating: (photoId, rating) => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === photoId);
-          if (photo) {
-            photo.rating = Math.max(0, Math.min(5, Math.round(rating)));
-          }
-        });
-      },
+    async importPhotos(picked) {
+      if (!picked.length) return;
+      set({ importing: true });
+      const proxyLongEdge = computeProxyLongEdge(detectDeviceClass(), getMaxTextureSize());
+      let firstImportedId: string | null = null;
+      let failedCount = 0;
+      let heicFailed = false;
 
-      setPhotoColorLabel: (photoId, label) => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === photoId);
-          if (photo) {
-            photo.colorLabel = label;
-          }
-        });
-      },
-
-      importFiles: async (files) => {
-        const list = Array.from(files);
-        if (list.length === 0) return;
-
-        let importedCount = 0;
-        let lastImportedId: string | null = null;
-
-        for (const file of list) {
-          const ext = getFileExtension(file.name);
-          const isRaw = RAW_EXTENSIONS.has(ext);
-          const id = `photo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-
+      try {
+        for (const item of picked) {
           try {
-            if (isRaw) {
-              get().addToast(`正在解码 RAW 文件「${file.name}」…`, 'info');
-              const decoded = await aiClient.decodeRaw(file, file.name);
-              const now = Date.now();
-              const newItem: PhotoItem = {
-                id,
-                name: file.name,
-                originalUrl: decoded.proxyUrl,
-                thumbnailUrl: decoded.proxyUrl,
-                width: decoded.width,
-                height: decoded.height,
-                fileSize: file.size,
-                fileFormat: ext.toUpperCase(),
-                isRaw: true,
-                rating: 0,
-                colorLabel: 'none',
-                exif: {
-                  ...decoded.exif,
-                  fileFormat: ext.toUpperCase(),
-                },
-                recipe: createDefaultRecipe(),
-                aiAssets: createDefaultAiAssets(),
-                createdAt: now,
-                updatedAt: now,
-              };
-              set((draft) => {
-                draft.photos.push(newItem);
-              });
-              importedCount += 1;
-              lastImportedId = id;
-            } else {
-              const objectUrl = URL.createObjectURL(file);
-              const dims = await readImageDimensions(objectUrl);
-              const now = Date.now();
-              const newItem: PhotoItem = {
-                id,
-                name: file.name,
-                originalUrl: objectUrl,
-                thumbnailUrl: objectUrl,
-                width: dims.width,
-                height: dims.height,
-                fileSize: file.size,
-                fileFormat: (ext || 'IMG').toUpperCase(),
-                isRaw: false,
-                rating: 0,
-                colorLabel: 'none',
-                exif: {
-                  fileFormat: (ext || 'IMG').toUpperCase(),
-                },
-                recipe: createDefaultRecipe(),
-                aiAssets: createDefaultAiAssets(),
-                createdAt: now,
-                updatedAt: now,
-              };
-              set((draft) => {
-                draft.photos.push(newItem);
-              });
-              importedCount += 1;
-              lastImportedId = id;
-            }
+            const imported = await importImage(item.blob, proxyLongEdge);
+            const id = makeId('photo');
+            const now = Date.now();
+            const record: PhotoRecord = {
+              id,
+              name: item.name || 'photo.jpg',
+              width: imported.width,
+              height: imported.height,
+              proxyWidth: imported.proxy.width,
+              proxyHeight: imported.proxy.height,
+              mimeType: imported.mimeType,
+              createdAt: now,
+              updatedAt: now,
+              recipe: createDefaultRecipe(),
+            };
+            await Promise.all([
+              photoStore.put(record),
+              photoStore.putBlob(id, 'original', imported.original),
+              photoStore.putBlob(id, 'proxy', imported.proxy.blob),
+              photoStore.putBlob(id, 'thumb', imported.thumb.blob),
+            ]);
+            const thumbUrl = URL.createObjectURL(imported.thumb.blob);
+            set((s) => ({
+              library: [{ record, thumbUrl }, ...s.library],
+              libraryLoaded: true,
+            }));
+            if (!firstImportedId) firstImportedId = id;
           } catch (err) {
-            const msg = err instanceof Error ? err.message : '导入失败';
-            get().addToast(`导入「${file.name}」失败: ${msg}`, 'error');
-          }
-        }
-
-        if (importedCount > 0 && lastImportedId) {
-          set((draft) => {
-            draft.activePhotoId = lastImportedId!;
-            draft.selectedPhotoIds = [lastImportedId!];
-          });
-          get().addToast(`成功导入 ${importedCount} 张照片`, 'success');
-        }
-      },
-
-      // ---- Transactional Recipe Editing & Undo/Redo ----
-      beginTransaction: () => {
-        set((draft) => {
-          if (draft._txSnapshot) return;
-          const active = draft.photos.find((p) => p.id === draft.activePhotoId);
-          if (!active) return;
-          draft._txSnapshot = {
-            photoId: active.id,
-            recipe: deepClone(active.recipe),
-          };
-        });
-      },
-
-      commitTransaction: () => {
-        set((draft) => {
-          const tx = draft._txSnapshot;
-          draft._txSnapshot = null;
-          if (!tx) return;
-          const photo = draft.photos.find((p) => p.id === tx.photoId);
-          if (!photo) return;
-          if (JSON.stringify(tx.recipe) !== JSON.stringify(photo.recipe)) {
-            pushHistorySnapshot(draft, tx.photoId, tx.recipe);
-            photo.updatedAt = Date.now();
-          }
-        });
-      },
-
-      updateRecipe: (updater, recordHistory) => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === draft.activePhotoId);
-          if (!photo) return;
-          const shouldRecord =
-            recordHistory !== undefined ? recordHistory : draft._txSnapshot === null;
-          const before = shouldRecord ? deepClone(photo.recipe) : null;
-          updater(photo.recipe);
-          photo.updatedAt = Date.now();
-          if (shouldRecord && before && JSON.stringify(before) !== JSON.stringify(photo.recipe)) {
-            pushHistorySnapshot(draft, photo.id, before);
-          }
-        });
-      },
-
-      undo: () => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === draft.activePhotoId);
-          if (!photo) return;
-          const bucket = draft.historyByPhoto[photo.id];
-          if (!bucket || bucket.past.length === 0) return;
-          const prev = bucket.past.pop()!;
-          bucket.future.push(deepClone(photo.recipe));
-          photo.recipe = prev;
-          photo.updatedAt = Date.now();
-          draft._txSnapshot = null;
-        });
-      },
-
-      redo: () => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === draft.activePhotoId);
-          if (!photo) return;
-          const bucket = draft.historyByPhoto[photo.id];
-          if (!bucket || bucket.future.length === 0) return;
-          const next = bucket.future.pop()!;
-          bucket.past.push(deepClone(photo.recipe));
-          photo.recipe = next;
-          photo.updatedAt = Date.now();
-          draft._txSnapshot = null;
-        });
-      },
-
-      // ---- Domain Updaters ----
-      setColorParam: (updater) => {
-        get().updateRecipe((recipe) => {
-          updater(recipe.color);
-        });
-      },
-
-      setGeometryParam: (updater) => {
-        get().updateRecipe((recipe) => {
-          updater(recipe.geometry);
-        });
-      },
-
-      setPortraitParam: (updater) => {
-        get().updateRecipe((recipe) => {
-          const activeFaceId = recipe.portrait.activeFaceId;
-          if (activeFaceId === 'all') {
-            updater(recipe.portrait.global);
-            return;
-          }
-          // Per-face override: resolve current face view, apply updater, write changed keys into faceOverrides
-          const before = resolvePortraitForFace(recipe.portrait, activeFaceId);
-          const after = deepClone(before);
-          updater(after);
-
-          const existing: DeepPartial<PortraitSettings> = deepClone(
-            recipe.portrait.faceOverrides[activeFaceId] ?? {}
-          );
-          const nextOverride: DeepPartial<PortraitSettings> = {
-            blemish: mergePartialGroup(
-              existing.blemish,
-              diffPortraitGroup(before.blemish, after.blemish)
-            ),
-            skin: mergePartialGroup(
-              existing.skin,
-              diffPortraitGroup(before.skin, after.skin)
-            ),
-            liquify: mergePartialGroup(
-              existing.liquify,
-              diffPortraitGroup(before.liquify, after.liquify)
-            ),
-            eyesTeeth: mergePartialGroup(
-              existing.eyesTeeth,
-              diffPortraitGroup(before.eyesTeeth, after.eyesTeeth)
-            ),
-            makeup: mergePartialGroup(
-              existing.makeup,
-              diffPortraitGroup(before.makeup, after.makeup)
-            ),
-            hair: mergePartialGroup(
-              existing.hair,
-              diffPortraitGroup(before.hair, after.hair)
-            ),
-          };
-          // Prune undefined groups
-          for (const k of Object.keys(nextOverride) as Array<keyof PortraitSettings>) {
-            if (!nextOverride[k]) {
-              delete nextOverride[k];
+            failedCount++;
+            if (err instanceof ImageDecodeError || isLikelyHeic(item.name, item.blob.type)) {
+              heicFailed = true;
             }
           }
-          recipe.portrait.faceOverrides[activeFaceId] = nextOverride;
-        });
-      },
-
-      setActiveFaceId: (faceId) => {
-        get().updateRecipe((recipe) => {
-          recipe.portrait.activeFaceId = faceId;
-        }, false);
-      },
-
-      resetFaceOverride: (faceId) => {
-        get().updateRecipe((recipe) => {
-          delete recipe.portrait.faceOverrides[faceId];
-        });
-        get().addToast('已还原该人物跟随全局美颜参数', 'info');
-      },
-
-      setBodyBgParam: (updater) => {
-        get().updateRecipe((recipe) => {
-          updater(recipe.bodyBg);
-        });
-      },
-
-      resetColor: () => {
-        get().updateRecipe((recipe) => {
-          recipe.color = createDefaultColorSettings();
-          if (recipe.preset.scope === 'color') {
-            recipe.preset.id = null;
-            recipe.preset.name = null;
-          }
-        });
-        get().addToast('已重置色彩调节参数', 'info');
-      },
-
-      resetPortrait: () => {
-        get().updateRecipe((recipe) => {
-          if (recipe.portrait.activeFaceId === 'all') {
-            recipe.portrait.global = createDefaultPortraitSettings();
-            recipe.portrait.faceOverrides = {};
-          } else {
-            delete recipe.portrait.faceOverrides[recipe.portrait.activeFaceId];
-          }
-        });
-        get().addToast('已重置人像美化参数', 'info');
-      },
-
-      resetBodyBg: () => {
-        get().updateRecipe((recipe) => {
-          recipe.bodyBg = createDefaultBodyBgSettings();
-        });
-        get().addToast('已重置美型与背景参数', 'info');
-      },
-
-      resetAllRecipe: () => {
-        const activeId = get().activePhotoId;
-        get().updateRecipe((recipe) => {
-          const def = createDefaultRecipe();
-          Object.assign(recipe, def);
-        });
-        set((draft) => {
-          delete draft.presetBaseRecipeByPhoto[activeId];
-          draft.activeMaskId = null;
-        });
-        get().addToast('已还原为原片初始状态', 'info');
-      },
-
-      // ---- Local Masks ----
-      setActiveMaskId: (id) => {
-        set((draft) => {
-          draft.activeMaskId = id;
-        });
-      },
-
-      setShowMaskOverlay: (show) => {
-        set((draft) => {
-          draft.showMaskOverlay = show;
-        });
-      },
-
-      addLocalMask: (type, name) => {
-        const mask = createDefaultLocalMask(type, name);
-        get().updateRecipe((recipe) => {
-          recipe.localMasks.push(mask);
-        });
-        set((draft) => {
-          draft.activeMaskId = mask.id;
-        });
-        return mask.id;
-      },
-
-      updateLocalMask: (maskId, updater) => {
-        get().updateRecipe((recipe) => {
-          const target = recipe.localMasks.find((m) => m.id === maskId);
-          if (target) updater(target);
-        });
-      },
-
-      removeLocalMask: (maskId) => {
-        get().updateRecipe((recipe) => {
-          recipe.localMasks = recipe.localMasks.filter((m) => m.id !== maskId);
-        });
-        set((draft) => {
-          if (draft.activeMaskId === maskId) {
-            draft.activeMaskId = null;
-          }
-        });
-      },
-
-      // ---- Manual Brush Strokes & Masks ----
-      addLiquifyStroke: (stroke) => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.liquifyStrokes.push(stroke);
-        });
-      },
-
-      undoLiquifyStroke: () => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.liquifyStrokes.pop();
-        });
-      },
-
-      clearLiquifyStrokes: () => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.liquifyStrokes = [];
-        });
-      },
-
-      setInpaintMask: (dataUrl) => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.inpaintMaskDataUrl = dataUrl;
-        }, false);
-      },
-
-      clearInpaintResult: () => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.inpaintMaskDataUrl = null;
-          recipe.manual.inpaintResultUrl = null;
-        });
-      },
-
-      setEraseMask: (dataUrl) => {
-        get().updateRecipe((recipe) => {
-          recipe.manual.eraseMaskDataUrl = dataUrl;
-        });
-      },
-
-      // ---- Presets ----
-      applyPreset: (preset, intensity = 100, scope) => {
-        const s = get();
-        const photo = s.getActivePhoto();
-        if (!photo) return;
-
-        const effectiveScope = scope ?? preset.scope ?? 'all';
-        const baseRecipe = s.presetBaseRecipeByPhoto[photo.id]
-          ? deepClone(s.presetBaseRecipeByPhoto[photo.id])
-          : deepClone(photo.recipe);
-
-        // Save pre-preset baseline if switching from non-preset state
-        if (!s.presetBaseRecipeByPhoto[photo.id]) {
-          set((draft) => {
-            draft.presetBaseRecipeByPhoto[photo.id] = deepClone(photo.recipe);
-          });
         }
+      } finally {
+        set({ importing: false });
+      }
 
-        const nextRecipe = applyPresetToRecipe(baseRecipe, preset, intensity, effectiveScope);
-        // Ensure lutDataUrl is populated if preset specifies lutStyleId and scope includes color
-        if (
-          preset.lutStyleId &&
-          !nextRecipe.color.lutDataUrl &&
-          (effectiveScope === 'all' || effectiveScope === 'color') &&
-          intensity > 0
-        ) {
-          const strip = getLutStripForStyle(preset.lutStyleId);
-          if (strip) {
-            nextRecipe.color.lutId = preset.lutStyleId;
-            nextRecipe.color.lutName = preset.name;
-            nextRecipe.color.lutDataUrl = strip;
-          }
-        }
-
-        get().updateRecipe((draft) => {
-          Object.assign(draft, nextRecipe);
-        });
-
-        // Auto-trigger L2 helpers if the preset requests clothing dewrinkle / pure bg clean / matting
-        if (nextRecipe.bodyBg.clothing.dewrinkle > 0 && !photo.aiAssets.clothDelta) {
-          void get().triggerClothingDewrinkle(photo.id);
-        }
-        if (nextRecipe.bodyBg.background.pureBgClean > 0 && !photo.aiAssets.pureBgDelta) {
-          void get().triggerPureBgClean(photo.id);
-        }
-        if (
-          nextRecipe.bodyBg.background.mode !== 'original' &&
-          !photo.aiAssets.alphaMatteUrl
-        ) {
-          void get().triggerMatting(photo.id);
-        }
-
-        get().addToast(`已应用预设「${preset.name}」`, 'success', 2200);
-      },
-
-      setPresetIntensity: (intensity) => {
-        const s = get();
-        const photo = s.getActivePhoto();
-        if (!photo || !photo.recipe.preset.id) return;
-        const preset = s.getAllPresets().find((p) => p.id === photo.recipe.preset.id);
-        if (!preset) return;
-
-        const baseRecipe =
-          s.presetBaseRecipeByPhoto[photo.id] ?? createDefaultRecipe();
-        const scope = photo.recipe.preset.scope;
-        const nextRecipe = applyPresetToRecipe(
-          deepClone(baseRecipe),
-          preset,
-          intensity,
-          scope
+      if (failedCount > 0) {
+        get().addToast(
+          'error',
+          heicFailed
+            ? '当前浏览器暂不支持 HEIC 格式，请在相册中转换为 JPG/PNG 后导入'
+            : `有 ${failedCount} 张照片无法解码，请确认图片格式正常`,
+          4200
         );
+      }
 
-        get().updateRecipe((draft) => {
-          Object.assign(draft, nextRecipe);
-        });
-      },
+      if (firstImportedId) {
+        platform.haptic('success');
+        await get().openPhoto(firstImportedId);
+      }
+    },
 
-      setPresetScope: (scope) => {
-        const s = get();
-        const photo = s.getActivePhoto();
-        if (!photo) return;
-        if (!photo.recipe.preset.id) {
-          get().updateRecipe((draft) => {
-            draft.preset.scope = scope;
-          }, false);
-          return;
-        }
-        const preset = s.getAllPresets().find((p) => p.id === photo.recipe.preset.id);
-        if (!preset) return;
-        const baseRecipe =
-          s.presetBaseRecipeByPhoto[photo.id] ?? createDefaultRecipe();
-        const nextRecipe = applyPresetToRecipe(
-          deepClone(baseRecipe),
-          preset,
-          photo.recipe.preset.intensity,
-          scope
-        );
-        get().updateRecipe((draft) => {
-          Object.assign(draft, nextRecipe);
-        });
-      },
+    async openPhoto(id) {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
 
-      clearPreset: () => {
-        const s = get();
-        const photo = s.getActivePhoto();
-        if (!photo) return;
-        const base = s.presetBaseRecipeByPhoto[photo.id];
-        get().updateRecipe((draft) => {
-          if (base) {
-            Object.assign(draft, deepClone(base));
-          } else {
-            draft.preset = { id: null, name: null, intensity: 100, scope: 'all' };
-          }
-        });
-        set((draft) => {
-          delete draft.presetBaseRecipeByPhoto[photo.id];
-        });
-      },
+      const record = await photoStore.get(id);
+      if (!record) {
+        get().addToast('error', '找不到该照片，可能已被移除');
+        return;
+      }
+      const [proxyBlob, thumbBlob] = await Promise.all([
+        photoStore.getBlob(id, 'proxy').then((b) => b ?? photoStore.getBlob(id, 'original')),
+        photoStore.getBlob(id, 'thumb'),
+      ]);
+      if (!proxyBlob) {
+        get().addToast('error', '照片数据已丢失，请重新导入');
+        return;
+      }
 
-      saveCustomPreset: (name, scope = 'all', subtitle) => {
-        const photo = get().getActivePhoto();
-        const recipe = photo ? photo.recipe : createDefaultRecipe();
-        const preset = createCustomPresetFromRecipe(name.trim() || '自定义预设', recipe, scope);
-        if (subtitle) {
-          preset.subtitle = subtitle;
-        }
-        set((draft) => {
-          draft.customPresets.unshift(preset);
-          persistCustomPresetsToStorage(draft.customPresets);
-        });
-        get().addToast(`已保存自定义预设「${preset.name}」`, 'success');
-        return preset;
-      },
+      const prev = get().activePhoto;
+      if (prev) {
+        revokeUrlSafe(prev.proxyUrl);
+        revokeUrlSafe(prev.thumbUrl);
+      }
 
-      deleteCustomPreset: (presetId) => {
-        set((draft) => {
-          draft.customPresets = draft.customPresets.filter((p) => p.id !== presetId);
-          persistCustomPresetsToStorage(draft.customPresets);
-        });
-        get().addToast('已删除自定义预设', 'info');
-      },
+      activeProxyBlob = proxyBlob;
+      activeAnalysisBlobCache = null;
 
-      importCustomPreset: (preset) => {
-        const normalized: PresetItem = {
-          ...preset,
-          id: preset.id || `custom_${Date.now()}`,
-          category: 'custom',
-          isCustom: true,
-          createdAt: preset.createdAt ?? Date.now(),
+      const proxyUrl = URL.createObjectURL(proxyBlob);
+      const thumbUrl = URL.createObjectURL(thumbBlob ?? proxyBlob);
+      const recipe = normalizeRecipe(record.recipe);
+
+      const session: ActivePhotoSession = {
+        id: record.id,
+        name: record.name,
+        width: record.width,
+        height: record.height,
+        proxyWidth: record.proxyWidth,
+        proxyHeight: record.proxyHeight,
+        mimeType: record.mimeType,
+        proxyUrl,
+        thumbUrl,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        stats: null,
+        aiAssets: createDefaultAiAssets(),
+        mattingStatus: 'idle',
+        deepRetouchApplied: false,
+      };
+
+      set(() => {
+        const nav = { route: 'editor' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        syncBackIntercept(nav);
+        return {
+          ...nav,
+          activePhoto: session,
+          history: createHistory(recipe),
+          comparingOriginal: false,
+          zoom: 1,
+          pan: { x: 0, y: 0 },
+          eraseMode: 'paint',
+          eraseHasStrokes: false,
+          aiTaskLoading: null,
         };
-        set((draft) => {
-          const existsIdx = draft.customPresets.findIndex((p) => p.id === normalized.id);
-          if (existsIdx >= 0) {
-            draft.customPresets[existsIdx] = normalized;
-          } else {
-            draft.customPresets.unshift(normalized);
-          }
-          persistCustomPresetsToStorage(draft.customPresets);
-        });
-        get().addToast(`已导入预设「${normalized.name}」`, 'success');
-      },
+      });
 
-      exportPresetCode: (preset) => encodePresetShareCode(preset),
-
-      importPresetCode: (code) => {
+      // Compute image stats from 256px thumbnail for adaptive presets
+      void (async () => {
         try {
-          const preset = decodePresetShareCode(code.trim());
-          get().importCustomPreset(preset);
-          get().applyPreset(preset, 100, preset.scope);
-          return preset;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '口令格式无效';
-          get().addToast(`口令导入失败: ${msg}`, 'error');
-          return null;
-        }
-      },
-
-      // ---- Copy / Paste / Batch Sync ----
-      copyRecipe: (photoId) => {
-        const s = get();
-        const target = s.photos.find((p) => p.id === (photoId ?? s.activePhotoId));
-        if (!target) return;
-        set((draft) => {
-          draft.copiedRecipe = deepClone(target.recipe);
-        });
-        get().addToast(`已复制「${target.name}」的精修参数`, 'success', 2000);
-      },
-
-      pasteRecipe: (targetPhotoId) => {
-        const s = get();
-        if (!s.copiedRecipe) {
-          s.addToast('剪贴板暂无已复制的参数', 'warning');
-          return;
-        }
-        const targetId = targetPhotoId ?? s.activePhotoId;
-        const copied = deepClone(s.copiedRecipe);
-        set((draft) => {
-          const target = draft.photos.find((p) => p.id === targetId);
-          if (!target) return;
-          pushHistorySnapshot(draft, target.id, target.recipe);
-          // Preserve target's manual strokes & faceOverrides to prevent geometry mismatch
-          copied.manual = deepClone(target.recipe.manual);
-          copied.portrait.faceOverrides = {};
-          copied.portrait.activeFaceId = 'all';
-          target.recipe = copied;
-          target.updatedAt = Date.now();
-        });
-        get().addToast('已粘贴精修参数', 'success', 2000);
-      },
-
-      syncRecipeToPhotos: (targetIds, scopes) => {
-        const s = get();
-        const source = s.getActivePhoto();
-        if (!source) return;
-        const validTargets = targetIds.filter((id) => id !== source.id);
-        if (validTargets.length === 0) {
-          s.addToast('请选择至少 1 张其他照片进行同步', 'warning');
-          return;
-        }
-
-        const srcRecipe = source.recipe;
-        set((draft) => {
-          for (const targetId of validTargets) {
-            const target = draft.photos.find((p) => p.id === targetId);
-            if (!target) continue;
-            pushHistorySnapshot(draft, target.id, target.recipe);
-
-            if (scopes.color) {
-              const prevLut = {
-                lutId: target.recipe.color.lutId,
-                lutName: target.recipe.color.lutName,
-                lutDataUrl: target.recipe.color.lutDataUrl,
-                lutIntensity: target.recipe.color.lutIntensity,
-                colorMatch: deepClone(target.recipe.color.colorMatch),
-              };
-              target.recipe.color = deepClone(srcRecipe.color);
-              if (!scopes.presetLut) {
-                target.recipe.color.lutId = prevLut.lutId;
-                target.recipe.color.lutName = prevLut.lutName;
-                target.recipe.color.lutDataUrl = prevLut.lutDataUrl;
-                target.recipe.color.lutIntensity = prevLut.lutIntensity;
-                target.recipe.color.colorMatch = prevLut.colorMatch;
-              }
-            }
-
-            if (scopes.presetLut) {
-              target.recipe.preset = deepClone(srcRecipe.preset);
-              target.recipe.color.lutId = srcRecipe.color.lutId;
-              target.recipe.color.lutName = srcRecipe.color.lutName;
-              target.recipe.color.lutDataUrl = srcRecipe.color.lutDataUrl;
-              target.recipe.color.lutIntensity = srcRecipe.color.lutIntensity;
-              target.recipe.color.colorMatch = deepClone(srcRecipe.color.colorMatch);
-            }
-
-            if (scopes.portrait) {
-              target.recipe.portrait.global.blemish = deepClone(
-                srcRecipe.portrait.global.blemish
-              );
-              target.recipe.portrait.global.skin = deepClone(
-                srcRecipe.portrait.global.skin
-              );
-              target.recipe.portrait.global.liquify = deepClone(
-                srcRecipe.portrait.global.liquify
-              );
-              target.recipe.portrait.global.eyesTeeth = deepClone(
-                srcRecipe.portrait.global.eyesTeeth
-              );
-            }
-
-            if (scopes.makeupHair) {
-              target.recipe.portrait.global.makeup = deepClone(
-                srcRecipe.portrait.global.makeup
-              );
-              target.recipe.portrait.global.hair = deepClone(
-                srcRecipe.portrait.global.hair
-              );
-            }
-
-            if (scopes.body) {
-              target.recipe.bodyBg.body = deepClone(srcRecipe.bodyBg.body);
-            }
-
-            if (scopes.clothingBg) {
-              target.recipe.bodyBg.clothing = deepClone(srcRecipe.bodyBg.clothing);
-              target.recipe.bodyBg.background = deepClone(srcRecipe.bodyBg.background);
-              target.recipe.bodyBg.relight = deepClone(srcRecipe.bodyBg.relight);
-              target.recipe.bodyBg.enhance = deepClone(srcRecipe.bodyBg.enhance);
-            }
-
-            if (scopes.crop) {
-              target.recipe.geometry = deepClone(srcRecipe.geometry);
-            }
-
-            target.updatedAt = Date.now();
+          const imgData = await blobToImageData(thumbBlob ?? proxyBlob);
+          const stats = computeImageStats(imgData);
+          if (stats && get().activePhoto?.id === id) {
+            set((s) =>
+              s.activePhoto && s.activePhoto.id === id
+                ? { activePhoto: { ...s.activePhoto, stats } }
+                : s
+            );
           }
-        });
-
-        get().addToast(`已将参数批量同步至 ${validTargets.length} 张照片`, 'success');
-      },
-
-      // ---- UI & Viewport Controls ----
-      setActiveTool: (tool) => {
-        set((draft) => {
-          draft.activeTool = tool;
-        });
-      },
-
-      setLiquifyBrushMode: (mode) => {
-        set((draft) => {
-          draft.liquifyBrushMode = mode;
-        });
-      },
-
-      setBrushSize: (size) => {
-        set((draft) => {
-          draft.brushSize = Math.max(8, Math.min(200, Math.round(size)));
-        });
-      },
-
-      setBrushStrength: (strength) => {
-        set((draft) => {
-          draft.brushStrength = Math.max(1, Math.min(100, Math.round(strength)));
-        });
-      },
-
-      setInspectorTab: (tab) => {
-        set((draft) => {
-          draft.inspectorTab = tab;
-        });
-      },
-
-      setLeftTab: (tab) => {
-        set((draft) => {
-          draft.leftTab = tab;
-        });
-      },
-
-      setLeftSidebarOpen: (open) => {
-        set((draft) => {
-          draft.leftSidebarOpen = open;
-        });
-      },
-
-      setFilmstripOpen: (open) => {
-        set((draft) => {
-          draft.filmstripOpen = open;
-        });
-      },
-
-      setViewMode: (mode) => {
-        set((draft) => {
-          draft.viewMode = mode;
-        });
-      },
-
-      setSplitPosition: (pos) => {
-        set((draft) => {
-          draft.splitPosition = Math.max(0.02, Math.min(0.98, pos));
-        });
-      },
-
-      setComparingOriginal: (comparing) => {
-        set((draft) => {
-          draft.comparingOriginal = comparing;
-        });
-      },
-
-      setZoom: (zoom, mode = 'custom') => {
-        set((draft) => {
-          draft.zoom = Math.max(0.1, Math.min(8, zoom));
-          draft.zoomMode = mode;
-        });
-      },
-
-      setPan: (pan) => {
-        set((draft) => {
-          draft.pan = pan;
-        });
-      },
-
-      resetView: () => {
-        set((draft) => {
-          draft.zoom = 1;
-          draft.zoomMode = 'fit';
-          draft.pan = { x: 0, y: 0 };
-        });
-      },
-
-      setShowFaceOverlay: (show) => {
-        set((draft) => {
-          draft.showFaceOverlay = show;
-        });
-      },
-
-      setShowHistogram: (show) => {
-        set((draft) => {
-          draft.showHistogram = show;
-        });
-      },
-
-      setModalOpen: (modal, open) => {
-        set((draft) => {
-          draft.modals[modal] = open;
-        });
-      },
-
-      setHistogram: (data) => {
-        set((draft) => {
-          draft.histogram = data;
-        });
-      },
-
-      // ---- AI Backend Triggers ----
-      checkBackendHealth: async () => {
-        set((draft) => {
-          draft.backendHealth.checking = true;
-        });
-        try {
-          const info = await aiClient.checkHealth();
-          set((draft) => {
-            draft.backendHealth = {
-              connected: info.status === 'ok' || info.status === 'degraded',
-              checking: false,
-              info,
-            };
-          });
         } catch {
-          set((draft) => {
-            draft.backendHealth = {
-              connected: false,
-              checking: false,
-              info: null,
-            };
-          });
+          /* non-fatal */
         }
-      },
+      })();
 
-      setPhotoAiAssets: (photoId, patch) => {
-        set((draft) => {
-          const photo = draft.photos.find((p) => p.id === photoId);
-          if (!photo) return;
-          Object.assign(photo.aiAssets, patch);
-        });
-      },
+      // Kick off lazy portrait analysis (face + parsing + ABPN, optional deep retouch)
+      const wantDeep = Boolean(recipe.ai?.deepRetouch) && get().serverFeatures.deepRetouch;
+      void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+    },
 
-      triggerAnalyzePortrait: async (photoId, force = false) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo) return;
+    async deletePhoto(id) {
+      const entry = get().library.find((e) => e.record.id === id);
+      if (entry) revokeUrlSafe(entry.thumbUrl);
+      sharedPresetThumbRenderer.clearPhoto(id);
+      await photoStore.delete(id).catch(() => {});
+      set((s) => ({
+        library: s.library.filter((e) => e.record.id !== id),
+      }));
+      if (get().activePhoto?.id === id) {
+        get().goHome();
+      }
+      get().addToast('info', '已从最近编辑中移除');
+    },
 
-        if (!force && (photo.aiAssets.status === 'ready' || photo.aiAssets.status === 'analyzing')) {
-          return;
+    // -----------------------------------------------------------------------
+    // History & Recipe
+    // -----------------------------------------------------------------------
+
+    beginTransaction() {
+      set((s) => ({ history: historyBegin(s.history) }));
+    },
+
+    commitTransaction() {
+      set((s) => ({ history: historyCommit(s.history) }));
+      schedulePersistRecipe();
+    },
+
+    undo() {
+      if (!historyCanUndo(get().history)) return;
+      platform.haptic('light');
+      set((s) => ({ history: historyUndo(s.history) }));
+      schedulePersistRecipe();
+    },
+
+    redo() {
+      if (!historyCanRedo(get().history)) return;
+      platform.haptic('light');
+      set((s) => ({ history: historyRedo(s.history) }));
+      schedulePersistRecipe();
+    },
+
+    canUndo() {
+      return historyCanUndo(get().history);
+    },
+
+    canRedo() {
+      return historyCanRedo(get().history);
+    },
+
+    mutateRecipe(mutator, record = true) {
+      set((s) => {
+        const next = produce(s.history.present, mutator);
+        return { history: historySetPresent(s.history, next, record) };
+      });
+      if (get().history.txBase === null) {
+        schedulePersistRecipe();
+      }
+    },
+
+    resetRecipe() {
+      get().mutateRecipe(() => createDefaultRecipe(), true);
+      platform.haptic('medium');
+      get().addToast('info', '已重置全部调整');
+    },
+
+    // -----------------------------------------------------------------------
+    // Presets
+    // -----------------------------------------------------------------------
+
+    selectPreset(presetId) {
+      platform.haptic('selection');
+      if (!presetId) {
+        get().mutateRecipe((draft) => {
+          draft.preset = { id: null, name: null, intensity: 0, scope: 'color' };
+        }, true);
+        return;
+      }
+      const preset = findPreset(presetId);
+      if (!preset) return;
+      get().mutateRecipe((draft) => {
+        const same = draft.preset.id === preset.id;
+        draft.preset = {
+          id: preset.id,
+          name: preset.name,
+          intensity: same ? draft.preset.intensity : 80,
+          scope: 'color',
+        };
+      }, true);
+    },
+
+    setPresetIntensity(intensity) {
+      const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
+      get().mutateRecipe((draft) => {
+        draft.preset.intensity = clamped;
+      }, false);
+    },
+
+    // -----------------------------------------------------------------------
+    // Beauty
+    // -----------------------------------------------------------------------
+
+    setBeautyToolValue(tool, value) {
+      get().mutateRecipe((draft) => {
+        applyBeautyTool(draft, tool, value);
+      }, false);
+    },
+
+    async toggleDeepRetouch(enabled) {
+      const st = get();
+      if (enabled && !st.serverFeatures.deepRetouch) {
+        get().addToast('warning', '服务器未启用深度祛瑕模型（RetouchFormer）');
+        return;
+      }
+      platform.haptic('selection');
+      get().mutateRecipe((draft) => {
+        draft.ai = { ...(draft.ai ?? {}), deepRetouch: enabled };
+      }, true);
+      await get().analyzeCurrentPhoto({ deepRetouch: enabled, force: true });
+    },
+
+    // -----------------------------------------------------------------------
+    // Adjust & Pro
+    // -----------------------------------------------------------------------
+
+    setColorField(key, value, record = false) {
+      get().mutateRecipe((draft) => {
+        (draft.color as unknown as Record<string, unknown>)[key] = value;
+      }, record);
+    },
+
+    setCurvePoints(channel, points, record = false) {
+      get().mutateRecipe((draft) => {
+        draft.color.curve[channel] = points;
+      }, record);
+    },
+
+    setHslValue(color, prop, value, record = false) {
+      get().mutateRecipe((draft) => {
+        draft.color.hsl[color][prop] = Math.max(-100, Math.min(100, Math.round(value)));
+      }, record);
+    },
+
+    resetProAdjust() {
+      platform.haptic('light');
+      get().mutateRecipe((draft) => {
+        draft.color.curve = {
+          rgb: createDefaultCurve(),
+          r: createDefaultCurve(),
+          g: createDefaultCurve(),
+          b: createDefaultCurve(),
+        };
+        draft.color.hsl = createDefaultHsl();
+      }, true);
+    },
+
+    async runAutoColor() {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      set({ aiTaskLoading: 'autoColor' });
+      try {
+        const blob = await getAnalysisBlob(photo.id);
+        const res = await aiClient.runAutoColor(blob);
+        if (get().activePhoto?.id !== photo.id) return;
+        get().mutateRecipe((draft) => {
+          const def = createDefaultColorSettings();
+          draft.color.temp = Math.round(res.temp ?? def.temp);
+          draft.color.tint = Math.round(res.tint ?? def.tint);
+          draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
+          draft.color.contrast = Math.round(res.contrast ?? def.contrast);
+          draft.color.highlights = Math.round(res.highlights ?? def.highlights);
+          draft.color.shadows = Math.round(res.shadows ?? def.shadows);
+          draft.color.whites = Math.round(res.whites ?? def.whites);
+          draft.color.blacks = Math.round(res.blacks ?? def.blacks);
+        }, true);
+        platform.haptic('success');
+        get().addToast('success', '已应用 AI 自动色彩优化');
+      } catch (err) {
+        if (!isAbortError(err)) {
+          get().addToast('error', err instanceof Error ? err.message : '自动调整失败');
         }
+      } finally {
+        set((s) => (s.aiTaskLoading === 'autoColor' ? { aiTaskLoading: null } : s));
+      }
+    },
 
-        s.setPhotoAiAssets(id, {
-          status: 'analyzing',
-          errorMessage: undefined,
-          progressPct: 5,
-          progressStage: 'uploading',
-          progressLabel: '提交 AI 神经视觉任务…',
-          progressElapsedMs: 0,
-        });
-        setTaskLoading(`analyze:${id}`, true);
+    // -----------------------------------------------------------------------
+    // Background
+    // -----------------------------------------------------------------------
+
+    setBackgroundMode(mode, extra) {
+      platform.haptic('selection');
+      get().mutateRecipe((draft) => {
+        draft.bodyBg.background.mode = mode;
+        if (mode === 'original') {
+          draft.bodyBg.background.presetBgId = null;
+          draft.bodyBg.background.customBgUrl = null;
+        }
+        if (extra) {
+          Object.assign(draft.bodyBg.background, extra);
+        }
+      }, true);
+    },
+
+    setBackgroundParam(key, value, record = false) {
+      get().mutateRecipe((draft) => {
+        (draft.bodyBg.background as unknown as Record<string, unknown>)[key] = value;
+      }, record);
+    },
+
+    async pickCustomBackground() {
+      const picked = await platform.pickImages({ multiple: false, source: 'gallery' });
+      if (!picked.length) return;
+      try {
+        const decoded = await decodeImage(picked[0].blob);
+        let dataUrl: string;
         try {
-          const res = await aiClient.analyzePortrait(photo.originalUrl, `${photo.originalUrl}`, {
-            force,
-            onProgress: (info) => {
-              get().setPhotoAiAssets(id, {
-                progressPct: info.progress,
-                progressStage: info.stage,
-                progressLabel: info.stageLabel,
-                progressElapsedMs: info.elapsedMs,
-              });
-            },
-          });
-          s.setPhotoAiAssets(id, {
-            status: 'ready',
-            errorMessage: undefined,
-            progressPct: 100,
-            progressStage: 'completed',
-            progressLabel: 'AI 分析完成',
-            photoHash: res.photoHash,
-            faces: res.faces,
-            pose: res.pose,
-            poses: res.poses ?? (res.pose ? [res.pose] : []),
-            masks: res.masks,
-            neutralGrayDelta: res.deltas.neutralGrayDelta,
-            blemishDelta: res.deltas.blemishDelta,
-            wrinkleDelta: res.deltas.wrinkleDelta,
-            cleanBgPlate: res.cleanBgPlate,
-            timingMs: res.timingMs,
-          });
-          // Sync dimensions if backend returned exact image dimensions
-          set((draft) => {
-            const p = draft.photos.find((item) => item.id === id);
-            if (p && res.width > 0 && res.height > 0) {
-              p.width = res.width;
-              p.height = res.height;
+          const resized = await resizeToBlob(decoded, 1920, 'image/jpeg', 0.9);
+          dataUrl = await blobToDataUrl(resized.blob);
+        } finally {
+          releaseDecoded(decoded);
+        }
+        get().setBackgroundMode('custom', { customBgUrl: dataUrl, presetBgId: null });
+        platform.haptic('success');
+      } catch {
+        get().addToast('error', '无法加载所选背景图，请选择 JPG 或 PNG 图片');
+      }
+    },
+
+    async ensureMatting(force = false) {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      if (!force && (photo.mattingStatus === 'ready' || photo.mattingStatus === 'loading')) {
+        return;
+      }
+      mattingAbort?.abort();
+      const ctrl = new AbortController();
+      mattingAbort = ctrl;
+
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photo.id
+          ? {
+              activePhoto: { ...s.activePhoto, mattingStatus: 'loading', mattingError: undefined },
+              aiTaskLoading: 'matting',
             }
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI 人像解析失败';
-          s.setPhotoAiAssets(id, {
-            status: 'error',
-            errorMessage: msg,
-            progressStage: 'failed',
-            progressLabel: 'AI 分析失败',
-          });
-        } finally {
-          setTaskLoading(`analyze:${id}`, false);
-        }
-      },
+          : s
+      );
 
-      triggerMatting: async (photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo || s.aiTaskLoading[`matting:${id}`]) return;
-
-        setTaskLoading(`matting:${id}`, true);
-        try {
-          const res = await aiClient.runMatting(photo.originalUrl, photo.aiAssets.photoHash || photo.originalUrl);
-          s.setPhotoAiAssets(id, {
-            alphaMatteUrl: res.alphaMatteUrl,
-            decontaminatedFgUrl: res.decontaminatedFgUrl,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '发丝抠图失败';
-          s.addToast(`发丝抠图失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading(`matting:${id}`, false);
-        }
-      },
-
-      triggerClothingDewrinkle: async (photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo || s.aiTaskLoading[`cloth:${id}`]) return;
-
-        setTaskLoading(`cloth:${id}`, true);
-        try {
-          const res = await aiClient.runClothingDewrinkle(
-            photo.originalUrl,
-            photo.aiAssets.masks?.clothes ?? null,
-            photo.aiAssets.photoHash || photo.originalUrl
-          );
-          s.setPhotoAiAssets(id, { clothDelta: res.resultUrl });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '服装祛褶皱失败';
-          s.addToast(`AI 服装祛褶皱失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading(`cloth:${id}`, false);
-        }
-      },
-
-      triggerPureBgClean: async (photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo || s.aiTaskLoading[`pureBg:${id}`]) return;
-
-        setTaskLoading(`pureBg:${id}`, true);
-        try {
-          const res = await aiClient.runPureBgClean(
-            photo.originalUrl,
-            photo.aiAssets.masks?.person ?? null,
-            photo.aiAssets.photoHash || photo.originalUrl
-          );
-          s.setPhotoAiAssets(id, { pureBgDelta: res.resultUrl });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '背景精修失败';
-          s.addToast(`AI 纯色背景精修失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading(`pureBg:${id}`, false);
-        }
-      },
-
-      triggerInpaint: async (photoId, maskDataUrl) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo) return;
-        const mask = maskDataUrl ?? photo.recipe.manual.inpaintMaskDataUrl;
-        if (!mask) {
-          s.addToast('请先用 AI 消除笔在画布上涂抹需要消除的区域', 'warning');
-          return;
-        }
-
-        setTaskLoading('inpaint', true);
-        try {
-          const baseImg = photo.recipe.manual.inpaintResultUrl || photo.originalUrl;
-          const res = await aiClient.runInpaint(baseImg, mask);
-          get().updateRecipe((recipe) => {
-            recipe.manual.inpaintResultUrl = res.resultUrl;
-            recipe.manual.inpaintMaskDataUrl = null;
-          });
-          s.addToast(`AI 智能消除完成 (${Math.round(res.timingMs)}ms)`, 'success');
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI 消除失败';
-          s.addToast(`AI 消除失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading('inpaint', false);
-        }
-      },
-
-      triggerColorMatch: async (refSource, refMeta, photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo) return;
-
-        setTaskLoading('colorMatch', true);
-        try {
-          const res = await aiClient.runColorMatch(photo.originalUrl, refSource);
-          get().updateRecipe((recipe) => {
-            recipe.color.colorMatch = {
-              refId: refMeta?.id ?? res.refHash,
-              refName: refMeta?.name ?? '自定义参考样片',
-              intensity: 100,
-              skinProtect: recipe.color.colorMatch.skinProtect ?? 70,
-              lutDataUrl: res.lutDataUrl,
-            };
-          });
-          s.addToast(
-            `AI 追色完成：「${refMeta?.name ?? '参考样片'}」(${Math.round(res.timingMs)}ms)`,
-            'success'
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI 追色失败';
-          s.addToast(`AI 追色失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading('colorMatch', false);
-        }
-      },
-
-      triggerAutoColor: async (photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo) return;
-
-        setTaskLoading('autoColor', true);
-        try {
-          const res = await aiClient.runAutoColor(
-            photo.originalUrl,
-            photo.aiAssets.photoHash || photo.originalUrl
-          );
-          get().updateRecipe((recipe) => {
-            recipe.color.wbPreset = 'auto';
-            recipe.color.temp = res.temp;
-            recipe.color.tint = res.tint;
-            recipe.color.exposure = res.exposure;
-            recipe.color.contrast = res.contrast;
-            recipe.color.highlights = res.highlights;
-            recipe.color.shadows = res.shadows;
-            recipe.color.whites = res.whites;
-            recipe.color.blacks = res.blacks;
-          });
-          s.addToast(`AI 自动调色完成 (${Math.round(res.timingMs)}ms)`, 'success');
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI 自动调色失败';
-          s.addToast(`AI 自动调色失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading('autoColor', false);
-        }
-      },
-
-      triggerEnhance: async (photoId) => {
-        const s = get();
-        const id = photoId ?? s.activePhotoId;
-        const photo = s.photos.find((p) => p.id === id);
-        if (!photo || s.aiTaskLoading[`enhance:${id}`]) return;
-
-        setTaskLoading(`enhance:${id}`, true);
-        try {
-          const res = await aiClient.runEnhance(
-            photo.originalUrl,
-            photo.aiAssets.photoHash || photo.originalUrl
-          );
-          s.setPhotoAiAssets(id, { enhanceDelta: res.resultUrl });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : '画质增强失败';
-          s.addToast(`AI 画质增强失败: ${msg}`, 'error');
-        } finally {
-          setTaskLoading(`enhance:${id}`, false);
-        }
-      },
-
-      // ---- Toasts ----
-      addToast: (message, type = 'info', durationMs = 2800) => {
-        const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        set((draft) => {
-          draft.toasts.push({ id, type, message, durationMs });
-          if (draft.toasts.length > 5) {
-            draft.toasts.shift();
-          }
+      try {
+        const blob = await getAnalysisBlob(photo.id);
+        const res = await aiClient.runMatting(blob, ctrl.signal);
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+        set((s) => {
+          if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
+          return {
+            activePhoto: {
+              ...s.activePhoto,
+              mattingStatus: 'ready',
+              mattingError: undefined,
+              aiAssets: {
+                ...s.activePhoto.aiAssets,
+                alphaMatteUrl: res.alphaMatteUrl,
+                decontaminatedFgUrl: res.decontaminatedFgUrl,
+              },
+            },
+            aiTaskLoading: s.aiTaskLoading === 'matting' ? null : s.aiTaskLoading,
+          };
         });
-        if (durationMs > 0 && typeof window !== 'undefined') {
-          window.setTimeout(() => {
-            get().removeToast(id);
-          }, durationMs);
-        }
-      },
+      } catch (err) {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : '人像抠图失败';
+        set((s) =>
+          s.activePhoto && s.activePhoto.id === photo.id
+            ? {
+                activePhoto: { ...s.activePhoto, mattingStatus: 'error', mattingError: msg },
+                aiTaskLoading: s.aiTaskLoading === 'matting' ? null : s.aiTaskLoading,
+              }
+            : s
+        );
+        get().addToast('error', msg);
+      }
+    },
 
-      removeToast: (id) => {
-        set((draft) => {
-          draft.toasts = draft.toasts.filter((t) => t.id !== id);
+    // -----------------------------------------------------------------------
+    // Crop & Geometry
+    // -----------------------------------------------------------------------
+
+    setCropRect(crop, record = false) {
+      get().mutateRecipe((draft) => {
+        draft.geometry.crop = crop;
+      }, record);
+    },
+
+    setStraighten(deg, record = false) {
+      const photo = get().activePhoto;
+      const clamped = Math.max(-45, Math.min(45, Math.round(deg * 10) / 10));
+      get().mutateRecipe((draft) => {
+        draft.geometry.rotation = clamped;
+        if (photo && Math.abs(clamped) > 0.05) {
+          const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
+          const cur = effectiveCrop(draft.geometry, false);
+          draft.geometry.crop = fitCropToRotation(cur, clamped, f.w / Math.max(1, f.h));
+        }
+      }, record);
+    },
+
+    setAspectRatio(aspectId) {
+      const photo = get().activePhoto;
+      platform.haptic('selection');
+      get().mutateRecipe((draft) => {
+        draft.geometry.aspectRatio = aspectId;
+        if (!photo) return;
+        const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
+        const ratio = aspectRatioValue(aspectId, f.w, f.h);
+        if (ratio === null) return;
+        const cur = effectiveCrop(draft.geometry, false);
+        const center = { x: cur.x + cur.w / 2, y: cur.y + cur.h / 2 };
+        let nextCrop = cropForAspect(ratio, f.w, f.h, center);
+        if (Math.abs(draft.geometry.rotation) > 0.05) {
+          nextCrop = fitCropToRotation(nextCrop, draft.geometry.rotation, f.w / Math.max(1, f.h));
+        }
+        draft.geometry.crop = nextCrop;
+      }, true);
+    },
+
+    rotate90() {
+      platform.haptic('light');
+      get().mutateRecipe((draft) => {
+        draft.geometry.quarterTurns = normalizeQuarterTurns((draft.geometry.quarterTurns ?? 0) + 1);
+        draft.geometry.aspectRatio = swapAspectId(draft.geometry.aspectRatio);
+        if (draft.geometry.crop) {
+          draft.geometry.crop = rotateCropClockwise(draft.geometry.crop);
+        }
+      }, true);
+    },
+
+    flipHorizontal() {
+      platform.haptic('light');
+      get().mutateRecipe((draft) => {
+        draft.geometry.flipH = !draft.geometry.flipH;
+        if (draft.geometry.crop) {
+          draft.geometry.crop = mirrorCropH(draft.geometry.crop);
+        }
+      }, true);
+    },
+
+    resetCrop() {
+      platform.haptic('light');
+      get().mutateRecipe((draft) => {
+        const g: GeometrySettings = {
+          crop: null,
+          aspectRatio: 'free',
+          rotation: 0,
+          flipH: false,
+          flipV: false,
+          distortion: 0,
+          quarterTurns: 0,
+        };
+        draft.geometry = g;
+      }, true);
+    },
+
+    // -----------------------------------------------------------------------
+    // Erase / Inpaint
+    // -----------------------------------------------------------------------
+
+    setEraseMode(mode) {
+      platform.haptic('selection');
+      set({ eraseMode: mode });
+    },
+
+    setEraseBrushSize(size) {
+      set({ eraseBrushSize: Math.max(8, Math.min(100, Math.round(size))) });
+    },
+
+    setEraseHasStrokes(has) {
+      set({ eraseHasStrokes: has });
+    },
+
+    requestClearEraseStrokes() {
+      set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
+    },
+
+    async runInpaint(maskBlob, maskDataUrl) {
+      const photo = get().activePhoto;
+      if (!photo) return false;
+      set({ aiTaskLoading: 'inpaint' });
+      try {
+        const prevResultUrl = get().history.present.manual.inpaintResultUrl;
+        const prevMaskUrl = get().history.present.manual.inpaintMaskDataUrl;
+
+        // If user already ran inpaint, feed previous inpainted image so multiple erases stack cleanly
+        const srcBlob = prevResultUrl
+          ? await urlToBlob(prevResultUrl).catch(() => getAnalysisBlob(photo.id))
+          : await getAnalysisBlob(photo.id);
+
+        const res = await aiClient.runInpaint(srcBlob, maskBlob);
+        if (get().activePhoto?.id !== photo.id) return false;
+
+        const mergedMask = await mergeCumulativeMask(prevMaskUrl, maskDataUrl);
+        get().mutateRecipe((draft) => {
+          draft.manual.inpaintResultUrl = res.resultUrl;
+          draft.manual.inpaintMaskDataUrl = mergedMask;
+        }, true);
+        set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
+        platform.haptic('success');
+        get().addToast('success', '消除完成');
+        return true;
+      } catch (err) {
+        if (!isAbortError(err)) {
+          get().addToast('error', err instanceof Error ? err.message : '消除失败，请重试');
+        }
+        return false;
+      } finally {
+        set((s) => (s.aiTaskLoading === 'inpaint' ? { aiTaskLoading: null } : s));
+      }
+    },
+
+    clearInpaintResult() {
+      platform.haptic('light');
+      get().mutateRecipe((draft) => {
+        draft.manual.inpaintResultUrl = null;
+        draft.manual.inpaintMaskDataUrl = null;
+      }, true);
+    },
+
+    // -----------------------------------------------------------------------
+    // Viewport & AI Portrait Analysis
+    // -----------------------------------------------------------------------
+
+    setComparingOriginal(v) {
+      set({ comparingOriginal: v });
+    },
+
+    setZoomPan(zoom, pan) {
+      set({ zoom: Math.max(1, Math.min(6, zoom)), pan });
+    },
+
+    resetView() {
+      set({ zoom: 1, pan: { x: 0, y: 0 } });
+    },
+
+    setWebglContextLost(lost) {
+      set({ webglContextLost: lost });
+    },
+
+    async analyzeCurrentPhoto(opts = {}) {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      const wantDeep = Boolean(opts.deepRetouch);
+      if (
+        !opts.force &&
+        photo.aiAssets.status === 'ready' &&
+        photo.deepRetouchApplied === wantDeep
+      ) {
+        return;
+      }
+
+      portraitAbort?.abort();
+      const ctrl = new AbortController();
+      portraitAbort = ctrl;
+
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photo.id
+          ? {
+              activePhoto: {
+                ...s.activePhoto,
+                aiAssets: {
+                  ...s.activePhoto.aiAssets,
+                  status: 'analyzing',
+                  errorMessage: undefined,
+                  progressPct: 8,
+                  progressLabel: wantDeep ? '深度人像解析中…' : '人像解析中…',
+                },
+              },
+              ...(wantDeep ? { aiTaskLoading: 'deepRetouch' as const } : {}),
+            }
+          : s
+      );
+
+      try {
+        const blob = await getAnalysisBlob(photo.id);
+        const res = await aiClient.analyzePortrait(blob, {
+          deepRetouch: wantDeep,
+          signal: ctrl.signal,
+          onProgress: (info) => {
+            if (ctrl.signal.aborted) return;
+            set((s) =>
+              s.activePhoto && s.activePhoto.id === photo.id
+                ? {
+                    activePhoto: {
+                      ...s.activePhoto,
+                      aiAssets: {
+                        ...s.activePhoto.aiAssets,
+                        progressPct: info.progress,
+                        progressStage: info.stage,
+                        progressLabel: info.stageLabel,
+                        progressElapsedMs: info.elapsedMs,
+                      },
+                    },
+                  }
+                : s
+            );
+          },
         });
-      },
-    };
-  })
-);
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+
+        const mapped = analysisToAssets(res, wantDeep);
+        const deepApplied = Boolean(wantDeep && res.deepRetouch?.applied !== false && res.deltas?.deepRetouchDelta);
+        set((s) => {
+          if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
+          return {
+            activePhoto: {
+              ...s.activePhoto,
+              deepRetouchApplied: deepApplied,
+              aiAssets: {
+                ...s.activePhoto.aiAssets,
+                ...mapped,
+                // Preserve lazily computed matting if it already completed
+                alphaMatteUrl: s.activePhoto.aiAssets.alphaMatteUrl,
+                decontaminatedFgUrl: s.activePhoto.aiAssets.decontaminatedFgUrl,
+                status: 'ready',
+                progressPct: 100,
+                errorMessage: undefined,
+              },
+            },
+            aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading,
+          };
+        });
+        if (wantDeep && res.deepRetouch?.applied === false && res.deepRetouch?.reason) {
+          get().addToast('warning', `深度祛瑕未生效：${res.deepRetouch.reason}`);
+        }
+      } catch (err) {
+        if (isAbortError(err)) return;
+        const msg = err instanceof Error ? err.message : '人像分析失败';
+        set((s) =>
+          s.activePhoto && s.activePhoto.id === photo.id
+            ? {
+                activePhoto: {
+                  ...s.activePhoto,
+                  aiAssets: {
+                    ...s.activePhoto.aiAssets,
+                    status: 'error',
+                    errorMessage: msg,
+                  },
+                },
+                aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading,
+              }
+            : s
+        );
+      }
+    },
+
+    // -----------------------------------------------------------------------
+    // Server Health & Settings
+    // -----------------------------------------------------------------------
+
+    async checkBackendHealth() {
+      set({ backendStatus: 'checking' });
+      try {
+        const res = await aiClient.checkHealth();
+        set({
+          backendStatus: 'online',
+          backendInfo: res,
+          serverFeatures: {
+            deepRetouch: Boolean(res.features?.deepRetouch),
+          },
+        });
+        return true;
+      } catch {
+        set({
+          backendStatus: 'offline',
+          backendInfo: null,
+          serverFeatures: { deepRetouch: false },
+        });
+        return false;
+      }
+    },
+
+    async updateApiBase(url) {
+      setApiBase(url);
+      set({ apiBase: getApiBase() });
+      return get().checkBackendHealth();
+    },
+
+    // -----------------------------------------------------------------------
+    // Export helpers
+    // -----------------------------------------------------------------------
+
+    async getActiveOriginalBlob() {
+      const photo = get().activePhoto;
+      if (!photo) return null;
+      return (await photoStore.getBlob(photo.id, 'original')) ?? activeProxyBlob;
+    },
+
+    // -----------------------------------------------------------------------
+    // Toasts
+    // -----------------------------------------------------------------------
+
+    addToast(type, message, durationMs = 2600) {
+      const id = `toast_${++toastSeq}`;
+      set((s) => ({ toasts: [...s.toasts.slice(-2), { id, type, message, durationMs }] }));
+      if (durationMs > 0) {
+        setTimeout(() => {
+          get().dismissToast(id);
+        }, durationMs);
+      }
+    },
+
+    dismissToast(id) {
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+    },
+  };
+});
+
+/** Helper for test resets between runs. */
+export function resetStoreInternals(): void {
+  portraitAbort?.abort();
+  mattingAbort?.abort();
+  portraitAbort = null;
+  mattingAbort = null;
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  activeProxyBlob = null;
+  activeAnalysisBlobCache = null;
+}

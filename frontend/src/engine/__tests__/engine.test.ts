@@ -19,7 +19,11 @@ import {
   lut3DIndexToPixel,
   sampleLutStripTrilinear,
 } from '../curveMath';
-import { buildExportFilename } from '../exporter';
+import {
+  buildExportFilename,
+  computeSafeExportDimensions,
+  MAX_SAFE_CANVAS_PIXELS,
+} from '../exporter';
 import { computeHistogramFromRgba } from '../histogram';
 import {
   LIQUIFY_GRID_SIZE,
@@ -780,5 +784,76 @@ describe('CeiviEngine — Async Photo Switch & Semantic Mask Race Safety', () =>
       globalThis.requestAnimationFrame = origRaf;
     }
   });
+
+  it('caps full-res export dimensions safely below the mobile 16.7MP canvas area limit', () => {
+    const recipe = createDefaultRecipe();
+    // 50MP original -> capped cleanly below MAX_SAFE_CANVAS_PIXELS
+    const capped = computeSafeExportDimensions(8192, 6144, recipe, 0);
+    expect(capped.capped).toBe(true);
+    expect(capped.width * capped.height).toBeLessThanOrEqual(MAX_SAFE_CANVAS_PIXELS + 10_000);
+
+    // 12MP iPhone original with 90° quarter turn -> uncapped, dimensions swapped
+    recipe.geometry.quarterTurns = 1;
+    const iphone = computeSafeExportDimensions(4032, 3024, recipe, 0);
+    expect(iphone.capped).toBe(false);
+    expect(iphone.width).toBe(3024);
+    expect(iphone.height).toBe(4032);
+
+    // 2K target long edge
+    const twoK = computeSafeExportDimensions(4032, 3024, recipe, 2048);
+    expect(twoK.capped).toBe(false);
+    expect(Math.max(twoK.width, twoK.height)).toBe(2048);
+  });
+
+  it('handles webglcontextlost and recovers cleanly on webglcontextrestored', () => {
+    const { gl } = createMockWebGL2();
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const origRaf = globalThis.requestAnimationFrame;
+    let lost = false;
+    let restored = false;
+
+    try {
+      HTMLCanvasElement.prototype.getContext = function (
+        this: HTMLCanvasElement,
+        contextId: string
+      ) {
+        if (contextId === 'webgl2') return gl;
+        return null;
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        void cb;
+        return 1;
+      }) as typeof requestAnimationFrame;
+
+      const canvas = document.createElement('canvas');
+      const engine = new CeiviEngine(canvas, {
+        onContextLost: () => {
+          lost = true;
+        },
+        onContextRestored: () => {
+          restored = true;
+        },
+      });
+
+      const lostEvent = new Event('webglcontextlost', { cancelable: true });
+      canvas.dispatchEvent(lostEvent);
+      expect(lostEvent.defaultPrevented).toBe(true);
+      expect(lost).toBe(true);
+      expect(engine.isContextLost()).toBe(true);
+
+      // Rendering while lost must be a safe no-op
+      expect(() => engine.renderNow()).not.toThrow();
+
+      canvas.dispatchEvent(new Event('webglcontextrestored'));
+      expect(restored).toBe(true);
+      expect(engine.isContextLost()).toBe(false);
+
+      engine.dispose();
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+      globalThis.requestAnimationFrame = origRaf;
+    }
+  });
 });
+
 

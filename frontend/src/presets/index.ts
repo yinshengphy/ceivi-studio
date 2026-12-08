@@ -1,50 +1,34 @@
 /**
- * Barrel exports for Ceivi Studio (曦微影像) Presets & File Parsers module.
+ * Presets module (colour-only built-in presets, shipped LUT strips, adaptive base).
+ * Contract: docs/mobile-redesign/CONTRACT.md §4.
  */
 
-export {
-  BUILTIN_PRESETS,
-  PRESET_CATEGORIES,
-  type PresetCategoryMeta,
-} from './builtinPresets';
+export { BUILTIN_PRESETS, PRESET_CATEGORIES, type PresetCategoryMeta } from './builtinPresets';
 
 export {
+  LUT_STRIP_URLS,
   LUT_STYLE_IDS,
-  LUT_STYLE_LABELS,
-  isLutStyleId,
-  bakeLutRgba,
-  evaluateLutStyleRgb,
+  COLOR_LUT_STYLE_IDS,
   getLutStripForStyle,
-  clearLutCache,
+  isLutStyleId,
   type LutStyleId,
-} from './lutBakery';
+} from './luts';
 
 export {
-  parseCubeText,
-  parseCubeToPreset,
-  type ParsedCubeLut,
-} from './cubeParser';
-
-export {
-  parseXmpText,
-  parseXmpToPreset,
-  type ParsedXmpPreset,
-} from './xmpParser';
-
-export {
-  SHARE_CODE_PREFIX,
+  DEFAULT_ADAPTIVE_WEIGHTS,
+  applyPresetToColor,
   applyPresetToRecipe,
-  createCustomPresetFromRecipe,
-  encodePresetShareCode,
-  decodePresetShareCode,
+  resolvePresetOffsets,
 } from './presetEngine';
 
 export {
-  LUT_SIZE,
-  LUT_3D_SIZE,
-  LUT_STRIP_WIDTH,
-  LUT_STRIP_HEIGHT,
-  encodeRgbaToPngBytes,
-  encodeRgbaToPngDataUrl,
-  readPngDimensionsFromDataUrl,
-} from './pngEncode';
+  ADAPTIVE_LIMITS,
+  computeAdaptiveBase,
+  computeImageStats,
+  solveWhiteBalance,
+  type AdaptiveBase,
+  type ImageLike,
+  type ImageStats,
+} from './imageStats';
+
+export { LUT_3D_SIZE, LUT_STRIP_HEIGHT, LUT_STRIP_WIDTH } from '../types/recipe';

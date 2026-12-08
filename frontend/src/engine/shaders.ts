@@ -177,7 +177,14 @@ void main() {
   // 1. AI Inpaint Result (full composite RGB from /api/inpaint, respects erase brush)
   if (uHasInpaint > 0.5) {
     vec3 inp = texture(uInpaintTex, vUv).rgb;
-    col = mix(col, inp, protect);
+    // Optional cumulative inpaint region mask: only replace painted areas so the
+    // (proxy-resolution) inpaint plate never softens untouched pixels at export.
+    float inpW = 1.0;
+    if (uHasInpaintMask > 0.5) {
+      vec4 m = texture(uInpaintMask, vUv);
+      inpW = max(m.r, max(m.g, m.b)) * m.a;
+    }
+    col = mix(col, inp, protect * inpW);
   }
 
   // Semantic masks (with smooth YCbCr skin fallback before AI analysis returns)
@@ -1326,8 +1333,11 @@ uniform float uOutAspect;    // outputW / outputH
 // Geometry
 uniform vec4 uCropRect;      // x, y, w, h in [0..1]
 uniform float uRotationRad;  // radians
-uniform vec2 uFlip;          // x=flipH (0/1), y=flipV (0/1)
+uniform vec2 uFlip;          // x=flipH (0/1), y=flipV (0/1) in display frame
+uniform int uQuarterTurns;   // clockwise 90° turns (0..3)
 uniform float uDistortion;   // -1..1 lens barrel/pincushion
+uniform vec4 uTileRect;      // sub-tile in output [0..1] (0,0,1,1 for full frame)
+uniform vec2 uTilePixelOffset; // bottom-left pixel offset for seamless grain across tiles
 
 // Finishing Effects
 uniform float uSharpen;       // 0..1
@@ -1341,49 +1351,58 @@ float hash12(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
+vec2 orientToSource(vec2 o) {
+  if (uQuarterTurns == 1) return vec2(o.y, 1.0 - o.x);
+  if (uQuarterTurns == 2) return vec2(1.0 - o.x, 1.0 - o.y);
+  if (uQuarterTurns == 3) return vec2(1.0 - o.y, o.x);
+  return o;
+}
+
+// Geometry chain (mirrored 1:1 by frontend/src/lib/geometry.ts — keep in sync!):
+// output uv -> crop rect (display frame) -> straighten around crop center (aspect-correct)
+// -> lens distortion -> flip (display frame) -> quarter turns -> source uv.
 vec2 transformGeometryUv(vec2 outUv) {
-  // 1. Apply flip in output space
-  vec2 uv = outUv;
-  if (uFlip.x > 0.5) uv.x = 1.0 - uv.x;
-  if (uFlip.y > 0.5) uv.y = 1.0 - uv.y;
+  // 1. Map output [0..1] into crop rectangle of the display frame
+  vec2 o = uCropRect.xy + outUv * uCropRect.zw;
 
-  // 2. Map output [0..1] into crop rectangle [x..x+w, y..y+h]
-  vec2 srcUv = uCropRect.xy + uv * uCropRect.zw;
-
-  // 3. Apply rotation around crop center (aspect-correct!)
+  // 2. Straighten rotation around crop center (aspect-correct in display frame)
   vec2 center = uCropRect.xy + uCropRect.zw * 0.5;
   if (abs(uRotationRad) > 1e-4) {
-    vec2 d = srcUv - center;
+    vec2 d = o - center;
     d.x *= uSrcAspect;
     float c = cos(-uRotationRad);
     float s = sin(-uRotationRad);
     vec2 r = vec2(d.x * c - d.y * s, d.x * s + d.y * c);
     r.x /= max(uSrcAspect, 1e-4);
-    srcUv = center + r;
+    o = center + r;
   }
 
-  // 4. Radial lens distortion correction (-1 barrel .. +1 pincushion)
+  // 3. Radial lens distortion correction (-1 barrel .. +1 pincushion)
   if (abs(uDistortion) > 1e-3) {
-    vec2 p = srcUv - vec2(0.5);
+    vec2 p = o - vec2(0.5);
     p.x *= uSrcAspect;
     float r2 = dot(p, p);
     float k = uDistortion * 0.38;
-    // Slight auto-scale when pincushion pulls edges inward
     float scale = k < 0.0 ? (1.0 + k * 0.45) : 1.0;
     vec2 dp = p * (1.0 + k * r2) * scale;
     dp.x /= max(uSrcAspect, 1e-4);
-    srcUv = dp + vec2(0.5);
+    o = dp + vec2(0.5);
   }
 
-  return srcUv;
+  // 4. Flip inside the display frame, then undo quarter turns into source space
+  if (uFlip.x > 0.5) o.x = 1.0 - o.x;
+  if (uFlip.y > 0.5) o.y = 1.0 - o.y;
+  return orientToSource(o);
 }
 
 void main() {
-  vec2 srcUv = transformGeometryUv(vUv);
+  vec4 tile = (uTileRect.z > 0.0 && uTileRect.w > 0.0) ? uTileRect : vec4(0.0, 0.0, 1.0, 1.0);
+  vec2 fullUv = tile.xy + vUv * tile.zw;
+  vec2 srcUv = transformGeometryUv(fullUv);
 
   // Clean darkroom matte outside rotated/distorted frame
   if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) {
-    fragColor = vec4(0.067, 0.071, 0.078, 1.0); // #111214
+    fragColor = vec4(0.055, 0.059, 0.071, 1.0); // #0E0F12 app background
     return;
   }
 
@@ -1406,7 +1425,7 @@ void main() {
 
   // 2. Post-Crop Radial Vignette (-1 darkens corners, +1 brightens corners)
   if (abs(uVignette) > 0.005) {
-    vec2 p = (vUv - 0.5) * vec2(max(uOutAspect, 1.0), max(1.0 / max(uOutAspect, 1e-4), 1.0));
+    vec2 p = (fullUv - 0.5) * vec2(max(uOutAspect, 1.0), max(1.0 / max(uOutAspect, 1e-4), 1.0));
     float dist = length(p);
     float vigMask = smoothstep(0.28, 0.92, dist);
     if (uVignette < 0.0) {
@@ -1418,8 +1437,9 @@ void main() {
 
   // 3. Organic Luminance-Weighted Film Grain (static pixel seed = zero flicker)
   if (uGrain > 0.005) {
-    float n1 = hash12(floor(gl_FragCoord.xy));
-    float n2 = hash12(floor(gl_FragCoord.xy) + vec2(17.3, 41.9));
+    vec2 seedPx = floor(gl_FragCoord.xy + uTilePixelOffset);
+    float n1 = hash12(seedPx);
+    float n2 = hash12(seedPx + vec2(17.3, 41.9));
     float noise = (n1 + n2 - 1.0); // triangular distribution in [-1, 1]
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
     float midWeight = 0.45 + 0.55 * (4.0 * lum * (1.0 - lum));
@@ -1444,26 +1464,36 @@ uniform float uSrcAspect;
 uniform vec4 uCropRect;
 uniform float uRotationRad;
 uniform vec2 uFlip;
+uniform int uQuarterTurns;
+uniform vec4 uTileRect;
+
+vec2 orientToSource(vec2 o) {
+  if (uQuarterTurns == 1) return vec2(o.y, 1.0 - o.x);
+  if (uQuarterTurns == 2) return vec2(1.0 - o.x, 1.0 - o.y);
+  if (uQuarterTurns == 3) return vec2(1.0 - o.y, o.x);
+  return o;
+}
 
 void main() {
-  vec2 uv = vUv;
-  if (uFlip.x > 0.5) uv.x = 1.0 - uv.x;
-  if (uFlip.y > 0.5) uv.y = 1.0 - uv.y;
-  vec2 srcUv = uCropRect.xy + uv * uCropRect.zw;
-
+  vec4 tile = (uTileRect.z > 0.0 && uTileRect.w > 0.0) ? uTileRect : vec4(0.0, 0.0, 1.0, 1.0);
+  vec2 fullUv = tile.xy + vUv * tile.zw;
+  vec2 o = uCropRect.xy + fullUv * uCropRect.zw;
   vec2 center = uCropRect.xy + uCropRect.zw * 0.5;
   if (abs(uRotationRad) > 1e-4) {
-    vec2 d = srcUv - center;
+    vec2 d = o - center;
     d.x *= uSrcAspect;
     float c = cos(-uRotationRad);
     float s = sin(-uRotationRad);
     vec2 r = vec2(d.x * c - d.y * s, d.x * s + d.y * c);
     r.x /= max(uSrcAspect, 1e-4);
-    srcUv = center + r;
+    o = center + r;
   }
+  if (uFlip.x > 0.5) o.x = 1.0 - o.x;
+  if (uFlip.y > 0.5) o.y = 1.0 - o.y;
+  vec2 srcUv = orientToSource(o);
 
   if (srcUv.x < 0.0 || srcUv.x > 1.0 || srcUv.y < 0.0 || srcUv.y > 1.0) {
-    fragColor = vec4(0.067, 0.071, 0.078, 1.0);
+    fragColor = vec4(0.055, 0.059, 0.071, 1.0);
     return;
   }
 

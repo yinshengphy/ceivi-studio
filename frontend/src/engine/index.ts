@@ -11,7 +11,10 @@ export {
   exportPhotoBlob,
   exportPhotoWithMetadata,
   buildExportFilename,
+  computeSafeExportDimensions,
   triggerBlobDownload,
+  MAX_SAFE_CANVAS_PIXELS,
+  EXPORT_TILE_MAX_EDGE,
   type ExportPhotoMetadata,
 } from './exporter';
 

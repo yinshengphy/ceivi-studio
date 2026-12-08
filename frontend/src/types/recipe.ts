@@ -290,6 +290,12 @@ export interface GeometrySettings {
   flipH: boolean;
   flipV: boolean;
   distortion: number; // -100 ~ 100 镜头畸变校正
+  /**
+   * Clockwise 90° turns (0..3). Crop rect, straighten rotation and flip are all
+   * expressed in the *display frame* (after quarter turns + flip). Optional for
+   * backward compatibility with recipes persisted before the mobile redesign.
+   */
+  quarterTurns?: number;
 }
 
 export interface ColorMatchSettings {
@@ -342,13 +348,7 @@ export interface ColorSettings {
 
 export type PresetScope = 'all' | 'color' | 'portrait' | 'bodyBg';
 
-export type PresetCategory =
-  | 'all_in_one'
-  | 'beauty'
-  | 'film'
-  | 'style'
-  | 'commercial'
-  | 'custom';
+export type PresetCategory = 'portrait' | 'film' | 'mood' | 'bw';
 
 export interface EditRecipe {
   preset: {
@@ -372,21 +372,80 @@ export interface EditRecipe {
     inpaintResultUrl: string | null;
     eraseMaskDataUrl: string | null;
   };
+  /**
+   * Mobile 一键美颜: `amount` (0..100) drives a bundle of portrait fields; any field
+   * listed in `touched` was set individually by the user and is no longer driven.
+   */
+  beautyAuto?: {
+    amount: number;
+    touched: string[];
+  };
+  /** Per-photo AI analysis preferences (re-applied when the photo is reopened). */
+  ai?: {
+    deepRetouch?: boolean;
+  };
+}
+
+/**
+ * Numeric `ColorSettings` fields a preset may offset. Values are RELATIVE deltas
+ * (same units as the slider), added on top of the pre-preset recipe and scaled by intensity.
+ */
+export type PresetNumericColorKey =
+  | 'temp'
+  | 'tint'
+  | 'exposure'
+  | 'brightness'
+  | 'contrast'
+  | 'highlights'
+  | 'shadows'
+  | 'whites'
+  | 'blacks'
+  | 'clarity'
+  | 'dehaze'
+  | 'vibrance'
+  | 'saturation'
+  | 'sharpen'
+  | 'grain'
+  | 'vignette';
+
+/** Relative color offsets stored by a preset (never absolute values). */
+export type PresetColorOffsets = Partial<Record<PresetNumericColorKey, number>> & {
+  /** Relative 8-color HSL deltas (-100 ~ 100). */
+  hsl?: Partial<Record<HslColor, Partial<HslChannelVal>>>;
+  /** Monochrome conversion (enabled whenever preset intensity > 0). */
+  bw?: boolean;
+};
+
+/**
+ * How strongly the image-adaptive base (`computeAdaptiveBase`) is applied for this preset
+ * (0 = off, 1 = full). Mood presets lower `wb` so intentional warm/cool casts survive.
+ */
+export interface PresetAdaptiveWeights {
+  exposure: number; // exposure normalisation
+  wb: number; // temp / tint neutralisation
+  tone: number; // contrast / highlights / shadows / whites / blacks
 }
 
 export interface PresetItem {
   id: string;
   name: string;
+  /** One-line description (UI subtitle). */
   subtitle: string;
   category: PresetCategory;
+  /** Presets are color-only: always `'color'`. Kept for store/UI compatibility. */
   scope: PresetScope;
   tags: string[];
   badge?: string;
+  /** CSS gradient used as a placeholder swatch until the live thumbnail is rendered. */
   previewGradient: string;
+  /** Shipped 33³ LUT strip id (see `presets/luts.ts`). */
   lutStyleId?: string;
-  recipePatch: DeepPartial<EditRecipe>;
-  isCustom?: boolean;
-  createdAt?: number;
+  /** LUT strength (0 ~ 100) at preset intensity 100. */
+  lutIntensity?: number;
+  /** Relative color offsets (scaled by intensity). */
+  color: PresetColorOffsets;
+  /** Adaptive-base weights; defaults to full (1/1/1) when omitted. */
+  adaptive?: Partial<PresetAdaptiveWeights>;
 }
 
 // ----------------------------------------------------------------------------
@@ -412,13 +471,7 @@ export const API_ENDPOINTS = {
   JOBS: '/api/jobs',
   MATTING: '/api/matting',
   INPAINT: '/api/inpaint',
-  CLOTHING_DEWRINKLE: '/api/clothing-dewrinkle',
-  PURE_BG_CLEAN: '/api/pure-bg-clean',
-  COLOR_MATCH: '/api/color-match',
   AUTO_COLOR: '/api/auto-color',
-  ENHANCE: '/api/enhance',
-  DECODE_RAW: '/api/decode-raw',
-  EXPORT_BATCH_ZIP: '/api/export/batch-zip',
 } as const;
 
 export type FaceRole =
@@ -556,7 +609,12 @@ export interface HealthResponse {
   face_parsing_engine?: string;
   pose_engine?: string;
   inpaint_engine?: string;
-  cacheStats: {
+  /** Optional capability flags (e.g. RetouchFormer deep retouch availability). */
+  features?: {
+    deepRetouch?: boolean;
+    [key: string]: boolean | undefined;
+  };
+  cacheStats?: {
     memoryEntries: number;
     diskEntries: number;
     diskBytes: number;

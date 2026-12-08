@@ -6,7 +6,7 @@
 export type EditorTab = 'presets' | 'beauty' | 'adjust' | 'background' | 'crop' | 'erase';
 export const DEFAULT_TAB: EditorTab = 'presets';
 
-export type SheetId = 'export' | 'pro' | 'settings' | 'photoActions';
+export type SheetId = 'export' | 'pro' | 'photoActions';
 
 export interface BackState {
   route: 'home' | 'editor';

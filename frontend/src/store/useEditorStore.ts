@@ -1,7 +1,6 @@
 import { produce } from 'immer';
 import { create } from 'zustand';
 import { aiClient, analysisToAssets, isAbortError } from '../api/aiClient';
-import { getApiBase, setApiBase } from '../api/config';
 import {
   DEFAULT_TAB,
   isAtRoot,
@@ -137,7 +136,6 @@ interface EditorStoreState {
   eraseClearSeq: number;
 
   // Backend / server state
-  apiBase: string;
   backendStatus: 'checking' | 'online' | 'offline';
   backendInfo: HealthResponse | null;
   serverFeatures: {
@@ -220,9 +218,7 @@ interface EditorStoreState {
   setWebglContextLost: (lost: boolean) => void;
   analyzeCurrentPhoto: (opts?: { deepRetouch?: boolean; force?: boolean }) => Promise<void>;
 
-  // Actions: Server & Settings
   checkBackendHealth: () => Promise<boolean>;
-  updateApiBase: (url: string | null) => Promise<boolean>;
 
   // Actions: Export helpers
   getActiveOriginalBlob: () => Promise<Blob | null>;
@@ -362,7 +358,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     eraseHasStrokes: false,
     eraseClearSeq: 0,
 
-    apiBase: getApiBase(),
     backendStatus: 'checking',
     backendInfo: null,
     serverFeatures: { deepRetouch: false },
@@ -1226,7 +1221,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     },
 
     // -----------------------------------------------------------------------
-    // Server Health & Settings
+    // Server health
     // -----------------------------------------------------------------------
 
     async checkBackendHealth() {
@@ -1249,12 +1244,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         });
         return false;
       }
-    },
-
-    async updateApiBase(url) {
-      setApiBase(url);
-      set({ apiBase: getApiBase() });
-      return get().checkBackendHealth();
     },
 
     // -----------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
-import { apiUrl, getApiBase, resolveAssetUrl, setApiBase } from '../../api/config';
+import { apiUrl, resolveAssetUrl } from '../../api/config';
+import { platform } from '..';
 import {
   computeExportScale,
   computeProxyLongEdge,
@@ -100,19 +101,16 @@ describe('platform/storage — IndexedDB & MemoryPhotoStore', () => {
   });
 });
 
-describe('api/config — runtime API base & Capacitor asset resolution', () => {
-  it('resolves same-origin by default and honors runtime overrides', () => {
-    setApiBase(null);
-    expect(getApiBase()).toBe('');
-    expect(apiUrl('/api/health')).toBe('/api/health');
-
-    setApiBase('https://studio.example.com///');
-    expect(getApiBase()).toBe('https://studio.example.com');
-    expect(apiUrl('/api/health')).toBe('https://studio.example.com/api/health');
-    expect(resolveAssetUrl('/api/cache/abc/mask.png')).toBe('https://studio.example.com/api/cache/abc/mask.png');
-    expect(resolveAssetUrl('data:image/png;base64,AA')).toBe('data:image/png;base64,AA');
-    expect(resolveAssetUrl('blob:http://localhost/123')).toBe('blob:http://localhost/123');
-
-    setApiBase(null);
+describe('api/config', () => {
+  it('keeps API calls and cached masks same-origin with a legacy browser override', () => {
+    platform.setSetting('ceivi.apiBase', 'https://studio.example.com');
+    try {
+      expect(apiUrl('/api/health')).toBe('/api/health');
+      expect(resolveAssetUrl('/api/cache/abc/mask.png')).toBe('/api/cache/abc/mask.png');
+      expect(resolveAssetUrl('data:image/png;base64,AA')).toBe('data:image/png;base64,AA');
+      expect(resolveAssetUrl('blob:http://localhost/123')).toBe('blob:http://localhost/123');
+    } finally {
+      platform.setSetting('ceivi.apiBase', null);
+    }
   });
 });

@@ -1,9 +1,8 @@
 import React, { useEffect } from 'react';
-import { Camera, Clock, ImagePlus, Loader2, MoreHorizontal, Settings, Trash2 } from 'lucide-react';
+import { Camera, Clock, ImagePlus, Loader2, MoreHorizontal, Trash2 } from 'lucide-react';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
 import { BottomSheet } from '../../ui';
-import { SettingsSheet } from './SettingsSheet';
 
 function formatDate(ts: number): string {
   const d = new Date(ts);
@@ -70,22 +69,10 @@ export const HomeScreen: React.FC = () => {
       <div className="flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] pb-[max(24px,env(safe-area-inset-bottom))]">
         <div className="mx-auto w-full max-w-[720px] px-5">
           {/* Header */}
-          <header className="h-[56px] flex items-center justify-between">
+          <header className="h-[56px] flex items-center">
             <span className="text-[16px] font-light tracking-[0.14em] text-[#F4F5F7]">
               曦微
             </span>
-            <button
-              type="button"
-              aria-label="设置"
-              data-testid="home-settings-btn"
-              onClick={() => {
-                platform.haptic('light');
-                openSheet('settings');
-              }}
-              className="w-[44px] h-[44px] -mr-2 flex items-center justify-center rounded-full text-[#D6DAE3] active:bg-white/10"
-            >
-              <Settings className="w-[22px] h-[22px]" strokeWidth={1.6} />
-            </button>
           </header>
 
           {/* Hero */}
@@ -213,7 +200,6 @@ export const HomeScreen: React.FC = () => {
         </div>
       </div>
 
-      <SettingsSheet />
 
       {/* Photo actions sheet */}
       <BottomSheet

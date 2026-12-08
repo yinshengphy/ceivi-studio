@@ -1,35 +1,10 @@
 import { platform } from '../platform';
 
-/**
- * API base URL resolution. Priority: runtime setting (Settings page, stored via the
- * platform adapter in localStorage) → build-time `VITE_API_BASE` → same origin ('').
- */
-
-const SETTING_KEY = 'ceivi.apiBase';
-
-function normalizeBase(raw: string | null | undefined): string {
-  const v = (raw ?? '').trim();
-  if (!v) return '';
-  return v.replace(/\/+$/, '');
-}
-
-export function getBuildApiBase(): string {
-  return normalizeBase((import.meta.env.VITE_API_BASE as string | undefined) ?? '');
-}
-
-export function getApiBase(): string {
-  const stored = platform.getSetting(SETTING_KEY);
-  if (stored !== null) return normalizeBase(stored);
-  return getBuildApiBase();
-}
-
-/** Persist a runtime override. Pass null to clear and fall back to the build default. */
-export function setApiBase(value: string | null): void {
-  platform.setSetting(SETTING_KEY, value === null ? null : normalizeBase(value));
-}
+// Browser deployments use the site's API. Native packages can embed a build-time origin.
+const nativeApiBase = (import.meta.env.VITE_API_BASE ?? '').trim().replace(/\/+$/, '');
 
 export function apiUrl(path: string): string {
-  const base = getApiBase();
+  const base = platform.name === 'capacitor' ? nativeApiBase : '';
   if (/^https?:\/\//i.test(path)) return path;
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 }

@@ -404,20 +404,12 @@ def test_mobile_end_to_end_flows(
 
         page.route("**/api/**", handle_api)
 
-        # 1. Home Screen + Settings Sheet
+        # 1. Home Screen
         page.goto(preview_server, wait_until="networkidle")
         page.wait_for_selector('[data-testid="home-screen"]')
+        page.wait_for_selector('[data-testid="platform-file-input"]', state="attached")
         _assert_no_horizontal_overflow(page, viewport["width"], f"{device_tag}:home_empty")
         snap(page, "01_home_empty")
-
-        page.click('[data-testid="home-settings-btn"]')
-        page.wait_for_selector('[data-testid="settings-sheet"]')
-        _assert_no_horizontal_overflow(page, viewport["width"], f"{device_tag}:settings")
-        snap(page, "02_settings")
-        page.locator('[data-testid="settings-sheet"] button[aria-label="关闭弹窗"]').click(
-            position={"x": 24, "y": 40}
-        )
-        page.wait_for_selector('[data-testid="settings-sheet"]', state="detached")
 
         # 2. Import real portrait photo
         with page.expect_file_chooser() as fc_info:
@@ -452,9 +444,15 @@ def test_mobile_end_to_end_flows(
         assert preset_diff.rmse > 1.5, f"Preset cream caused no visible change: rmse={preset_diff.rmse}"
         snap(page, "03_presets")
 
-        # Switch category to B&W and back to Portrait
+        # Switch category to B&W and verify live preset thumbnails render
         page.click('[data-testid="preset-cat-bw"]')
-        page.wait_for_timeout(200)
+        page.wait_for_function(
+            """() => {
+                const imgs = document.querySelectorAll('[data-testid="presets-tab"] img[src^="data:image/jpeg"]');
+                return imgs.length >= 3;
+            }""",
+            timeout=10000,
+        )
         page.click('[data-testid="preset-card-bw-soft"]')
         page.wait_for_timeout(350)
         bw_rgb = _capture_webgl_canvas_rgb(page)

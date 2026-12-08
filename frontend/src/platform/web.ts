@@ -27,32 +27,83 @@ export class WebPlatform implements Platform {
   private interceptEnabled = false;
   private skipNextPop = false;
   private popListener: ((e: PopStateEvent) => void) | null = null;
+  private fileInput: HTMLInputElement | null = null;
+  private pendingPickResolve: ((files: PickedImage[]) => void) | null = null;
+  private directPickHandler: ((files: PickedImage[]) => void) | null = null;
+
+  private ensureFileInput(): HTMLInputElement | null {
+    if (typeof document === 'undefined' || !document.body) return null;
+    if (this.fileInput && document.body.contains(this.fileInput)) {
+      return this.fileInput;
+    }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.multiple = true;
+    input.setAttribute('data-testid', 'platform-file-input');
+    input.setAttribute('aria-hidden', 'true');
+    input.tabIndex = -1;
+    input.style.position = 'fixed';
+    input.style.left = '-9999px';
+    input.style.top = '0';
+    input.style.width = '1px';
+    input.style.height = '1px';
+    input.style.opacity = '0';
+    input.addEventListener('change', () => {
+      const list = Array.from(input.files ?? []);
+      const picked: PickedImage[] = list.map((f) => ({ blob: f, name: f.name || 'photo.jpg' }));
+      input.value = '';
+      if (this.pendingPickResolve) {
+        const resolve = this.pendingPickResolve;
+        this.pendingPickResolve = null;
+        resolve(picked);
+      } else if (picked.length > 0 && this.directPickHandler) {
+        this.directPickHandler(picked);
+      }
+    });
+    input.addEventListener('cancel', () => {
+      if (this.pendingPickResolve) {
+        const resolve = this.pendingPickResolve;
+        this.pendingPickResolve = null;
+        resolve([]);
+      }
+    });
+    document.body.appendChild(input);
+    this.fileInput = input;
+    return input;
+  }
+
+  onDirectPickedImages(handler: (images: PickedImage[]) => void): () => void {
+    this.directPickHandler = handler;
+    this.ensureFileInput();
+    return () => {
+      if (this.directPickHandler === handler) {
+        this.directPickHandler = null;
+      }
+    };
+  }
 
   pickImages(options: PickImagesOptions = {}): Promise<PickedImage[]> {
     return new Promise((resolve) => {
-      const input = document.createElement('input');
-      input.type = 'file';
+      const input = this.ensureFileInput();
+      if (!input) {
+        resolve([]);
+        return;
+      }
+      if (this.pendingPickResolve) {
+        const prev = this.pendingPickResolve;
+        this.pendingPickResolve = null;
+        prev([]);
+      }
       input.accept = 'image/*';
       input.multiple = Boolean(options.multiple);
       if (options.source === 'camera') {
         input.setAttribute('capture', 'environment');
+      } else {
+        input.removeAttribute('capture');
       }
-      input.style.position = 'fixed';
-      input.style.left = '-9999px';
-      input.style.opacity = '0';
-      let settled = false;
-      const finish = (files: PickedImage[]) => {
-        if (settled) return;
-        settled = true;
-        input.remove();
-        resolve(files);
-      };
-      input.addEventListener('change', () => {
-        const list = Array.from(input.files ?? []);
-        finish(list.map((f) => ({ blob: f, name: f.name || 'photo.jpg' })));
-      });
-      input.addEventListener('cancel', () => finish([]));
-      document.body.appendChild(input);
+      input.value = '';
+      this.pendingPickResolve = resolve;
       input.click();
     });
   }

@@ -11,6 +11,7 @@ import {
   thumbSize,
 } from '../device';
 import { IdbPhotoStore, MemoryPhotoStore, type PhotoRecord } from '../storage';
+import { WebPlatform } from '../web';
 import { createDefaultRecipe } from '../../types/recipe';
 
 function makeRecord(id: string, updatedAt: number): PhotoRecord {
@@ -111,6 +112,53 @@ describe('api/config', () => {
       expect(resolveAssetUrl('blob:http://localhost/123')).toBe('blob:http://localhost/123');
     } finally {
       platform.setSetting('ceivi.apiBase', null);
+    }
+  });
+});
+
+describe('platform/web — persistent file input', () => {
+  it('keeps platform-file-input mounted after cancel and routes direct change events', async () => {
+    const web = new WebPlatform();
+    const directCalls: string[][] = [];
+    const unsubscribe = web.onDirectPickedImages((picked) => {
+      directCalls.push(picked.map((p) => p.name));
+    });
+
+    try {
+      const input = document.querySelector('[data-testid="platform-file-input"]') as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      expect(document.body.contains(input)).toBe(true);
+
+      // Cancel during pickImages must resolve [] without removing the input from DOM
+      const pickPromise = web.pickImages({ multiple: true, source: 'gallery' });
+      input!.dispatchEvent(new Event('cancel'));
+      expect(await pickPromise).toEqual([]);
+      expect(document.body.contains(input)).toBe(true);
+
+      // Direct change event (no pending pickImages) forwards to onDirectPickedImages
+      const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], 'real_portrait.jpg', {
+        type: 'image/jpeg',
+      });
+      Object.defineProperty(input!, 'files', {
+        configurable: true,
+        value: [file],
+      });
+      input!.dispatchEvent(new Event('change'));
+      expect(directCalls).toEqual([['real_portrait.jpg']]);
+
+      // Active pickImages consumes change without double-invoking onDirectPickedImages
+      const activePick = web.pickImages({ multiple: false, source: 'gallery' });
+      Object.defineProperty(input!, 'files', {
+        configurable: true,
+        value: [file],
+      });
+      input!.dispatchEvent(new Event('change'));
+      const picked = await activePick;
+      expect(picked.map((p) => p.name)).toEqual(['real_portrait.jpg']);
+      expect(directCalls).toEqual([['real_portrait.jpg']]);
+    } finally {
+      unsubscribe();
+      document.querySelector('[data-testid="platform-file-input"]')?.remove();
     }
   });
 });

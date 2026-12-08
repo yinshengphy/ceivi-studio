@@ -947,9 +947,10 @@ vec3 applyWhiteBalance(vec3 col, float temp, float tint) {
   );
   float lumaBefore = getLuma(col);
   vec3 shifted = max(col * wb, vec3(0.0));
-  float lumaAfter = max(getLuma(shifted), 1e-4);
-  // Preserve ~70% of original luminance so WB shifts color cleanly without erratic exposure jumps
-  return clamp(shifted * mix(1.0, lumaBefore / lumaAfter, 0.65), 0.0, 1.0);
+  float lumaAfter = max(getLuma(shifted), 0.005);
+  float lumaRatio = clamp(lumaBefore / lumaAfter, 0.5, 2.0);
+  // Preserve ~65% of original luminance so WB shifts color cleanly without erratic exposure jumps or black-floor noise amplification
+  return clamp(shifted * mix(1.0, lumaRatio, 0.65), 0.0, 1.0);
 }
 
 float evalLocalMask(int idx, vec2 uv, vec4 maskA, vec4 maskB, float skinFb) {
@@ -1093,10 +1094,12 @@ void main() {
     float hiW = smoothstep(0.42, 0.96, lum);
     float shW = 1.0 - smoothstep(0.04, 0.56, lum);
     float delta = highlights * hiW * 0.34 + shadows * shW * 0.38;
-    // Scale proportionally to preserve chroma
+    // Scale proportionally in midtones/highlights to preserve chroma, but bound the ratio and
+    // fade to additive lift near black so JPEG compression noise in deep shadows never explodes.
     float targetLum = clamp(lum + delta, 0.0, 1.0);
-    float ratio = lum > 1e-4 ? targetLum / lum : 1.0;
-    col = mix(col * ratio, col + vec3(delta), 0.35);
+    float safeRatio = clamp(targetLum / max(lum, 0.025), 0.0, 2.5);
+    float propW = smoothstep(0.015, 0.14, lum) * 0.65;
+    col = mix(col + vec3(delta), col * safeRatio, propW);
     col = clamp(col, 0.0, 1.0);
   }
 

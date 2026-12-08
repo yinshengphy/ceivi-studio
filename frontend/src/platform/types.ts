@@ -28,6 +28,12 @@ export type BackHandler = () => boolean;
 export interface Platform {
   readonly name: 'web' | 'capacitor';
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
+  /**
+   * Optional hook for web platforms that keep a persistent hidden `<input type="file">`
+   * mounted (safe for iOS Safari / Android WebView). Receives files if the input changes
+   * outside an active `pickImages()` promise (e.g. direct automation or browser cancel race).
+   */
+  onDirectPickedImages?(handler: (images: PickedImage[]) => void): () => void;
   saveImage(blob: Blob, filename: string): Promise<SaveResult>;
   shareImage(blob: Blob, filename: string, title?: string): Promise<ShareResult>;
   canShareFiles(): boolean;

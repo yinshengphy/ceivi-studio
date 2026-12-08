@@ -53,6 +53,7 @@ export class CapacitorPlatform implements Platform {
   private web = new WebPlatform();
 
   pickImages = this.web.pickImages.bind(this.web);
+  onDirectPickedImages = this.web.onDirectPickedImages.bind(this.web);
   getSetting = this.web.getSetting.bind(this.web);
   setSetting = this.web.setSetting.bind(this.web);
 

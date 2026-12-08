@@ -52,27 +52,44 @@ export const PresetsTab: React.FC = () => {
     [recipe.geometry.quarterTurns, recipe.geometry.flipH, recipe.geometry.flipV]
   );
 
-  // Lazily render live thumbnails for the active category using the current photo
+  const activePhotoId = activePhoto?.id ?? null;
+  const activePhotoThumbUrl = activePhoto?.thumbUrl ?? '';
+  const activePhotoStats = activePhoto?.stats ?? null;
+
+  const allCategoryPresets = useMemo(
+    () => categories.flatMap((c) => presetsForCategory(c.id)),
+    [categories]
+  );
+
+  // Lazily render live thumbnails for the active category first, then warm remaining categories.
+  // Depend only on stable identity/image/orientation fields so background AI/updatedAt ticks never cancel rendering.
   useEffect(() => {
-    if (!activePhoto) return;
+    if (!activePhotoId || !activePhotoThumbUrl) return;
     let cancelled = false;
 
     // Hydrate from synchronous memory cache first
     const initial: Record<string, string> = {};
-    const origHit = sharedPresetThumbRenderer.getCached(activePhoto.id, orient, ORIGINAL_THUMB_KEY);
+    const origHit = sharedPresetThumbRenderer.getCached(activePhotoId, orient, ORIGINAL_THUMB_KEY);
     if (origHit) initial[ORIGINAL_THUMB_KEY] = origHit;
-    for (const p of categoryPresets) {
-      const hit = sharedPresetThumbRenderer.getCached(activePhoto.id, orient, p.id);
+    for (const p of allCategoryPresets) {
+      const hit = sharedPresetThumbRenderer.getCached(activePhotoId, orient, p.id);
       if (hit) initial[p.id] = hit;
     }
     setThumbs(initial);
 
+    // Prioritize visible category presets first, then pre-warm the remaining categories in the background
+    const activeIds = new Set(categoryPresets.map((p) => p.id));
+    const orderedPresets = [
+      ...categoryPresets,
+      ...allCategoryPresets.filter((p) => !activeIds.has(p.id)),
+    ];
+
     void sharedPresetThumbRenderer.renderBatch({
-      photoId: activePhoto.id,
-      sourceUrl: activePhoto.thumbUrl,
+      photoId: activePhotoId,
+      sourceUrl: activePhotoThumbUrl,
       orient,
-      stats: activePhoto.stats,
-      presets: categoryPresets,
+      stats: activePhotoStats,
+      presets: orderedPresets,
       onThumb: (id, dataUrl) => {
         if (cancelled) return;
         setThumbs((prev) => (prev[id] === dataUrl ? prev : { ...prev, [id]: dataUrl }));
@@ -83,7 +100,7 @@ export const PresetsTab: React.FC = () => {
       cancelled = true;
       sharedPresetThumbRenderer.cancel();
     };
-  }, [activePhoto, orient, categoryPresets]);
+  }, [activePhotoId, activePhotoThumbUrl, activePhotoStats, orient, categoryPresets, allCategoryPresets]);
 
   const selectedId = recipe.preset.id;
   const intensity = selectedId ? recipe.preset.intensity : 0;
@@ -143,9 +160,9 @@ export const PresetsTab: React.FC = () => {
                 : 'border border-white/10'
             }`}
           >
-            {thumbs[ORIGINAL_THUMB_KEY] || activePhoto?.thumbUrl ? (
+            {thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl ? (
               <img
-                src={thumbs[ORIGINAL_THUMB_KEY] || activePhoto?.thumbUrl}
+                src={thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl}
                 alt="原图"
                 className="w-full h-full object-cover"
               />
@@ -166,6 +183,7 @@ export const PresetsTab: React.FC = () => {
         {categoryPresets.map((preset) => {
           const isSelected = selectedId === preset.id;
           const thumbSrc = thumbs[preset.id];
+          const fallbackSrc = thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl;
           return (
             <button
               key={preset.id}
@@ -182,13 +200,19 @@ export const PresetsTab: React.FC = () => {
                 }`}
                 style={{ background: preset.previewGradient }}
               >
-                {thumbSrc && (
+                {thumbSrc ? (
                   <img
                     src={thumbSrc}
                     alt={preset.name}
                     className="w-full h-full object-cover"
                   />
-                )}
+                ) : fallbackSrc ? (
+                  <img
+                    src={fallbackSrc}
+                    alt={preset.name}
+                    className="w-full h-full object-cover opacity-75"
+                  />
+                ) : null}
               </div>
               <span
                 className={`text-[12px] leading-tight truncate max-w-full ${

@@ -32,6 +32,14 @@ export const HomeScreen: React.FC = () => {
     }
   }, [libraryLoaded, loadLibrary]);
 
+  useEffect(() => {
+    return platform.onDirectPickedImages?.((picked) => {
+      if (picked.length > 0) {
+        void importPhotos(picked);
+      }
+    });
+  }, [importPhotos]);
+
   const handleImportGallery = async () => {
     platform.haptic('light');
     const picked = await platform.pickImages({ multiple: true, source: 'gallery' });

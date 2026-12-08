@@ -66,6 +66,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
 
 FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
 USER root
+RUN rm -rf /app/backend/app /app/backend/core
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core
 COPY --chown=10001:10001 backend/weights_manifest.json /app/backend/weights_manifest.json
@@ -74,8 +75,8 @@ COPY --chown=10001:10001 --chmod=755 start.sh /app/start.sh
 
 USER ceivi
 EXPOSE 8000
-ARG CEIVI_BUILD_REVISION=""
-ENV CEIVI_BUILD_REVISION=${CEIVI_BUILD_REVISION}
+ARG CEIVI_SOURCE_REVISION=""
+ENV CEIVI_BUILD_REVISION=${CEIVI_SOURCE_REVISION}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1

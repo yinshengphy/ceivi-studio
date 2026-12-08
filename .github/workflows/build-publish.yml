@@ -47,7 +47,7 @@ jobs:
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
           build-args: |
             CEIVI_RUN_FRONTEND_TESTS=1
-            CEIVI_BUILD_REVISION=${{ github.sha }}
+            CEIVI_SOURCE_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}

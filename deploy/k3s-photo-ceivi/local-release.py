@@ -96,6 +96,27 @@ def rollout(revision=None):
     return probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision))
 
 
+def smoke_backend(image, revision):
+    name = "ceivi-release-check"
+    template = json.loads(kube("get", WORKLOAD, "-o", "json"))["spec"]["template"]["spec"]
+    for item in template["containers"] + template["initContainers"]:
+        item["image"] = image
+    template.update(restartPolicy="Never", terminationGracePeriodSeconds=5)
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "photo-ceivi"},
+           "spec": template}
+    kube("delete", f"pod/{name}", "--ignore-not-found", "--timeout=25s")
+    manifest = STATE / "backend-smoke.json"
+    write_json(manifest, pod)
+    try:
+        kube("create", "-f", str(manifest))
+        kube("wait", "--for=condition=Ready", f"pod/{name}", "--timeout=90s", timeout=100)
+        ip = kube("get", f"pod/{name}", "-o", "jsonpath={.status.podIP}").strip()
+        probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision))
+    finally:
+        kube("delete", f"pod/{name}", "--ignore-not-found", "--wait=false")
+        manifest.unlink(missing_ok=True)
+
+
 def build_web():
     frontend = SOURCE / "frontend"
     inputs = hashlib.sha256((frontend / "package-lock.json").read_bytes()).hexdigest()
@@ -164,12 +185,12 @@ def stage_web(revision, backend_revision, archive):
 def build_backend(revision):
     image = f"{REGISTRY}/ceivi-backend:sha-{revision}"
     base = f"localhost/ceivi-runtime:{runtime_key(revision)}"
-    if build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", base).strip() != base:
+    if base not in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", base).splitlines():
         build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
               "--target", "runtime-base", "--tag", base, ".", timeout=1500, capture=False)
     build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
           "--pull=never", "--target", "backend-runtime", "--build-arg", f"CEIVI_RUNTIME_BASE={base}",
-          "--build-arg", f"CEIVI_BUILD_REVISION={revision}",
+          "--build-arg", f"CEIVI_SOURCE_REVISION={revision}",
           "--tag", image, ".", timeout=1500, capture=False)
     build("buildah", "push", "--format", "oci", "--tls-verify=false", image, f"docker://{image}",
           timeout=300, capture=False)
@@ -236,6 +257,8 @@ def reconcile():
         build("git", "checkout", "--detach", commit)
         archive = build_web() if frontend else None
         image = build_backend(commit) if backend else None
+        if image is not None:
+            smoke_backend(image, commit)
         if latest() != commit:
             print("A newer main revision arrived during build", flush=True)
             return
@@ -268,6 +291,8 @@ if __name__ == "__main__":
         bootstrap(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "--tag-runtime-seed":
         tag_runtime_seed(sys.argv[2])
+    elif sys.argv[1:] == ["--smoke-live"]:
+        smoke_backend(snapshot()["ceivi-studio"], rollout()["revision"])
     elif not sys.argv[1:]:
         reconcile()
     else:

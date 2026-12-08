@@ -35,8 +35,9 @@ import logging
 import threading
 import time
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -46,6 +47,9 @@ from core.env import ceivi_env_str
 
 logger = logging.getLogger("ceivi.auth")
 
+SESSION_COOKIE_NAME = "ceivi_session"
+_ACCOUNT_PUBLIC_PATHS = frozenset({"/api/health", "/api/healthz", "/api/auth/login", "/api/auth/logout"})
+
 
 @dataclass(frozen=True)
 class AuthResult:
@@ -53,6 +57,54 @@ class AuthResult:
     status_code: int = 200
     subject: str = ""
     reason: str = ""
+    user_id: str = ""
+    role: str = ""
+    display_name: str = ""
+    session_id: str = ""
+
+
+class LoginRateLimiter:
+    """Sliding-window rate limiter to protect public login from brute-force attacks."""
+
+    def __init__(self, max_failures: int = 10, window_sec: float = 300.0) -> None:
+        self._max_failures = max_failures
+        self._window_sec = window_sec
+        self._lock = threading.Lock()
+        self._failures: Dict[str, Deque[float]] = {}
+
+    def _prune(self, key: str, now: float) -> Deque[float]:
+        dq = self._failures.setdefault(key, deque())
+        cutoff = now - self._window_sec
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if not dq:
+            self._failures.pop(key, None)
+        return dq
+
+    def is_limited(self, *keys: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            for k in keys:
+                dq = self._prune(k, now)
+                if len(dq) >= self._max_failures:
+                    return True
+            return False
+
+    def record_failure(self, *keys: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for k in keys:
+                dq = self._prune(k, now)
+                dq.append(now)
+                self._failures[k] = dq
+
+    def clear(self, *keys: str) -> None:
+        with self._lock:
+            for k in keys:
+                self._failures.pop(k, None)
+
+
+login_rate_limiter = LoginRateLimiter()
 
 
 def _b64url_decode(data: str) -> bytes:
@@ -79,7 +131,7 @@ class FailClosedAuthGuard:
 
     def mode(self) -> str:
         raw = ceivi_env_str("AUTH_MODE", "off").strip().lower()
-        if raw in ("off", "cloudflare_access", "proxy_header"):
+        if raw in ("off", "cloudflare_access", "proxy_header", "account"):
             return raw
         # Unknown mode -> fail closed!
         return "invalid"
@@ -95,6 +147,10 @@ class FailClosedAuthGuard:
         m = self.mode()
         if m == "off":
             return True
+        if m == "account":
+            db_url = ceivi_env_str("DATABASE_URL", "").strip()
+            secret = ceivi_env_str("SESSION_SECRET", "").strip()
+            return bool(db_url and len(secret) >= 16)
         if m == "cloudflare_access":
             team = ceivi_env_str("CF_ACCESS_TEAM_DOMAIN", "").strip()
             aud = ceivi_env_str("CF_ACCESS_AUD", "").strip()
@@ -251,6 +307,52 @@ class FailClosedAuthGuard:
 
         return AuthResult(authenticated=True, status_code=200, subject=user_val or "proxy-user")
 
+    def extract_session_token(self, request: Request) -> str:
+        token = request.cookies.get(SESSION_COOKIE_NAME, "").strip()
+        if token:
+            return token
+        auth_hdr = request.headers.get("Authorization", "").strip()
+        if auth_hdr.lower().startswith("bearer "):
+            return auth_hdr[7:].strip()
+        return ""
+
+    def _verify_account_session(self, request: Request) -> AuthResult:
+        if not self.is_configured():
+            return AuthResult(
+                authenticated=False,
+                status_code=503,
+                reason="Account authentication misconfigured (fail-closed): missing database or session secret.",
+            )
+        from core.db import db
+
+        if not db.is_ready:
+            return AuthResult(
+                authenticated=False,
+                status_code=503,
+                reason="Account database unavailable (fail-closed).",
+            )
+        token = self.extract_session_token(request)
+        if not token:
+            return AuthResult(authenticated=False, status_code=401, reason="请先登录账号")
+        from app.accounts_repo import lookup_session
+
+        try:
+            sess = lookup_session(token)
+        except Exception as exc:
+            logger.warning("Account session lookup failed: %s", exc)
+            return AuthResult(authenticated=False, status_code=503, reason="认证服务暂不可用")
+        if sess is None:
+            return AuthResult(authenticated=False, status_code=401, reason="登录状态已失效，请重新登录")
+        return AuthResult(
+            authenticated=True,
+            status_code=200,
+            subject=sess["username"],
+            user_id=sess["user_id"],
+            role=sess["role"],
+            display_name=sess["display_name"],
+            session_id=sess["session_id"],
+        )
+
     def authenticate_request(self, request: Request) -> AuthResult:
         m = self.mode()
         if m == "off":
@@ -261,6 +363,8 @@ class FailClosedAuthGuard:
                 status_code=503,
                 reason="Invalid CEIVI_AUTH_MODE configured (fail-closed).",
             )
+        if m == "account":
+            return self._verify_account_session(request)
         if m == "cloudflare_access":
             token = request.headers.get("Cf-Access-Jwt-Assertion", "").strip()
             if not token:
@@ -277,8 +381,13 @@ class FailClosedAuthGuard:
         return AuthResult(authenticated=False, status_code=503, reason="Fail-closed auth error.")
 
     def requires_auth(self, path: str) -> bool:
-        if not self.is_enabled():
+        m = self.mode()
+        if m == "off":
             return False
+        if m == "account":
+            if path in _ACCOUNT_PUBLIC_PATHS:
+                return False
+            return path == "/api" or path.startswith("/api/")
         if path in ("/api/health", "/api/healthz"):
             return False
         if path == "/api" or path.startswith("/api/"):

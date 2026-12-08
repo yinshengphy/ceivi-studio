@@ -41,6 +41,7 @@ class JobRecord:
     result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     retryable: bool = True
+    owner_user_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         end_ref = self.finished_at if self.finished_at is not None else time.perf_counter()
@@ -84,11 +85,15 @@ class JobManager:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j.status in ("queued", "running"))
 
-    def get(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def get(self, job_id: str, *, owner_user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         self._prune()
         with self._lock:
             rec = self._jobs.get(job_id)
-            return rec.to_dict() if rec is not None else None
+            if rec is None:
+                return None
+            if owner_user_id is not None and rec.owner_user_id != owner_user_id:
+                return None
+            return rec.to_dict()
 
     def get_active_by_key(self, dedupe_key: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -99,7 +104,14 @@ class JobManager:
                     return existing.to_dict()
         return None
 
-    def submit_completed(self, kind: str, dedupe_key: str, result: Dict[str, Any]) -> Dict[str, Any]:
+    def submit_completed(
+        self,
+        kind: str,
+        dedupe_key: str,
+        result: Dict[str, Any],
+        *,
+        owner_user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Return an immediately completed job record for instant cache hits."""
         now = time.perf_counter()
         rec = JobRecord(
@@ -116,6 +128,7 @@ class JobManager:
             result=result,
             error=None,
             retryable=True,
+            owner_user_id=owner_user_id,
         )
         with self._lock:
             self._jobs[rec.job_id] = rec
@@ -129,6 +142,7 @@ class JobManager:
         fn: Callable[[ProgressCallback], Dict[str, Any]],
         *,
         reserved_bytes: int = 0,
+        owner_user_id: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], bool]:
         """Submit a background job with atomic deduplication & hard active+queued admission cap.
 
@@ -162,7 +176,12 @@ class JobManager:
                 )
 
             job_id = f"job_{uuid.uuid4().hex[:12]}"
-            rec = JobRecord(job_id=job_id, kind=kind, dedupe_key=dedupe_key)
+            rec = JobRecord(
+                job_id=job_id,
+                kind=kind,
+                dedupe_key=dedupe_key,
+                owner_user_id=owner_user_id,
+            )
             self._jobs[job_id] = rec
             self._active_by_key[dedupe_key] = job_id
 

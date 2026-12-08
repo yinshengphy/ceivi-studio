@@ -9,6 +9,10 @@ describe('app/backNav — multi-step mobile back stack', () => {
       [{ route: 'editor', sheets: [], activeTab: 'adjust' }, 'exitTool', false],
       [{ route: 'editor', sheets: [], activeTab: DEFAULT_TAB }, 'goHome', false],
       [{ route: 'home', sheets: ['photoActions'], activeTab: DEFAULT_TAB }, 'closeSheet', false],
+      [{ route: 'home', sheets: ['createProject'], activeTab: DEFAULT_TAB }, 'closeSheet', false],
+      [{ route: 'project', sheets: ['taskActions'], activeTab: DEFAULT_TAB }, 'closeSheet', false],
+      [{ route: 'project', sheets: [], activeTab: DEFAULT_TAB }, 'goHome', false],
+      [{ route: 'settings', sheets: [], activeTab: DEFAULT_TAB }, 'goHome', false],
       [{ route: 'home', sheets: [], activeTab: DEFAULT_TAB }, 'exit', true],
     ];
 

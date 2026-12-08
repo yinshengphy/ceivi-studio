@@ -1,3 +1,4 @@
+import { getAuthHeaders } from '../api/accountClient';
 import { fitLongEdge, thumbSize } from '../platform/device';
 
 /**
@@ -165,7 +166,11 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 export async function urlToBlob(url: string): Promise<Blob> {
-  const res = await fetch(url);
+  const isLocal = url.startsWith('data:') || url.startsWith('blob:');
+  const res = await fetch(
+    url,
+    isLocal ? undefined : { credentials: 'include', headers: getAuthHeaders() }
+  );
   if (!res.ok) throw new Error(`下载失败（${res.status}）`);
   return res.blob();
 }

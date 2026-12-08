@@ -99,7 +99,7 @@ def backend_device():
 def healthy(data, revision=None, device="cpu"):
     return (isinstance(data, dict) and data.get("status") == "ok" and data.get("device") == device
             and (device != "cuda" or data.get("cuda_ready") is True)
-            and data.get("authMode") == "off" and data.get("missing_required_models") == []
+            and data.get("authMode") in ("off", "account") and data.get("missing_required_models") == []
             and (revision is None or data.get("revision") == revision))
 
 

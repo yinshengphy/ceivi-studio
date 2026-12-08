@@ -11,12 +11,22 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 WEIGHTS_DIR = Path(ceivi_env_str("WEIGHTS_DIR", str(BACKEND_DIR / "weights")))
 CACHE_DIR = Path(ceivi_env_str("CACHE_DIR", str(BACKEND_DIR / "cache")))
+DATA_DIR = Path(ceivi_env_str("DATA_DIR", str(BACKEND_DIR / "data")))
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 DEMO_DIR = PROJECT_ROOT / "frontend" / "public" / "demo"
 
 # Ensure directories exist
 WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
+
+# Per-account persistent file storage quota (default 2 GiB, configurable via CEIVI_DEFAULT_USER_QUOTA_MB)
+DEFAULT_USER_QUOTA_BYTES = ceivi_env_int("DEFAULT_USER_QUOTA_MB", 2048) * 1024 * 1024
+TASK_PROXY_MAX_EDGE = ceivi_env_int("TASK_PROXY_MAX_EDGE", 2048)
+TASK_THUMB_MAX_EDGE = ceivi_env_int("TASK_THUMB_MAX_EDGE", 480)
 
 # Runtime limits & tuning
 MAX_ANALYSIS_LONG_EDGE = ceivi_env_int("MAX_ANALYSIS_DIM", 1024)

@@ -1,3 +1,4 @@
+import { fetchAuthorizedBlob } from '../api/accountClient';
 import { getLutStripForStyle } from '../presets/lutBakery';
 import {
   HSL_COLORS,
@@ -123,17 +124,48 @@ function parseHexColor01(hex: string): [number, number, number] {
   return [0.294, 0.537, 0.863];
 }
 
-function loadHtmlImage(url: string): Promise<HTMLImageElement> {
+function decodeImageFromUrl(url: string, revokeOnDone = false): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     if (!url.startsWith('data:') && !url.startsWith('blob:')) {
       img.crossOrigin = 'anonymous';
     }
     img.decoding = 'async';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error(`Failed to load image: ${url.slice(0, 120)}`));
+    img.onload = () => {
+      if (revokeOnDone) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+      }
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (revokeOnDone) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          /* ignore */
+        }
+      }
+      reject(new Error(`Failed to load image: ${url.slice(0, 120)}`));
+    };
     img.src = url;
   });
+}
+
+async function loadHtmlImage(url: string): Promise<HTMLImageElement> {
+  const needsAuthFetch =
+    !url.startsWith('data:') &&
+    !url.startsWith('blob:') &&
+    (url.startsWith('/api/') || url.includes('/api/tasks/') || url.includes('/api/cache/'));
+  if (needsAuthFetch && typeof fetch === 'function' && typeof URL?.createObjectURL === 'function') {
+    const blob = await fetchAuthorizedBlob(url);
+    const objUrl = URL.createObjectURL(blob);
+    return decodeImageFromUrl(objUrl, true);
+  }
+  return decodeImageFromUrl(url, false);
 }
 
 /**

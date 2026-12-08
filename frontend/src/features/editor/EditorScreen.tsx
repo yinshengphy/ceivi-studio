@@ -16,6 +16,7 @@ import { CanvasStage } from './CanvasStage';
 
 export const EditorScreen: React.FC = () => {
   const activeTab = useEditorStore((s) => s.activeTab);
+  const activePhoto = useEditorStore((s) => s.activePhoto);
   const canUndo = useEditorStore((s) => s.history.past.length > 0);
   const canRedo = useEditorStore((s) => s.history.future.length > 0);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
@@ -47,7 +48,7 @@ export const EditorScreen: React.FC = () => {
         <div className="mx-auto w-full max-w-[720px] h-[52px] px-3 flex items-center justify-between">
           <button
             type="button"
-            aria-label="返回首页"
+            aria-label={activePhoto?.serverProjectId ? '返回项目' : '返回首页'}
             data-testid="editor-back-btn"
             onClick={() => {
               platform.haptic('light');

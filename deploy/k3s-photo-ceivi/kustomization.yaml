@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: photo-ceivi
 resources:
   - ../k3s
+  - data-pvc.yaml
   - web.yaml
   - github-hook.yaml
 

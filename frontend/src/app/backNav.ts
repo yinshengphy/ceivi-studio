@@ -6,10 +6,18 @@
 export type EditorTab = 'presets' | 'beauty' | 'adjust' | 'background' | 'crop' | 'erase';
 export const DEFAULT_TAB: EditorTab = 'presets';
 
-export type SheetId = 'export' | 'pro' | 'photoActions';
+export type AppRoute = 'home' | 'project' | 'editor' | 'settings';
+
+export type SheetId =
+  | 'export'
+  | 'pro'
+  | 'photoActions'
+  | 'createProject'
+  | 'projectActions'
+  | 'taskActions';
 
 export interface BackState {
-  route: 'home' | 'editor';
+  route: AppRoute;
   /** Sheet stack, top is last. */
   sheets: SheetId[];
   activeTab: EditorTab;
@@ -21,6 +29,9 @@ export function resolveBack(s: BackState): BackAction {
   if (s.sheets.length > 0) return 'closeSheet';
   if (s.route === 'editor') {
     return s.activeTab !== DEFAULT_TAB ? 'exitTool' : 'goHome';
+  }
+  if (s.route === 'project' || s.route === 'settings') {
+    return 'goHome';
   }
   return 'exit';
 }

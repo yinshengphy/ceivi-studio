@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app import accounts_repo
 from app.admission import AdmissionRejected, admission_controller
 from app.algorithms.color_ai import compute_auto_color
 from app.algorithms.deltas import (
@@ -35,7 +36,7 @@ from app.algorithms.portrait import (
     detect_faces,
     segment_selfie_multiclass,
 )
-from app.auth import auth_guard
+from app.auth import AuthResult, auth_guard
 from app.cache_store import cache_store, sha256_bytes
 from app.config import (
     CACHE_DIR,
@@ -46,6 +47,10 @@ from app.config import (
 )
 from app.image_utils import decode_image_bytes, decode_mask_bytes, resize_long_edge
 from app.job_queue import ProgressCallback, job_manager
+from app.routes_accounts import router as accounts_router
+from app.storage_fs import tenant_storage
+from app.task_worker import task_worker
+from core.db import db
 from core.device import DEVICE_INFO, cuda_free_memory_mib, required_model_names_for_device
 from core.env import ceivi_env_int
 from core.model_manager import StrictModelUnavailableError, model_manager
@@ -84,10 +89,16 @@ async def lifespan(_app: FastAPI):
         model_manager.require_model("easyportrait_face_parsing")
         model_manager.unload_model("easyportrait_face_parsing")
         _app.state.cuda_ready = True
+    if auth_guard.mode() == "account":
+        db.configure()
+        accounts_repo.ensure_bootstrap_admin()
+        task_worker.start(_analyze_persisted_task)
     yield
     logger.info("Shutting down Ceivi Studio jobs & models cleanly...")
+    task_worker.stop()
     job_manager.shutdown()
     model_manager.shutdown()
+    db.close()
 
 
 app = FastAPI(
@@ -176,8 +187,54 @@ async def enforce_fail_closed_auth(request: Request, call_next):
 
 
 # Serve generated masks, delta maps, matting plates, and inpaint results from /api/cache
+# Enforces strict per-user namespace isolation when CEIVI_AUTH_MODE=account.
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/api/cache", StaticFiles(directory=str(CACHE_DIR)), name="api_cache")
+
+
+def _owner_user_id(request: Request) -> Optional[str]:
+    if auth_guard.mode() != "account":
+        return None
+    auth: Optional[AuthResult] = getattr(request.state, "auth", None)
+    return auth.user_id if (auth and auth.authenticated and auth.user_id) else None
+
+
+def _cache_ns_prefix(request: Request) -> str:
+    uid = _owner_user_id(request)
+    return f"u_{uid}_" if uid else ""
+
+
+@app.get("/api/cache/{namespace}/{filename}", include_in_schema=False)
+def serve_cache_artifact(namespace: str, filename: str, request: Request) -> FileResponse:
+    if (
+        not namespace
+        or not filename
+        or "/" in namespace
+        or "\\" in namespace
+        or ".." in namespace
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid cache artifact path")
+
+    if auth_guard.mode() == "account":
+        uid = _owner_user_id(request)
+        if not uid or not namespace.startswith(f"u_{uid}_"):
+            raise HTTPException(status_code=403, detail="无权访问其他账号的缓存资源")
+
+    base = cache_store.cache_dir.resolve()
+    target = (base / namespace / filename).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid cache path") from exc
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Cached artifact not found")
+    media_type, _ = mimetypes.guess_type(str(target))
+    return FileResponse(target, media_type=media_type or "application/octet-stream")
+
+
+app.include_router(accounts_router)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +251,9 @@ async def health_check(request: Request) -> Dict[str, Any]:
         name for name in required_models if not models_by_name.get(name, {}).get("weightPresent", False)
     ]
     resident_loaded = any(m["loaded"] and m["resident"] for m in os_models)
-    status_str = "ok" if (resident_loaded and not missing_required) else "degraded"
+    mode = auth_guard.mode()
+    db_ready = db.ping() if mode == "account" else True
+    status_str = "ok" if (resident_loaded and not missing_required and db_ready) else "degraded"
     # OPTIONAL models never affect `status` / `missing_required_models` (strict policy unchanged).
     deep_status = model_manager.optional_model_status(DEEP_RETOUCH_MODEL)
     features = {"deepRetouch": bool(deep_status["available"])}
@@ -202,10 +261,23 @@ async def health_check(request: Request) -> Dict[str, Any]:
     if auth_guard.is_enabled():
         auth_res = auth_guard.authenticate_request(request)
         if not auth_res.authenticated:
+            if mode == "account":
+                return {
+                    "status": status_str,
+                    "version": APP_VERSION,
+                    "revision": os.environ.get("CEIVI_BUILD_REVISION", ""),
+                    "authMode": mode,
+                    "authConfigured": auth_guard.is_configured(),
+                    "dbReady": db_ready,
+                    "device": DEVICE_INFO.device,
+                    "cuda_ready": getattr(request.app.state, "cuda_ready", False),
+                    "missing_required_models": missing_required,
+                    "features": features,
+                }
             return {
                 "status": status_str,
                 "version": APP_VERSION,
-                "authMode": auth_guard.mode(),
+                "authMode": mode,
                 "authConfigured": auth_guard.is_configured(),
                 "features": features,
             }
@@ -217,8 +289,9 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "status": status_str,
         "version": APP_VERSION,
         "revision": os.environ.get("CEIVI_BUILD_REVISION", ""),
-        "authMode": auth_guard.mode(),
+        "authMode": mode,
         "authConfigured": auth_guard.is_configured(),
+        "dbReady": db_ready,
         "features": features,
         "models": models_summary,
         "cacheStats": cache_store.stats(),
@@ -320,6 +393,9 @@ def _run_portrait_analysis_pipeline(
     photo_hash: str,
     progress_cb: Optional[ProgressCallback] = None,
     deep_strength: Optional[float] = None,
+    *,
+    cache_prefix: str = "",
+    task_target: Optional[tuple[str, str, str]] = None,
 ) -> Dict[str, Any]:
     """Lazy portrait analysis: face landmarks + semantic parsing + ABPN (+ optional deep retouch).
 
@@ -332,10 +408,12 @@ def _run_portrait_analysis_pipeline(
         if progress_cb is not None:
             progress_cb(stage, label, pct)
 
-    cached = cache_store.get_json(f"portrait_{photo_hash}")
-    if cached is not None:
-        cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
-        return cached
+    ns = f"{cache_prefix}portrait_{photo_hash}"
+    if task_target is None:
+        cached = cache_store.get_json(ns)
+        if cached is not None:
+            cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return cached
 
     _step("decoding", "解析图像与色彩空间…", 12)
     rgb_orig, orig_w, orig_h = decode_image_bytes(raw_bytes)
@@ -403,15 +481,23 @@ def _run_portrait_analysis_pipeline(
             }
 
     _step("saving", "写入缓存与纹理打包…", 95)
-    ns = f"portrait_{photo_hash}"
     mask_urls: Dict[str, str] = {}
-    for m_key, m_arr in masks_f.items():
-        m_u8 = np.clip(np.round(m_arr * 255.0), 0, 255).astype(np.uint8)
-        mask_urls[m_key] = cache_store.save_mask_png(ns, f"mask_{m_key}", m_u8)
+    if task_target is not None:
+        t_uid, t_pid, t_tid = task_target
+        for m_key, m_arr in masks_f.items():
+            m_u8 = np.clip(np.round(m_arr * 255.0), 0, 255).astype(np.uint8)
+            mask_urls[m_key] = tenant_storage.save_ai_mask_png(t_uid, t_pid, t_tid, f"mask_{m_key}", m_u8)
+        neutral_url = tenant_storage.save_ai_rgb_png(t_uid, t_pid, t_tid, "delta_neutral_gray", neutral_gray)
+        blemish_url = tenant_storage.save_ai_rgb_jpg(t_uid, t_pid, t_tid, "delta_blemish", blemish_rgb, quality=94)
+        wrinkle_url = tenant_storage.save_ai_rgb_jpg(t_uid, t_pid, t_tid, "delta_wrinkle", wrinkle_rgb, quality=94)
+    else:
+        for m_key, m_arr in masks_f.items():
+            m_u8 = np.clip(np.round(m_arr * 255.0), 0, 255).astype(np.uint8)
+            mask_urls[m_key] = cache_store.save_mask_png(ns, f"mask_{m_key}", m_u8)
 
-    neutral_url = cache_store.save_rgb_png(ns, "delta_neutral_gray", neutral_gray)
-    blemish_url = cache_store.save_rgb_jpg(ns, "delta_blemish", blemish_rgb, quality=94)
-    wrinkle_url = cache_store.save_rgb_jpg(ns, "delta_wrinkle", wrinkle_rgb, quality=94)
+        neutral_url = cache_store.save_rgb_png(ns, "delta_neutral_gray", neutral_gray)
+        blemish_url = cache_store.save_rgb_jpg(ns, "delta_blemish", blemish_rgb, quality=94)
+        wrinkle_url = cache_store.save_rgb_jpg(ns, "delta_wrinkle", wrinkle_rgb, quality=94)
 
     deltas: Dict[str, str] = {
         "neutralGrayDelta": neutral_url,
@@ -419,9 +505,18 @@ def _run_portrait_analysis_pipeline(
         "wrinkleDelta": wrinkle_url,
     }
     if deep_result is not None:
-        deltas["deepRetouchDelta"] = cache_store.save_rgb_jpg(ns, "delta_deep_retouch", deep_result.rgb, quality=94)
         imp_u8 = np.clip(np.round(deep_result.imperfection_mask * 255.0), 0, 255).astype(np.uint8)
-        deltas["imperfectionMask"] = cache_store.save_mask_png(ns, "mask_imperfection", imp_u8)
+        if task_target is not None:
+            t_uid, t_pid, t_tid = task_target
+            deltas["deepRetouchDelta"] = tenant_storage.save_ai_rgb_jpg(
+                t_uid, t_pid, t_tid, "delta_deep_retouch", deep_result.rgb, quality=94
+            )
+            deltas["imperfectionMask"] = tenant_storage.save_ai_mask_png(
+                t_uid, t_pid, t_tid, "mask_imperfection", imp_u8
+            )
+        else:
+            deltas["deepRetouchDelta"] = cache_store.save_rgb_jpg(ns, "delta_deep_retouch", deep_result.rgb, quality=94)
+            deltas["imperfectionMask"] = cache_store.save_mask_png(ns, "mask_imperfection", imp_u8)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     payload: Dict[str, Any] = {
@@ -435,9 +530,48 @@ def _run_portrait_analysis_pipeline(
     }
     if deep_info is not None:
         payload["deepRetouch"] = deep_info
-    if cacheable:
+    if cacheable and task_target is None:
         cache_store.set_json(ns, payload)
     return payload
+
+
+def _analyze_persisted_task(
+    task: Dict[str, Any],
+    raw_bytes: bytes,
+    progress_cb: ProgressCallback,
+) -> tuple[Dict[str, Any], bool]:
+    want_deep = bool(task.get("deep_retouch_requested"))
+    req_strength = float(task.get("deep_retouch_strength") or DEEP_RETOUCH_DEFAULT_STRENGTH) if want_deep else None
+    run_strength, deep_status = _resolve_deep_request(req_strength)
+    photo_hash = _portrait_hash(raw_bytes, run_strength)
+    payload = _run_portrait_analysis_pipeline(
+        raw_bytes,
+        photo_hash,
+        progress_cb=progress_cb,
+        deep_strength=run_strength,
+        task_target=(task["user_id"], task["project_id"], task["id"]),
+    )
+    payload = _attach_deep_status(payload, deep_status)
+    deep_info = payload.get("deepRetouch") or {}
+    deep_applied = bool(deep_info.get("applied"))
+    deltas = payload.get("deltas") or {}
+    ai_assets: Dict[str, Any] = {
+        "status": "ready",
+        "photoHash": payload["photoHash"],
+        "faces": payload.get("faces") or [],
+        "pose": None,
+        "poses": [],
+        "masks": payload.get("masks") or {},
+        "neutralGrayDelta": deltas.get("neutralGrayDelta"),
+        "blemishDelta": deltas.get("deepRetouchDelta") if deep_applied else deltas.get("blemishDelta"),
+        "standardBlemishDelta": deltas.get("blemishDelta"),
+        "deepRetouchDelta": deltas.get("deepRetouchDelta"),
+        "imperfectionMask": deltas.get("imperfectionMask"),
+        "wrinkleDelta": deltas.get("wrinkleDelta"),
+        "deepRetouch": deep_info or None,
+        "timingMs": payload.get("timingMs"),
+    }
+    return ai_assets, deep_applied
 
 
 def _attach_deep_status(payload: Dict[str, Any], deep_status: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -468,14 +602,27 @@ def analyze_portrait(
 
         run_strength, deep_status = _resolve_deep_request(requested_strength)
         photo_hash = _portrait_hash(raw_bytes, run_strength)
-        cached = cache_store.get_json(f"portrait_{photo_hash}")
+        cache_prefix = _cache_ns_prefix(request)
+        cached = cache_store.get_json(f"{cache_prefix}portrait_{photo_hash}")
         if cached is not None:
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return _attach_deep_status(cached, deep_status)
 
         with admission_controller.heavy_slot():
             try:
-                payload = _run_portrait_analysis_pipeline(raw_bytes, photo_hash, deep_strength=run_strength)
+                if cache_prefix:
+                    payload = _run_portrait_analysis_pipeline(
+                        raw_bytes,
+                        photo_hash,
+                        deep_strength=run_strength,
+                        cache_prefix=cache_prefix,
+                    )
+                else:
+                    payload = _run_portrait_analysis_pipeline(
+                        raw_bytes,
+                        photo_hash,
+                        deep_strength=run_strength,
+                    )
                 return _attach_deep_status(payload, deep_status)
             except HTTPException:
                 raise
@@ -507,18 +654,24 @@ def submit_analyze_portrait_job(
 
         run_strength, deep_status = _resolve_deep_request(requested_strength)
         photo_hash = _portrait_hash(raw_bytes, run_strength)
-        dedupe_key = photo_hash if deep_status is None else f"{photo_hash}:deep_unavailable"
+        owner_uid = _owner_user_id(request)
+        cache_prefix = _cache_ns_prefix(request)
+        base_dedupe = f"{cache_prefix}{photo_hash}"
+        dedupe_key = base_dedupe if deep_status is None else f"{base_dedupe}:deep_unavailable"
 
         # Preserve duplicate submission coalescing even when queue is saturated
         existing = job_manager.get_active_by_key(dedupe_key)
         if existing is not None:
             return JSONResponse(status_code=202, content=existing)
 
-        cached = cache_store.get_json(f"portrait_{photo_hash}")
+        cached = cache_store.get_json(f"{cache_prefix}portrait_{photo_hash}")
         if cached is not None:
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             job_data = job_manager.submit_completed(
-                "analyze_portrait", dedupe_key, _attach_deep_status(cached, deep_status)
+                "analyze_portrait",
+                dedupe_key,
+                _attach_deep_status(cached, deep_status),
+                owner_user_id=owner_uid,
             )
             return JSONResponse(status_code=200, content=job_data)
 
@@ -528,14 +681,30 @@ def submit_analyze_portrait_job(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid image format: {exc}") from exc
 
+        def _run_job(cb: ProgressCallback) -> Dict[str, Any]:
+            if cache_prefix:
+                res_payload = _run_portrait_analysis_pipeline(
+                    raw_bytes,
+                    photo_hash,
+                    progress_cb=cb,
+                    deep_strength=run_strength,
+                    cache_prefix=cache_prefix,
+                )
+            else:
+                res_payload = _run_portrait_analysis_pipeline(
+                    raw_bytes,
+                    photo_hash,
+                    progress_cb=cb,
+                    deep_strength=run_strength,
+                )
+            return _attach_deep_status(res_payload, deep_status)
+
         job_data, is_new = job_manager.submit(
             kind="analyze_portrait",
             dedupe_key=dedupe_key,
-            fn=lambda cb: _attach_deep_status(
-                _run_portrait_analysis_pipeline(raw_bytes, photo_hash, progress_cb=cb, deep_strength=run_strength),
-                deep_status,
-            ),
+            fn=_run_job,
             reserved_bytes=res.reserved_bytes,
+            owner_user_id=owner_uid,
         )
         if is_new:
             res.transfer_out()
@@ -543,8 +712,8 @@ def submit_analyze_portrait_job(
 
 
 @app.get("/api/jobs/{job_id}")
-async def get_job_status(job_id: str) -> Dict[str, Any]:
-    job_data = job_manager.get(job_id)
+async def get_job_status(job_id: str, request: Request) -> Dict[str, Any]:
+    job_data = job_manager.get(job_id, owner_user_id=_owner_user_id(request))
     if job_data is None:
         raise HTTPException(status_code=404, detail=f"Job not found or expired: {job_id}")
     return job_data
@@ -554,8 +723,18 @@ async def get_job_status(job_id: str) -> Dict[str, Any]:
 # 3. POST /api/matting
 # ---------------------------------------------------------------------------
 @app.post("/api/matting")
-def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
+def matting_endpoint(
+    request: Request,
+    image: UploadFile = File(...),
+    task_id: Optional[str] = Form(default=None),
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    owner_uid = _owner_user_id(request)
+    task_row = None
+    if task_id and owner_uid:
+        task_row = accounts_repo.get_task_raw(owner_uid, task_id)
+        if task_row is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
         if not raw_bytes:
@@ -563,11 +742,12 @@ def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
 
         prefix = f"matting_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
         photo_hash = sha256_bytes(prefix, raw_bytes)
-        ns = f"matting_{photo_hash}"
-        cached = cache_store.get_json(ns)
-        if cached is not None:
-            cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
-            return cached
+        ns = f"{_cache_ns_prefix(request)}matting_{photo_hash}"
+        if task_row is None:
+            cached = cache_store.get_json(ns)
+            if cached is not None:
+                cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return cached
 
         with admission_controller.heavy_slot():
             try:
@@ -579,8 +759,21 @@ def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
             seg = segment_selfie_multiclass(work_rgb)
             alpha_u8, decontam_rgb = compute_portrait_matting(work_rgb, seg=seg)
 
-            alpha_url = cache_store.save_mask_png(ns, "alpha_matte", alpha_u8)
-            fg_url = cache_store.save_rgb_jpg(ns, "decontaminated_fg", decontam_rgb, quality=93)
+            if task_row is not None and owner_uid:
+                pid = task_row["project_id"]
+                tid = task_row["id"]
+                alpha_url = tenant_storage.save_ai_mask_png(owner_uid, pid, tid, "alpha_matte", alpha_u8)
+                fg_url = tenant_storage.save_ai_rgb_jpg(owner_uid, pid, tid, "decontaminated_fg", decontam_rgb, quality=93)
+                total_bytes = tenant_storage.measure_task_bytes(owner_uid, pid, tid)
+                accounts_repo.merge_task_ai_fields(
+                    owner_uid,
+                    tid,
+                    {"alphaMatteUrl": alpha_url, "decontaminatedFgUrl": fg_url},
+                    file_bytes=total_bytes,
+                )
+            else:
+                alpha_url = cache_store.save_mask_png(ns, "alpha_matte", alpha_u8)
+                fg_url = cache_store.save_rgb_jpg(ns, "decontaminated_fg", decontam_rgb, quality=93)
 
             payload = {
                 "photoHash": photo_hash,
@@ -588,7 +781,8 @@ def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
                 "decontaminatedFgUrl": fg_url,
                 "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-            cache_store.set_json(ns, payload)
+            if task_row is None:
+                cache_store.set_json(ns, payload)
             return payload
 
 
@@ -597,10 +791,18 @@ def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 @app.post("/api/inpaint")
 def inpaint_endpoint(
+    request: Request,
     image: UploadFile = File(...),
     mask: UploadFile = File(...),
+    task_id: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    owner_uid = _owner_user_id(request)
+    task_row = None
+    if task_id and owner_uid:
+        task_row = accounts_repo.get_task_raw(owner_uid, task_id)
+        if task_row is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
     with admission_controller.byte_reservation() as res:
         img_bytes = admission_controller.read_bounded_upload(image, res)
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
@@ -608,11 +810,12 @@ def inpaint_endpoint(
             raise HTTPException(status_code=400, detail="Both image and mask files are required")
 
         combo_hash = sha256_bytes(b"inpaint_v3_lama:", img_bytes, b"::mask::", mask_bytes)
-        ns = f"inpaint_{combo_hash}"
-        cached = cache_store.get_json(ns)
-        if cached is not None:
-            cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
-            return cached
+        ns = f"{_cache_ns_prefix(request)}inpaint_{combo_hash}"
+        if task_row is None:
+            cached = cache_store.get_json(ns)
+            if cached is not None:
+                cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return cached
 
         with admission_controller.heavy_slot():
             try:
@@ -629,14 +832,26 @@ def inpaint_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid mask image: {exc}") from exc
 
             repaired = run_seamless_inpaint(work_rgb, mask_f)
-            res_url = cache_store.save_rgb_jpg(ns, "inpaint_result", repaired, quality=94)
+            if task_row is not None and owner_uid:
+                pid = task_row["project_id"]
+                tid = task_row["id"]
+                res_url = tenant_storage.save_ai_rgb_jpg(
+                    owner_uid, pid, tid, f"inpaint_{combo_hash[:12]}", repaired, quality=94
+                )
+                total_bytes = tenant_storage.measure_task_bytes(owner_uid, pid, tid)
+                accounts_repo.merge_task_ai_fields(
+                    owner_uid, tid, {"inpaintResultUrl": res_url}, file_bytes=total_bytes
+                )
+            else:
+                res_url = cache_store.save_rgb_jpg(ns, "inpaint_result", repaired, quality=94)
 
             payload = {
                 "photoHash": combo_hash,
                 "resultUrl": res_url,
                 "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
             }
-            cache_store.set_json(ns, payload)
+            if task_row is None:
+                cache_store.set_json(ns, payload)
             return payload
 
 
@@ -644,7 +859,7 @@ def inpaint_endpoint(
 # 5. POST /api/auto-color
 # ---------------------------------------------------------------------------
 @app.post("/api/auto-color")
-def auto_color_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
+def auto_color_endpoint(request: Request, image: UploadFile = File(...)) -> Dict[str, Any]:
     t0 = time.perf_counter()
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
@@ -652,7 +867,7 @@ def auto_color_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail="Empty image upload")
 
         photo_hash = sha256_bytes(b"autocolor_v2:", raw_bytes)
-        ns = f"autocolor_{photo_hash}"
+        ns = f"{_cache_ns_prefix(request)}autocolor_{photo_hash}"
         cached = cache_store.get_json(ns)
         if cached is not None:
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)

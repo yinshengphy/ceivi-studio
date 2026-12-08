@@ -1,13 +1,22 @@
 import { produce } from 'immer';
 import { create } from 'zustand';
+import {
+  accountClient,
+  fetchAuthorizedBlob,
+  type ProjectItem,
+  type TaskDetail,
+  type TaskSummary,
+} from '../api/accountClient';
 import { aiClient, analysisToAssets, isAbortError } from '../api/aiClient';
 import {
   DEFAULT_TAB,
   isAtRoot,
   resolveBack,
+  type AppRoute,
   type EditorTab,
   type SheetId,
 } from '../app/backNav';
+import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
   applyBeautyTool,
   type BeautyTool,
@@ -104,18 +113,30 @@ export interface ActivePhotoSession {
   mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
   mattingError?: string;
   deepRetouchApplied: boolean;
+  /** Set when opened from a server-persisted project task. */
+  serverTaskId?: string;
+  serverProjectId?: string;
+  serverOriginalUrl?: string;
 }
 
 export type AiTaskKind = null | 'autoColor' | 'inpaint' | 'matting' | 'deepRetouch';
 
 interface EditorStoreState {
   // Navigation & sheets
-  route: 'home' | 'editor';
+  route: AppRoute;
   activeTab: EditorTab;
   sheets: SheetId[];
   photoActionTargetId: string | null;
 
-  // Library ("最近编辑")
+  // Server-backed projects & multi-image tasks
+  projects: ProjectItem[];
+  projectsLoaded: boolean;
+  projectsLoading: boolean;
+  activeProjectId: string | null;
+  projectTasks: TaskSummary[];
+  tasksLoading: boolean;
+
+  // Library ("最近编辑" — retained for authMode=off/local tests)
   library: LibraryEntry[];
   libraryLoaded: boolean;
   importing: boolean;
@@ -152,7 +173,26 @@ interface EditorStoreState {
   closeSheet: (sheet?: SheetId) => void;
   setActiveTab: (tab: EditorTab) => void;
   goHome: () => void;
+  goProjectsHome: () => void;
+  openSettings: () => void;
   handleBack: () => boolean;
+  resetAccountWorkspace: () => void;
+
+  // Actions: Server-backed projects & tasks
+  loadProjects: () => Promise<void>;
+  createProject: (name: string, description?: string) => Promise<ProjectItem | null>;
+  renameProject: (id: string, name: string, description?: string) => Promise<boolean>;
+  deleteProject: (id: string) => Promise<boolean>;
+  openProject: (id: string) => Promise<void>;
+  refreshProjectTasks: (projectId?: string) => Promise<void>;
+  importProjectPhotos: (
+    projectId: string,
+    picked: PickedImage[],
+    opts?: { deepRetouch?: boolean; deepStrength?: number }
+  ) => Promise<void>;
+  openTask: (taskId: string) => Promise<void>;
+  deleteTask: (taskId: string) => Promise<void>;
+  requeueTask: (taskId: string, opts?: { deepRetouch?: boolean; deepStrength?: number }) => Promise<void>;
 
   // Actions: Library & photo lifecycle
   loadLibrary: () => Promise<void>;
@@ -257,8 +297,67 @@ function revokeUrlSafe(url: string | null | undefined): void {
   }
 }
 
-function syncBackIntercept(state: { route: 'home' | 'editor'; sheets: SheetId[]; activeTab: EditorTab }): void {
+function syncBackIntercept(state: { route: AppRoute; sheets: SheetId[]; activeTab: EditorTab }): void {
   platform.setBackInterceptEnabled(!isAtRoot(state));
+}
+
+function hydrateAiAssetsFromTask(task: TaskDetail): {
+  aiAssets: PhotoAiAssets;
+  mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
+  deepRetouchApplied: boolean;
+} {
+  const base = createDefaultAiAssets();
+  const raw = task.aiAssets || {};
+  const hasMatting = Boolean(raw.alphaMatteUrl && raw.decontaminatedFgUrl);
+  if (task.status === 'completed' && (raw.status === 'ready' || raw.blemishDelta || raw.neutralGrayDelta)) {
+    return {
+      aiAssets: {
+        ...base,
+        ...raw,
+        status: 'ready',
+        progressPct: 100,
+        faces: raw.faces ?? [],
+        masks: raw.masks ?? {},
+      },
+      mattingStatus: hasMatting ? 'ready' : 'idle',
+      deepRetouchApplied: Boolean(task.deepRetouchApplied),
+    };
+  }
+  if (task.status === 'failed') {
+    return {
+      aiAssets: {
+        ...base,
+        ...raw,
+        status: 'error',
+        errorMessage: task.errorMessage || '人像分析失败',
+        faces: raw.faces ?? [],
+        masks: raw.masks ?? {},
+      },
+      mattingStatus: hasMatting ? 'ready' : 'idle',
+      deepRetouchApplied: Boolean(task.deepRetouchApplied),
+    };
+  }
+  if (task.status === 'queued' || task.status === 'running') {
+    return {
+      aiAssets: {
+        ...base,
+        ...raw,
+        status: 'analyzing',
+        progressPct: task.progress || 5,
+        progressStage: task.stage,
+        progressLabel: task.stageLabel || '排队等待 AI 分析…',
+        faces: raw.faces ?? [],
+        masks: raw.masks ?? {},
+      },
+      mattingStatus: hasMatting ? 'ready' : 'idle',
+      deepRetouchApplied: Boolean(task.deepRetouchApplied),
+    };
+  }
+  return {
+    aiAssets: base,
+    mattingStatus: hasMatting ? 'ready' : 'idle',
+    deepRetouchApplied: Boolean(task.deepRetouchApplied),
+  };
 }
 
 async function getAnalysisBlob(photoId: string): Promise<Blob> {
@@ -314,6 +413,15 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       const photo = st.activePhoto;
       if (!photo) return;
       const now = Date.now();
+      if (photo.serverTaskId) {
+        void accountClient
+          .updateTask(photo.serverTaskId, { recipe: st.history.present })
+          .catch((err) => console.warn('[store] persist task recipe failed', err));
+        set((s) => ({
+          activePhoto: s.activePhoto && s.activePhoto.id === photo.id ? { ...s.activePhoto, updatedAt: now } : s.activePhoto,
+        }));
+        return;
+      }
       const record: PhotoRecord = {
         id: photo.id,
         name: photo.name,
@@ -336,11 +444,93 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     }, 320);
   };
 
+  const pollServerTaskUntilDone = async (taskId: string, signal: AbortSignal, wantDeep: boolean) => {
+    const started = Date.now();
+    const maxWait = 240_000;
+    while (!signal.aborted && Date.now() - started < maxWait) {
+      try {
+        const detail = await accountClient.getTask(taskId);
+        if (signal.aborted || get().activePhoto?.serverTaskId !== taskId) return;
+        const hydrated = hydrateAiAssetsFromTask(detail);
+        set((s) => {
+          if (!s.activePhoto || s.activePhoto.serverTaskId !== taskId) return s;
+          return {
+            activePhoto: {
+              ...s.activePhoto,
+              deepRetouchApplied: hydrated.deepRetouchApplied,
+              mattingStatus:
+                s.activePhoto.mattingStatus === 'ready' ? 'ready' : hydrated.mattingStatus,
+              aiAssets: {
+                ...hydrated.aiAssets,
+                alphaMatteUrl: s.activePhoto.aiAssets.alphaMatteUrl ?? hydrated.aiAssets.alphaMatteUrl,
+                decontaminatedFgUrl:
+                  s.activePhoto.aiAssets.decontaminatedFgUrl ?? hydrated.aiAssets.decontaminatedFgUrl,
+              },
+            },
+            projectTasks: s.projectTasks.map((t) =>
+              t.id === taskId
+                ? {
+                    ...t,
+                    status: detail.status,
+                    stage: detail.stage,
+                    stageLabel: detail.stageLabel,
+                    progress: detail.progress,
+                    deepRetouchApplied: detail.deepRetouchApplied,
+                    errorMessage: detail.errorMessage,
+                  }
+                : t
+            ),
+            ...(detail.status === 'completed' || detail.status === 'failed'
+              ? { aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading }
+              : {}),
+          };
+        });
+        if (detail.status === 'completed') {
+          const dr = detail.aiAssets?.deepRetouch;
+          if (wantDeep && dr && dr.applied === false && dr.reason) {
+            const reasonMap: Record<string, string> = {
+              no_faces: '未检测到人脸，已保留标准祛瑕',
+              face_too_small: '画面中人脸尺寸过小，已保留标准祛瑕',
+              no_aligned_faces: '人脸角度或清晰度不足，已保留标准祛瑕',
+              zero_strength: '祛瑕强度为 0',
+            };
+            const friendly = reasonMap[dr.reason] ?? dr.reason;
+            get().addToast('warning', `深度祛瑕未生效：${friendly}`);
+          }
+          return;
+        }
+        if (detail.status === 'failed') {
+          return;
+        }
+      } catch {
+        if (signal.aborted) return;
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 1200);
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+    }
+  };
+
   return {
     route: 'home',
     activeTab: DEFAULT_TAB,
     sheets: [],
     photoActionTargetId: null,
+
+    projects: [],
+    projectsLoaded: false,
+    projectsLoading: false,
+    activeProjectId: null,
+    projectTasks: [],
+    tasksLoading: false,
 
     library: [],
     libraryLoaded: false,
@@ -383,9 +573,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         if (s.sheets.length === 0) return s;
         const sheets = sheet ? s.sheets.filter((id) => id !== sheet) : s.sheets.slice(0, -1);
         syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
+        const keepTarget =
+          sheets.includes('photoActions') ||
+          sheets.includes('projectActions') ||
+          sheets.includes('taskActions');
         return {
           sheets,
-          photoActionTargetId: sheets.includes('photoActions') ? s.photoActionTargetId : null,
+          photoActionTargetId: keepTarget ? s.photoActionTargetId : null,
         };
       });
     },
@@ -417,47 +611,115 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         saveTimer = null;
       }
       const cur = get().activePhoto;
+      const presentRecipe = get().history.present;
       if (cur) {
-        // Flush final recipe synchronously before leaving editor
-        const record: PhotoRecord = {
-          id: cur.id,
-          name: cur.name,
-          width: cur.width,
-          height: cur.height,
-          proxyWidth: cur.proxyWidth,
-          proxyHeight: cur.proxyHeight,
-          mimeType: cur.mimeType,
-          createdAt: cur.createdAt,
-          updatedAt: Date.now(),
-          recipe: get().history.present,
-        };
-        void photoStore.put(record).catch(() => {});
+        if (cur.serverTaskId) {
+          void accountClient.updateTask(cur.serverTaskId, { recipe: presentRecipe }).catch(() => {});
+        } else {
+          // Flush final recipe synchronously before leaving editor
+          const record: PhotoRecord = {
+            id: cur.id,
+            name: cur.name,
+            width: cur.width,
+            height: cur.height,
+            proxyWidth: cur.proxyWidth,
+            proxyHeight: cur.proxyHeight,
+            mimeType: cur.mimeType,
+            createdAt: cur.createdAt,
+            updatedAt: Date.now(),
+            recipe: presentRecipe,
+          };
+          void photoStore.put(record).catch(() => {});
+        }
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
       }
       activeProxyBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
+      const targetProjectId = cur?.serverProjectId ?? null;
+      const nextRoute: AppRoute = targetProjectId ? 'project' : 'home';
       set((s) => {
-        const next = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        const next = { route: nextRoute, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
         syncBackIntercept(next);
         return {
           ...next,
+          activeProjectId: targetProjectId ?? (nextRoute === 'home' ? null : s.activeProjectId),
           activePhoto: null,
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
           aiTaskLoading: null,
           eraseHasStrokes: false,
-          library: cur
-            ? s.library
-                .map((entry) =>
-                  entry.record.id === cur.id
-                    ? { ...entry, record: { ...entry.record, recipe: s.history.present, updatedAt: Date.now() } }
-                    : entry
-                )
-                .sort((a, b) => b.record.updatedAt - a.record.updatedAt)
-            : s.library,
+          library:
+            cur && !cur.serverTaskId
+              ? s.library
+                  .map((entry) =>
+                    entry.record.id === cur.id
+                      ? { ...entry, record: { ...entry.record, recipe: s.history.present, updatedAt: Date.now() } }
+                      : entry
+                  )
+                  .sort((a, b) => b.record.updatedAt - a.record.updatedAt)
+              : s.library,
+        };
+      });
+      if (targetProjectId) {
+        void get().refreshProjectTasks(targetProjectId);
+      }
+    },
+
+    goProjectsHome() {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const cur = get().activePhoto;
+      if (cur) {
+        if (cur.serverTaskId) {
+          void accountClient.updateTask(cur.serverTaskId, { recipe: get().history.present }).catch(() => {});
+        }
+        revokeUrlSafe(cur.proxyUrl);
+        revokeUrlSafe(cur.thumbUrl);
+      }
+      activeProxyBlob = null;
+      activeAnalysisBlobCache = null;
+      sharedPresetThumbRenderer.cancel();
+      set(() => {
+        const next = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        syncBackIntercept(next);
+        return {
+          ...next,
+          activeProjectId: null,
+          projectTasks: [],
+          activePhoto: null,
+          comparingOriginal: false,
+          zoom: 1,
+          pan: { x: 0, y: 0 },
+          aiTaskLoading: null,
+          eraseHasStrokes: false,
+          photoActionTargetId: null,
+        };
+      });
+      if (useAuthStore.getState().authMode === 'account' && useAuthStore.getState().status === 'authenticated') {
+        void get().loadProjects();
+      }
+    },
+
+    openSettings() {
+      const cur = get().activePhoto;
+      if (cur?.serverTaskId) {
+        void accountClient.updateTask(cur.serverTaskId, { recipe: get().history.present }).catch(() => {});
+      }
+      set(() => {
+        const next = { route: 'settings' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        syncBackIntercept(next);
+        return {
+          ...next,
+          photoActionTargetId: null,
         };
       });
     },
@@ -474,10 +736,414 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return true;
       }
       if (action === 'goHome') {
-        get().goHome();
+        if (s.route === 'editor') {
+          get().goHome();
+        } else {
+          get().goProjectsHome();
+        }
         return true;
       }
       return false;
+    },
+
+    resetAccountWorkspace() {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const cur = get().activePhoto;
+      if (cur) {
+        revokeUrlSafe(cur.proxyUrl);
+        revokeUrlSafe(cur.thumbUrl);
+      }
+      activeProxyBlob = null;
+      activeAnalysisBlobCache = null;
+      sharedPresetThumbRenderer.cancel();
+      const nav = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+      syncBackIntercept(nav);
+      set({
+        ...nav,
+        photoActionTargetId: null,
+        projects: [],
+        projectsLoaded: false,
+        projectsLoading: false,
+        activeProjectId: null,
+        projectTasks: [],
+        tasksLoading: false,
+        activePhoto: null,
+        history: createHistory(createDefaultRecipe()),
+        comparingOriginal: false,
+        zoom: 1,
+        pan: { x: 0, y: 0 },
+        aiTaskLoading: null,
+        eraseHasStrokes: false,
+      });
+    },
+
+    // -----------------------------------------------------------------------
+    // Server-backed Projects & Multi-Image Tasks
+    // -----------------------------------------------------------------------
+
+    async loadProjects() {
+      set({ projectsLoading: true });
+      try {
+        const projects = await accountClient.listProjects();
+        set({ projects, projectsLoaded: true, projectsLoading: false });
+      } catch (err) {
+        set({ projectsLoaded: true, projectsLoading: false });
+        const msg = err instanceof Error ? err.message : '加载项目列表失败';
+        if (!msg.includes('401')) {
+          get().addToast('error', msg);
+        }
+      }
+    },
+
+    async createProject(name, description = '') {
+      const trimmed = name.trim();
+      if (!trimmed) {
+        get().addToast('warning', '请输入项目名称');
+        return null;
+      }
+      try {
+        const created = await accountClient.createProject(trimmed, description.trim());
+        set((s) => ({
+          projects: [created, ...s.projects.filter((p) => p.id !== created.id)],
+          projectsLoaded: true,
+        }));
+        platform.haptic('success');
+        get().addToast('success', `已创建项目「${created.name}」`);
+        return created;
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '创建项目失败');
+        return null;
+      }
+    },
+
+    async renameProject(id, name, description) {
+      const trimmed = name.trim();
+      if (!trimmed) {
+        get().addToast('warning', '项目名称不能为空');
+        return false;
+      }
+      try {
+        const updated = await accountClient.updateProject(id, {
+          name: trimmed,
+          ...(description !== undefined ? { description: description.trim() } : {}),
+        });
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id === id ? updated : p)),
+        }));
+        get().addToast('success', '项目信息已更新');
+        return true;
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '更新项目失败');
+        return false;
+      }
+    },
+
+    async deleteProject(id) {
+      try {
+        await accountClient.deleteProject(id);
+        const wasActive = get().activeProjectId === id;
+        set((s) => ({
+          projects: s.projects.filter((p) => p.id !== id),
+          ...(wasActive ? { activeProjectId: null, projectTasks: [] } : {}),
+        }));
+        if (wasActive) {
+          get().goProjectsHome();
+        }
+        void useAuthStore.getState().refreshMe();
+        get().addToast('info', '已删除项目及其所有图片任务');
+        return true;
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '删除项目失败');
+        return false;
+      }
+    },
+
+    async openProject(id) {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const cur = get().activePhoto;
+      if (cur) {
+        revokeUrlSafe(cur.proxyUrl);
+        revokeUrlSafe(cur.thumbUrl);
+      }
+      activeProxyBlob = null;
+      activeAnalysisBlobCache = null;
+      set(() => {
+        const nav = { route: 'project' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        syncBackIntercept(nav);
+        return {
+          ...nav,
+          activeProjectId: id,
+          activePhoto: null,
+          projectTasks: [],
+          tasksLoading: true,
+          photoActionTargetId: null,
+        };
+      });
+      await get().refreshProjectTasks(id);
+    },
+
+    async refreshProjectTasks(projectId) {
+      const pid = projectId ?? get().activeProjectId;
+      if (!pid) return;
+      try {
+        const tasks = await accountClient.listProjectTasks(pid);
+        set((s) => {
+          const completedCount = tasks.filter((t) => t.status === 'completed').length;
+          const pendingCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+          const failedCount = tasks.filter((t) => t.status === 'failed').length;
+          const coverThumbUrl = tasks.length > 0 ? tasks[0].thumbUrl : null;
+          return {
+            ...(s.activeProjectId === pid ? { projectTasks: tasks, tasksLoading: false } : {}),
+            projects: s.projects.map((p) =>
+              p.id === pid
+                ? {
+                    ...p,
+                    taskCount: tasks.length,
+                    completedCount,
+                    pendingCount,
+                    failedCount,
+                    coverThumbUrl,
+                  }
+                : p
+            ),
+          };
+        });
+      } catch (err) {
+        if (get().activeProjectId === pid) {
+          set({ tasksLoading: false });
+        }
+        const msg = err instanceof Error ? err.message : '加载任务列表失败';
+        if (!msg.includes('401')) {
+          get().addToast('error', msg);
+        }
+      }
+    },
+
+    async importProjectPhotos(projectId, picked, opts = {}) {
+      if (!picked.length) return;
+      set({ importing: true });
+      const BATCH_MAX_FILES = 5;
+      const BATCH_MAX_BYTES = 35 * 1024 * 1024;
+      const batches: Array<Array<{ blob: Blob; name: string }>> = [];
+      let currentBatch: Array<{ blob: Blob; name: string }> = [];
+      let currentBytes = 0;
+
+      for (const item of picked) {
+        const size = item.blob.size || 0;
+        if (
+          currentBatch.length > 0 &&
+          (currentBatch.length >= BATCH_MAX_FILES || currentBytes + size > BATCH_MAX_BYTES)
+        ) {
+          batches.push(currentBatch);
+          currentBatch = [];
+          currentBytes = 0;
+        }
+        currentBatch.push({ blob: item.blob, name: item.name || 'photo.jpg' });
+        currentBytes += size;
+      }
+      if (currentBatch.length > 0) batches.push(currentBatch);
+
+      let createdCount = 0;
+      const errors: Array<{ name: string; error: string }> = [];
+
+      try {
+        for (const batch of batches) {
+          try {
+            const res = await accountClient.uploadProjectTasks(projectId, batch, opts);
+            createdCount += res.tasks.length;
+            if (res.errors.length > 0) {
+              errors.push(...res.errors);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '上传失败';
+            errors.push({ name: batch.map((b) => b.name).join(', '), error: msg });
+          }
+        }
+      } finally {
+        set({ importing: false });
+      }
+
+      if (createdCount > 0) {
+        platform.haptic('success');
+        get().addToast(
+          'success',
+          `已导入 ${createdCount} 张照片，正在自动排队分析`,
+          3200
+        );
+        await get().refreshProjectTasks(projectId);
+        void useAuthStore.getState().refreshMe();
+      }
+      if (errors.length > 0) {
+        const firstErr = errors[0];
+        get().addToast(
+          'error',
+          errors.length === 1
+            ? `${firstErr.name}：${firstErr.error}`
+            : `有 ${errors.length} 张照片导入失败（${firstErr.error}）`,
+          4200
+        );
+      }
+    },
+
+    async openTask(taskId) {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+
+      try {
+        const detail = await accountClient.getTask(taskId);
+        const [proxyBlob, thumbBlob] = await Promise.all([
+          fetchAuthorizedBlob(detail.proxyUrl),
+          fetchAuthorizedBlob(detail.thumbUrl).catch(() => null),
+        ]);
+
+        const prev = get().activePhoto;
+        if (prev) {
+          revokeUrlSafe(prev.proxyUrl);
+          revokeUrlSafe(prev.thumbUrl);
+        }
+
+        activeProxyBlob = proxyBlob;
+        activeAnalysisBlobCache = null;
+
+        const proxyUrl = URL.createObjectURL(proxyBlob);
+        const thumbUrl = URL.createObjectURL(thumbBlob ?? proxyBlob);
+        const recipe = normalizeRecipe(detail.recipe);
+        const hydrated = hydrateAiAssetsFromTask(detail);
+
+        const createdTs = detail.createdAt ? Date.parse(detail.createdAt) || Date.now() : Date.now();
+        const updatedTs = detail.updatedAt ? Date.parse(detail.updatedAt) || Date.now() : Date.now();
+
+        const session: ActivePhotoSession = {
+          id: detail.id,
+          name: detail.name,
+          width: detail.width || detail.proxyWidth || 1,
+          height: detail.height || detail.proxyHeight || 1,
+          proxyWidth: detail.proxyWidth || detail.width || 1,
+          proxyHeight: detail.proxyHeight || detail.height || 1,
+          mimeType: detail.mimeType || 'image/jpeg',
+          proxyUrl,
+          thumbUrl,
+          createdAt: createdTs,
+          updatedAt: updatedTs,
+          stats: null,
+          aiAssets: hydrated.aiAssets,
+          mattingStatus: hydrated.mattingStatus,
+          deepRetouchApplied: hydrated.deepRetouchApplied,
+          serverTaskId: detail.id,
+          serverProjectId: detail.projectId,
+          serverOriginalUrl: detail.originalUrl,
+        };
+
+        set(() => {
+          const nav = { route: 'editor' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+          syncBackIntercept(nav);
+          return {
+            ...nav,
+            activeProjectId: detail.projectId,
+            activePhoto: session,
+            history: createHistory(recipe),
+            comparingOriginal: false,
+            zoom: 1,
+            pan: { x: 0, y: 0 },
+            eraseMode: 'paint',
+            eraseHasStrokes: false,
+            aiTaskLoading: null,
+            photoActionTargetId: null,
+          };
+        });
+
+        // Compute image stats from thumbnail for adaptive presets
+        void (async () => {
+          try {
+            const imgData = await blobToImageData(thumbBlob ?? proxyBlob);
+            const stats = computeImageStats(imgData);
+            if (stats && get().activePhoto?.id === detail.id) {
+              set((s) =>
+                s.activePhoto && s.activePhoto.id === detail.id
+                  ? { activePhoto: { ...s.activePhoto, stats } }
+                  : s
+              );
+            }
+          } catch {
+            /* non-fatal */
+          }
+        })();
+
+        // Poll server worker automatically if the task is still queued/running
+        if (detail.status === 'queued' || detail.status === 'running') {
+          const ctrl = new AbortController();
+          portraitAbort = ctrl;
+          void pollServerTaskUntilDone(detail.id, ctrl.signal, detail.deepRetouchRequested);
+        } else if (detail.status === 'idle') {
+          const wantDeep = Boolean(recipe.ai?.deepRetouch) && get().serverFeatures.deepRetouch;
+          void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+        }
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '打开图片任务失败');
+      }
+    },
+
+    async deleteTask(taskId) {
+      try {
+        await accountClient.deleteTask(taskId);
+        sharedPresetThumbRenderer.clearPhoto(taskId);
+        const curProjectId = get().activeProjectId;
+        set((s) => ({
+          projectTasks: s.projectTasks.filter((t) => t.id !== taskId),
+        }));
+        if (get().activePhoto?.serverTaskId === taskId) {
+          get().goHome();
+        } else if (curProjectId) {
+          void get().refreshProjectTasks(curProjectId);
+        }
+        void useAuthStore.getState().refreshMe();
+        get().addToast('info', '已删除图片任务');
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '删除任务失败');
+      }
+    },
+
+    async requeueTask(taskId, opts = {}) {
+      try {
+        const updated = await accountClient.requeueTaskAnalysis(taskId, opts);
+        set((s) => ({
+          projectTasks: s.projectTasks.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  status: updated.status,
+                  stage: updated.stage,
+                  stageLabel: updated.stageLabel,
+                  progress: updated.progress,
+                  errorMessage: updated.errorMessage,
+                }
+              : t
+          ),
+        }));
+        get().addToast('info', '已重新加入 AI 分析队列');
+      } catch (err) {
+        get().addToast('error', err instanceof Error ? err.message : '重新分析失败');
+      }
     },
 
     // -----------------------------------------------------------------------
@@ -917,7 +1583,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
       try {
         const blob = await getAnalysisBlob(photo.id);
-        const res = await aiClient.runMatting(blob, ctrl.signal);
+        const res = await aiClient.runMatting(blob, ctrl.signal, photo.serverTaskId);
         if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
         set((s) => {
           if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
@@ -1063,7 +1729,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           ? await urlToBlob(prevResultUrl).catch(() => getAnalysisBlob(photo.id))
           : await getAnalysisBlob(photo.id);
 
-        const res = await aiClient.runInpaint(srcBlob, maskBlob);
+        const res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, photo.serverTaskId);
         if (get().activePhoto?.id !== photo.id) return false;
 
         const mergedMask = await mergeCumulativeMask(prevMaskUrl, maskDataUrl);
@@ -1148,6 +1814,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       );
 
       try {
+        if (photo.serverTaskId) {
+          await accountClient.requeueTaskAnalysis(photo.serverTaskId, { deepRetouch: wantDeep });
+          if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+          await pollServerTaskUntilDone(photo.serverTaskId, ctrl.signal, wantDeep);
+          return;
+        }
         const blob = await getAnalysisBlob(photo.id);
         const res = await aiClient.analyzePortrait(blob, {
           deepRetouch: wantDeep,
@@ -1260,6 +1932,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async getActiveOriginalBlob() {
       const photo = get().activePhoto;
       if (!photo) return null;
+      if (photo.serverOriginalUrl) {
+        try {
+          return await fetchAuthorizedBlob(photo.serverOriginalUrl);
+        } catch {
+          return activeProxyBlob;
+        }
+      }
       return (await photoStore.getBlob(photo.id, 'original')) ?? activeProxyBlob;
     },
 
@@ -1281,6 +1960,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
     },
   };
+});
+
+registerAccountResetHook(() => {
+  useEditorStore.getState().resetAccountWorkspace();
 });
 
 /** Helper for test resets between runs. */

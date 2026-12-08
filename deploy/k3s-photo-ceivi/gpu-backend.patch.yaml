@@ -29,6 +29,32 @@ spec:
               value: HEURISTIC
             - name: CEIVI_VERIFY_CUDA_STARTUP
               value: "1"
+            - name: CEIVI_AUTH_MODE
+              value: account
+            - name: CEIVI_DATA_DIR
+              value: /app/backend/data
+            - name: CEIVI_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ceivi-account-secret
+                  key: CEIVI_DATABASE_URL
+            - name: CEIVI_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ceivi-account-secret
+                  key: CEIVI_SESSION_SECRET
+            - name: CEIVI_ADMIN_INIT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ceivi-account-secret
+                  key: CEIVI_ADMIN_INIT_PASSWORD
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
           resources:
             limits:
               nvidia.com/gpu: "1"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ceivi-data-pvc

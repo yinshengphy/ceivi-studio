@@ -164,7 +164,7 @@ jobs:
               "https://photo.ceivi.com/api/health?verify=$GITHUB_RUN_ID-$SECONDS" -o health.json \
               && jq -e --arg revision "$backend" \
                 '.revision == $revision and .status == "ok" and .device == "cuda" and .cuda_ready == true
-                 and .authMode == "off" and .missing_required_models == []' health.json >/dev/null; then
+                 and (.authMode == "off" or .authMode == "account") and .missing_required_models == []' health.json >/dev/null; then
               echo "Production is serving $GITHUB_SHA"
               exit 0
             fi

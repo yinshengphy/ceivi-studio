@@ -9,6 +9,7 @@ import {
   type PortraitJobResponse,
 } from '../types/recipe';
 import { apiUrl, resolveAssetUrl } from './config';
+import { getAuthHeaders } from './accountClient';
 
 export class AiClientError extends Error {
   status: number;
@@ -76,7 +77,16 @@ async function fetchWithTimeout(
     else outer.addEventListener('abort', onOuterAbort, { once: true });
   }
   try {
-    return await fetch(apiUrl(path), { ...init, signal: controller.signal });
+    const headers = new Headers(init.headers);
+    for (const [k, v] of Object.entries(getAuthHeaders())) {
+      if (!headers.has(k)) headers.set(k, v);
+    }
+    return await fetch(apiUrl(path), {
+      ...init,
+      headers,
+      credentials: 'include',
+      signal: controller.signal,
+    });
   } catch (err) {
     if (outer?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (isAbort(err)) {
@@ -203,9 +213,10 @@ export const aiClient = {
     return job.result as AnalyzeResult;
   },
 
-  async runMatting(image: Blob, signal?: AbortSignal): Promise<MattingResponse> {
+  async runMatting(image: Blob, signal?: AbortSignal, taskId?: string): Promise<MattingResponse> {
     const fd = new FormData();
     fd.append('image', image, 'portrait.jpg');
+    if (taskId) fd.append('task_id', taskId);
     const res = await postForm<MattingResponse>(API_ENDPOINTS.MATTING, fd, 120_000, signal);
     return {
       ...res,
@@ -214,10 +225,11 @@ export const aiClient = {
     };
   },
 
-  async runInpaint(image: Blob, mask: Blob, signal?: AbortSignal): Promise<InpaintResponse> {
+  async runInpaint(image: Blob, mask: Blob, signal?: AbortSignal, taskId?: string): Promise<InpaintResponse> {
     const fd = new FormData();
     fd.append('image', image, 'source.jpg');
     fd.append('mask', mask, 'mask.png');
+    if (taskId) fd.append('task_id', taskId);
     const res = await postForm<InpaintResponse>(API_ENDPOINTS.INPAINT, fd, 120_000, signal);
     return { ...res, resultUrl: resolveAssetUrl(res.resultUrl) ?? '' };
   },

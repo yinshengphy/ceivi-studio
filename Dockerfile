@@ -42,6 +42,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CEIVI_MAX_INFLIGHT_UPLOAD_BYTES=67108864 \
     CEIVI_WEIGHTS_DIR=/app/backend/weights \
     CEIVI_CACHE_DIR=/app/backend/cache \
+    CEIVI_DATA_DIR=/app/backend/data \
     CEIVI_CORS_LOCAL_PORTS=1 \
     NVIDIA_VISIBLE_DEVICES=none
 
@@ -62,13 +63,14 @@ RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 
 # Keep fixed-cost filesystem setup independent of each source change.
 RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
-    && install -d -o 10001 -g 10001 /app/backend/weights /app/backend/cache
+    && install -d -o 10001 -g 10001 /app/backend/weights /app/backend/cache /app/backend/data
 
 FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
 USER root
-RUN rm -rf /app/backend/app /app/backend/core
+RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core
+COPY --chown=10001:10001 backend/migrations /app/backend/migrations
 COPY --chown=10001:10001 backend/weights_manifest.json /app/backend/weights_manifest.json
 COPY --chown=10001:10001 --chmod=755 backend/download_weights.py /app/backend/download_weights.py
 COPY --chown=10001:10001 --chmod=755 start.sh /app/start.sh

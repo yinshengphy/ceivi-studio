@@ -604,7 +604,13 @@ export interface RawDecodeResponse {
 export interface HealthResponse {
   status: 'ok' | 'degraded';
   version: string;
-  models: Record<string, boolean | string>;
+  revision?: string;
+  authMode?: 'off' | 'account' | 'cloudflare_access' | 'proxy_header' | 'invalid';
+  authConfigured?: boolean;
+  dbReady?: boolean;
+  device?: string;
+  cuda_ready?: boolean;
+  models?: Record<string, boolean | string>;
   matting_engine?: string;
   face_parsing_engine?: string;
   pose_engine?: string;

@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ceivi-studio
+spec:
+  template:
+    spec:
+      runtimeClassName: nvidia
+      containers:
+        - name: ceivi-studio
+          env:
+            - name: CEIVI_DEVICE
+              value: cuda
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: all
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            - name: CEIVI_MATTING_ENGINE
+              value: modnet
+            - name: CEIVI_VRAM_LIMIT_MB
+              value: "2400"
+            - name: CEIVI_MAX_CONCURRENT_HEAVY
+              value: "1"
+            - name: CEIVI_HEAVY_IDLE_SEC
+              value: "15"
+            - name: CEIVI_CUDNN_CONV_ALGO_SEARCH
+              value: HEURISTIC
+            - name: CEIVI_VERIFY_CUDA_STARTUP
+              value: "1"
+          resources:
+            limits:
+              nvidia.com/gpu: "1"

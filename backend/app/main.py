@@ -78,6 +78,11 @@ async def lifespan(_app: FastAPI):
         ",".join(CORS_ALLOW_ORIGINS) + (f" + {CORS_ALLOW_ORIGIN_REGEX}" if CORS_ALLOW_ORIGIN_REGEX else ""),
     )
     model_manager.warmup_resident_models()
+    _app.state.cuda_ready = False
+    if DEVICE_INFO.device == "cuda" and os.environ.get("CEIVI_VERIFY_CUDA_STARTUP") == "1":
+        model_manager.require_model("easyportrait_face_parsing")
+        model_manager.unload_model("easyportrait_face_parsing")
+        _app.state.cuda_ready = True
     yield
     logger.info("Shutting down Ceivi Studio jobs & models cleanly...")
     job_manager.shutdown()
@@ -218,6 +223,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "cacheStats": cache_store.stats(),
         # Hardware & strict no-fallback telemetry
         "device": DEVICE_INFO.device,
+        "cuda_ready": getattr(request.app.state, "cuda_ready", False),
         "gpu_name": DEVICE_INFO.gpu_name,
         "vram_limit_mb": DEVICE_INFO.vram_limit_mb,
         "cpu_ram_limit_mb": DEVICE_INFO.cpu_ram_limit_mb,

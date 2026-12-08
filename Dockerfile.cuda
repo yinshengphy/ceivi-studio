@@ -8,6 +8,8 @@
 # Build (demo-enabled):
 #   docker build -f Dockerfile.cuda --build-arg CEIVI_INCLUDE_DEMO_ASSETS=1 -t ceivi-studio:3.0.0-cuda-amd64 .
 
+ARG CEIVI_CUDA_BASE=python:3.12-slim-bookworm
+ARG CEIVI_CUDA_RUNTIME=cuda-runtime-base
 FROM --platform=linux/amd64 node:22-bookworm-slim AS frontend-builder
 ARG CEIVI_INCLUDE_DEMO_ASSETS=0
 WORKDIR /src/frontend
@@ -22,7 +24,9 @@ RUN if [ "${CEIVI_INCLUDE_DEMO_ASSETS}" != "1" ]; then \
       npx tsc --noEmit && npm run build; \
     fi
 
-FROM --platform=linux/amd64 python:3.12-slim-bookworm AS runtime
+FROM --platform=linux/amd64 ${CEIVI_CUDA_BASE} AS cuda-runtime-base
+USER root
+ARG CEIVI_CUDA_REUSE_SYSTEM=0
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -52,39 +56,44 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN if [ "$CEIVI_CUDA_REUSE_SYSTEM" != "1" ]; then \
+    apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libgl1 \
     libegl1 \
     libgles2 \
     libgomp1 \
     curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/*; fi
 
 WORKDIR /app
 
 COPY backend/requirements-cuda.txt /app/backend/requirements-cuda.txt
-RUN pip install --upgrade pip \
-    && pip install -r /app/backend/requirements-cuda.txt \
+RUN python3 -m pip uninstall -y onnxruntime \
+    && python3 -m pip install --retries 4 --timeout 45 -r /app/backend/requirements-cuda.txt \
     && python3 -c "import glob; dirs = sorted(set(glob.glob('/usr/local/lib/python3.12/site-packages/nvidia/*/lib'))); open('/etc/ld.so.conf.d/nvidia-pip.conf', 'w').write('\n'.join(dirs) + '\n')" \
     && ldconfig
 
-COPY backend/app /app/backend/app
-COPY backend/core /app/backend/core
-COPY backend/weights_manifest.json /app/backend/weights_manifest.json
-COPY backend/download_weights.py /app/backend/download_weights.py
-COPY start.sh /app/start.sh
-COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
+RUN (id -u ceivi >/dev/null 2>&1 || useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi) \
+    && install -d -o 10001 -g 10001 /app/backend/weights /app/backend/cache
 
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
-    && mkdir -p /app/backend/weights /app/backend/cache \
-    && chmod +x /app/start.sh /app/backend/download_weights.py \
-    && chown -R ceivi:ceivi /app
-
+FROM ${CEIVI_CUDA_RUNTIME} AS backend-runtime
+USER root
+RUN rm -rf /app/backend/app /app/backend/core
+COPY --chown=10001:10001 backend/app /app/backend/app
+COPY --chown=10001:10001 backend/core /app/backend/core
+COPY --chown=10001:10001 backend/weights_manifest.json /app/backend/weights_manifest.json
+COPY --chown=10001:10001 --chmod=755 backend/download_weights.py /app/backend/download_weights.py
+COPY --chown=10001:10001 --chmod=755 start.sh /app/start.sh
 USER ceivi
 EXPOSE 8000
+ARG CEIVI_SOURCE_REVISION=""
+ENV CEIVI_BUILD_REVISION=${CEIVI_SOURCE_REVISION}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
 
 CMD ["python3", "-m", "uvicorn", "app.main:app", "--app-dir", "/app/backend", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers", "--forwarded-allow-ips=*"]
+
+FROM backend-runtime AS runtime
+COPY --chown=10001:10001 --from=frontend-builder /src/frontend/dist /app/frontend/dist

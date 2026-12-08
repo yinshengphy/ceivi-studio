@@ -1,0 +1,14 @@
+spec:
+  template:
+    spec:
+      containers:
+        - name: nvidia-device-plugin-ctr
+          args: ["--config-file=/etc/nvidia-ceivi/config.yaml"]
+          volumeMounts:
+            - name: ceivi-nvidia-time-slicing
+              mountPath: /etc/nvidia-ceivi
+              readOnly: true
+      volumes:
+        - name: ceivi-nvidia-time-slicing
+          configMap:
+            name: ceivi-nvidia-time-slicing

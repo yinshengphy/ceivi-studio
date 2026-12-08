@@ -91,19 +91,27 @@ def probe(url, predicate, seconds=30):
     raise RuntimeError(f"Release verification failed at {url}")
 
 
-def healthy(data, revision=None):
-    return (isinstance(data, dict) and data.get("status") == "ok" and data.get("device") == "cpu"
+def backend_device():
+    spec = json.loads(kube("get", WORKLOAD, "-o", "json"))["spec"]["template"]["spec"]
+    return "cuda" if spec.get("runtimeClassName") == "nvidia" else "cpu"
+
+
+def healthy(data, revision=None, device="cpu"):
+    return (isinstance(data, dict) and data.get("status") == "ok" and data.get("device") == device
+            and (device != "cuda" or data.get("cuda_ready") is True)
             and data.get("authMode") == "off" and data.get("missing_required_models") == []
             and (revision is None or data.get("revision") == revision))
 
 
 def rollout(revision=None):
+    device = backend_device()
     kube("rollout", "status", WORKLOAD, "--timeout=120s", timeout=130)
     ip = kube("get", "svc/ceivi-studio", "-o", "jsonpath={.spec.clusterIP}").strip()
-    return probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision))
+    return probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision, device))
 
 
 def smoke_backend(image, revision):
+    device = backend_device()
     name = "ceivi-release-check"
     template = json.loads(kube("get", WORKLOAD, "-o", "json"))["spec"]["template"]["spec"]
     for item in template["containers"] + template["initContainers"]:
@@ -118,7 +126,7 @@ def smoke_backend(image, revision):
         kube("create", "-f", str(manifest))
         kube("wait", "--for=condition=Ready", f"pod/{name}", "--timeout=90s", timeout=100)
         ip = kube("get", f"pod/{name}", "-o", "jsonpath={.status.podIP}").strip()
-        probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision))
+        probe(f"http://{ip}:8000/api/health", lambda data: healthy(data, revision, device))
     finally:
         kube("delete", f"pod/{name}", "--ignore-not-found", "--wait=false")
         manifest.unlink(missing_ok=True)
@@ -189,14 +197,38 @@ def stage_web(revision, backend_revision, archive):
     return target, release
 
 
-def build_backend(revision):
+def image_cached(image):
+    return image in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", image).splitlines()
+
+
+def cuda_runtime_key(revision):
+    recipe = build("git", "show", f"{revision}:Dockerfile.cuda")
+    stage = recipe.split(" AS cuda-runtime-base", 1)[1].split("FROM ${CEIVI_CUDA_RUNTIME}", 1)[0]
+    requirements = build("git", "show", f"{revision}:backend/requirements-cuda.txt")
+    return hashlib.sha256((runtime_key(revision) + stage + requirements).encode()).hexdigest()
+
+
+def cuda_base_name(revision):
+    return f"localhost/ceivi-cuda-runtime:{cuda_runtime_key(revision)}"
+
+
+def build_backend(revision, device):
     image = f"{REGISTRY}/ceivi-backend:sha-{revision}"
     base = f"localhost/ceivi-runtime:{runtime_key(revision)}"
-    if base not in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", base).splitlines():
+    if not image_cached(base):
         build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker", "--pull=missing",
               "--target", "runtime-base", "--tag", base, ".", timeout=1500, capture=False)
+    dockerfile, base_arg = "Dockerfile", "CEIVI_RUNTIME_BASE"
+    if device == "cuda":
+        cuda_base = cuda_base_name(revision)
+        if not image_cached(cuda_base):
+            build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
+                  "--pull=never", "-f", "Dockerfile.cuda", "--target", "cuda-runtime-base",
+                  "--build-arg", f"CEIVI_CUDA_BASE={base}", "--build-arg", "CEIVI_CUDA_REUSE_SYSTEM=1",
+                  "--tag", cuda_base, ".", timeout=1800, capture=False)
+        dockerfile, base_arg, base = "Dockerfile.cuda", "CEIVI_CUDA_RUNTIME", cuda_base
     build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
-          "--pull=never", "--target", "backend-runtime", "--build-arg", f"CEIVI_RUNTIME_BASE={base}",
+          "--pull=never", "-f", dockerfile, "--target", "backend-runtime", "--build-arg", f"{base_arg}={base}",
           "--build-arg", f"CEIVI_SOURCE_REVISION={revision}",
           "--tag", image, ".", timeout=1500, capture=False)
     build("buildah", "push", "--format", "oci", "--tls-verify=false", image, f"docker://{image}",
@@ -264,7 +296,7 @@ def reconcile():
 
     paths = build("git", "diff", "--name-only", previous["revision"], commit).splitlines()
     frontend = any(path.startswith("frontend/") for path in paths)
-    backend = any(path.startswith("backend/") or path in {"Dockerfile", ".dockerignore", "start.sh"}
+    backend = any(path.startswith("backend/") or path in {"Dockerfile", "Dockerfile.cuda", ".dockerignore", "start.sh"}
                   for path in paths)
     if not frontend and not backend:
         release = {**previous, "revision": commit}
@@ -273,11 +305,14 @@ def reconcile():
         return
 
     print(f"Building {commit}: frontend={frontend} backend={backend}", flush=True)
+    device = backend_device()
     try:
         build("git", "checkout", "--detach", commit)
         archive = build_web() if frontend else None
-        image = build_backend(commit) if backend else None
-        if image is not None:
+        image = build_backend(commit, device) if backend else None
+        # The two GPU allocations are reserved by the live workloads. CUDA is checked
+        # by the new Pod's startup before it becomes ready; failed rollouts restore the prior image.
+        if image is not None and device == "cpu":
             smoke_backend(image, commit)
         try:
             head = latest(fetch=False)
@@ -297,7 +332,7 @@ def reconcile():
             rollout(commit)
         switch(target)
         probe(f"{ORIGIN}/release.json", lambda data: data == release)
-        probe(f"{ORIGIN}/api/health", lambda data: healthy(data, release["backendRevision"]))
+        probe(f"{ORIGIN}/api/health", lambda data: healthy(data, release["backendRevision"], device))
         write_json(APPLIED, release)
         PENDING.unlink()
     except (RuntimeError, ValueError, subprocess.SubprocessError):

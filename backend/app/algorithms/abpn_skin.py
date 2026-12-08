@@ -193,10 +193,13 @@ def run_abpn_local_blemish(
     faces: List[Dict[str, Any]],
     masks: Dict[str, np.ndarray],
     neutral_gray_u8: Optional[np.ndarray] = None,
+    guide_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Strictly run surgical neural acne/mole/blemish removal via ABPN local_detection + local_inpainting ONNX.
 
     If `faces` is empty, returns rgb.copy(). Never falls back to Lab DoG + OpenCV Telea.
+    `guide_mask` (optional, float [0,1] at rgb resolution, e.g. the RetouchFormer imperfection mask) is
+    max-merged with the ABPN detector mask (values >= 0.5 only) to drive the local inpainter.
     """
     if not faces:
         return rgb.copy()
@@ -253,6 +256,10 @@ def run_abpn_local_blemish(
                 hard_high = (mask_pred >= 0.50).astype(np.float32)
                 blemish_m = mask_pred * (1.0 - hard_high) + hard_high
                 blemish_m = blemish_m * hard_low
+                if guide_mask is not None and guide_mask.shape[:2] == (h, w):
+                    g_roi = np.clip(guide_mask[top:bottom, left:right].astype(np.float32), 0.0, 1.0)
+                    g_roi = (g_roi * (g_roi >= 0.5))[None, None, :, :]
+                    blemish_m = np.maximum(blemish_m, g_roi)
 
                 if float(blemish_m.max()) > 0.1:
                     mask_keep = 1.0 - blemish_m

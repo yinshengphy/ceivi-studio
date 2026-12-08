@@ -39,16 +39,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CEIVI_MAX_INFLIGHT_UPLOAD_BYTES=67108864 \
     CEIVI_WEIGHTS_DIR=/app/backend/weights \
     CEIVI_CACHE_DIR=/app/backend/cache \
+    CEIVI_CORS_LOCAL_PORTS=1 \
     NVIDIA_VISIBLE_DEVICES=none
 
-# Minimal native runtime libraries for OpenCV, MediaPipe (links libEGL/libGLESv2 even on CPU), and rawpy (libraw)
+# Minimal native runtime libraries for OpenCV and MediaPipe (links libEGL/libGLESv2 even on CPU)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libgl1 \
     libegl1 \
     libgles2 \
     libgomp1 \
-    libraw20 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

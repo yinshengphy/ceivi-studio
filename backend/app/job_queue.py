@@ -62,13 +62,23 @@ class JobRecord:
 class JobManager:
     def __init__(self, max_workers: Optional[int] = None, max_jobs: int = 64, ttl_sec: float = 600.0) -> None:
         # Single worker by default on CPU pods prevents concurrent ONNX RAM spikes / OOM
-        workers = max_workers or ceivi_env_int("JOB_WORKERS", 1)
-        self._executor = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="ceivi-job")
+        self._workers = max(1, max_workers or ceivi_env_int("JOB_WORKERS", 1))
+        self._executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=self._workers, thread_name_prefix="ceivi-job"
+        )
         self._lock = threading.Lock()
         self._jobs: Dict[str, JobRecord] = {}
         self._active_by_key: Dict[str, str] = {}
         self._max_jobs = max_jobs
         self._ttl_sec = ttl_sec
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._executor is None or getattr(self._executor, "_shutdown", False):
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._workers, thread_name_prefix="ceivi-job"
+                )
+            return self._executor
 
     def active_count(self) -> int:
         with self._lock:
@@ -214,7 +224,7 @@ class JobManager:
                     admission_controller.release_bytes(reserved_bytes)
 
         try:
-            self._executor.submit(_runner)
+            self._get_executor().submit(_runner)
         except Exception:
             with self._lock:
                 self._jobs.pop(job_id, None)
@@ -243,7 +253,11 @@ class JobManager:
                     self._jobs.pop(jid, None)
 
     def shutdown(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        with self._lock:
+            ex = self._executor
+            self._executor = None
+        if ex is not None:
+            ex.shutdown(wait=False, cancel_futures=True)
 
 
 job_manager = JobManager()

@@ -94,23 +94,89 @@ class ModelManager:
             "off",
         )
 
-    def expected_sha256(self, name: str) -> Optional[str]:
+    def reload_manifest(self) -> None:
+        """Re-read weights_manifest.json (e.g. after the RetouchFormer export tool re-pinned it)."""
+        self._manifest = _load_weights_manifest()
+        self._verified_sha256.clear()
+
+    def prefer_fp16_on_cuda(self) -> bool:
+        return ceivi_env_str("PREFER_FP16", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+
+    def fp16_filename_for(self, name: str) -> Optional[str]:
+        spec = MODEL_SPECS.get(name)
+        if not spec:
+            return None
+        cuda_name = spec.get("filename_cuda")
+        if cuda_name:
+            return str(cuda_name)
+        if spec.get("engine") == "onnxruntime" and spec.get("fp16_safe", False):
+            p = Path(spec["filename"])
+            return f"{p.stem}_fp16{p.suffix}"
+        return None
+
+    def expected_sha256(self, name: str, path: Optional[Path] = None) -> Optional[str]:
         entry = self._manifest.get(name)
-        if entry and entry.get("sha256"):
+        if not entry:
+            return None
+        # Multi-precision models (e.g. RetouchFormer or FP16-converted CUDA models) pin each file under `variants`.
+        variants = entry.get("variants")
+        fname = Path(path).name.removesuffix(".part") if path is not None else None
+        if fname is not None and isinstance(variants, dict):
+            for variant in variants.values():
+                if isinstance(variant, dict) and variant.get("filename") == fname and variant.get("sha256"):
+                    return str(variant["sha256"]).strip().lower()
+        # Never mistake an FP16 sibling filename for the primary FP32 entry hash.
+        fp16_name = self.fp16_filename_for(name)
+        if fname is not None and fp16_name and fname == fp16_name and fname != entry.get("filename"):
+            return None
+        if entry.get("sha256"):
+            if fname is not None and entry.get("filename") and isinstance(variants, dict):
+                if fname != entry.get("filename"):
+                    return None
             return str(entry["sha256"]).strip().lower()
         return None
 
+    def _is_unpinned_cuda_fp16_sibling(self, name: str, path: Path) -> bool:
+        spec = MODEL_SPECS.get(name)
+        if not spec or spec.get("optional", False) or not spec.get("fp16_safe", False):
+            return False
+        fp16_name = self.fp16_filename_for(name)
+        if not fp16_name or Path(path).name != fp16_name or fp16_name == spec["filename"]:
+            return False
+        primary_path = Path(path).parent / spec["filename"]
+        return primary_path.exists() and primary_path.stat().st_size > 10_000
+
     def verify_weight_integrity(self, name: str, path: Path) -> bool:
-        """Verify file SHA-256 against pinned weights_manifest.json (fail-closed if mismatched or unpinned)."""
+        """Verify file SHA-256 against pinned weights_manifest.json (fail-closed if mismatched or unpinned).
+
+        For safe CUDA models converted offline with `backend/tools/convert_fp16.py`, if `<stem>_fp16.onnx`
+        is pinned under `variants.fp16` in `weights_manifest.json`, its SHA-256 is verified strictly; if
+        unpinned, it is accepted only when accompanied by a SHA-256-verified FP32 base weight in the same dir.
+        """
         if not self.verify_sha256_enabled():
             return True
-        expected = self.expected_sha256(name)
+        if not path.exists():
+            return False
+        expected = self.expected_sha256(name, path)
         if not expected:
-            msg = f"Weight {name} missing from pinned weights_manifest.json (fail-closed)"
+            if self._is_unpinned_cuda_fp16_sibling(name, path):
+                primary_path = Path(path).parent / MODEL_SPECS[name]["filename"]
+                if self.verify_weight_integrity(name, primary_path):
+                    logger.warning(
+                        "Using unpinned CUDA FP16 weight %s alongside verified %s; pin its SHA-256 via "
+                        "`backend/tools/convert_fp16.py --update-manifest`.",
+                        path.name,
+                        primary_path.name,
+                    )
+                    return True
+            msg = f"Weight {name} ({Path(path).name}) missing from pinned weights_manifest.json (fail-closed)"
             self._load_errors[name] = msg
             logger.error(msg)
-            return False
-        if not path.exists():
             return False
         st = path.stat()
         cache_sig = f"{path.resolve()}:{st.st_size}:{st.st_mtime_ns}:{expected}"
@@ -125,9 +191,36 @@ class ModelManager:
         self._verified_sha256[name] = cache_sig
         return True
 
-    def weight_path(self, name: str) -> Path:
+    def weight_candidates(self, name: str) -> List[Path]:
+        """Ordered candidate weight files for a model (CUDA FP16 variants first-preferred when present)."""
         spec = MODEL_SPECS[name]
-        return WEIGHTS_DIR / spec["filename"]
+        primary = spec["filename"]
+        cuda_name = self.fp16_filename_for(name)
+        if not cuda_name or cuda_name == primary:
+            return [WEIGHTS_DIR / primary]
+        env_key = spec.get("precision_env")
+        if env_key:
+            precision = ceivi_env_str(env_key, "auto").strip().lower()
+            if precision == "fp32":
+                order = [primary]
+            elif precision == "fp16":
+                order = [cuda_name]
+            elif self.device_info.device == "cuda" and self.prefer_fp16_on_cuda():
+                order = [cuda_name, primary]
+            else:
+                order = [primary]
+        elif self.device_info.device == "cuda" and self.prefer_fp16_on_cuda():
+            order = [cuda_name, primary]
+        else:
+            order = [primary]
+        return [WEIGHTS_DIR / f for f in order]
+
+    def weight_path(self, name: str) -> Path:
+        candidates = self.weight_candidates(name)
+        for cand in candidates:
+            if cand.exists() and cand.stat().st_size > 10_000:
+                return cand
+        return candidates[0]
 
     def ensure_weight(self, name: str, allow_download: bool = True) -> Optional[Path]:
         """Ensure weight file exists locally and matches pinned SHA-256; download if permitted."""
@@ -138,10 +231,12 @@ class ModelManager:
                 return path
             logger.error("Refusing to use corrupted/unverified weight %s", path)
             return None
-        if not allow_download or not spec.get("auto_download", False):
+        if not allow_download or not spec.get("auto_download", False) or not spec.get("url"):
             return None
 
-        tmp_path = path.with_suffix(path.suffix + ".part")
+        # Upstream URLs always correspond to the primary filename (never derived `_fp16.onnx`).
+        download_path = WEIGHTS_DIR / spec["filename"]
+        tmp_path = download_path.with_suffix(download_path.suffix + ".part")
         url = spec["url"]
         logger.info("Downloading open-source weight %s from %s ...", name, url)
         try:
@@ -159,13 +254,13 @@ class ModelManager:
             if not self.verify_weight_integrity(name, tmp_path):
                 tmp_path.unlink(missing_ok=True)
                 raise ValueError(f"Downloaded weight {name} failed SHA-256 verification")
-            tmp_path.replace(path)
+            tmp_path.replace(download_path)
             logger.info(
                 "Cached & SHA-256 verified weight %s (%0.1f MB)",
                 name,
-                path.stat().st_size / (1024 * 1024),
+                download_path.stat().st_size / (1024 * 1024),
             )
-            return path
+            return download_path
         except Exception as exc:
             tmp_path.unlink(missing_ok=True)
             self._load_errors[name] = f"download_failed: {exc}"
@@ -231,10 +326,18 @@ class ModelManager:
         return evicted
 
     def maybe_release_heavy(self, name: str) -> None:
-        """Release heavy non-resident model right after inference when running on CPU-first pods."""
-        if not self.device_info.unload_heavy_after_use:
-            return
+        """Release heavy non-resident model right after inference when running on CPU-first pods.
+
+        Specs with ``release_after_use`` (e.g. the optional ~2GB-VRAM RetouchFormer on a 6GB GPU shared
+        with other processes) are always released, unless ``CEIVI_KEEP_HEAVY_LOADED=1``.
+        """
         if name not in MODEL_SPECS or self.is_resident(name):
+            return
+        spec = MODEL_SPECS[name]
+        force = bool(spec.get("release_after_use", False)) and ceivi_env_str(
+            "KEEP_HEAVY_LOADED", "0"
+        ).strip().lower() not in ("1", "true", "yes", "on")
+        if not self.device_info.unload_heavy_after_use and not force:
             return
         self.unload_model(name)
 
@@ -278,9 +381,6 @@ class ModelManager:
             if "mediapipe_face_landmarker" in self._instances:
                 with self.lock_for("mediapipe_face_landmarker"):
                     self._instances["mediapipe_face_landmarker"].detect(mp_img)
-            if "mediapipe_pose_landmarker" in self._instances:
-                with self.lock_for("mediapipe_pose_landmarker"):
-                    self._instances["mediapipe_pose_landmarker"].detect(mp_img)
             if "mediapipe_selfie_multiclass" in self._instances:
                 with self.lock_for("mediapipe_selfie_multiclass"):
                     self._instances["mediapipe_selfie_multiclass"].segment(mp_img)
@@ -315,7 +415,13 @@ class ModelManager:
                 self._providers_used[name] = provider
                 self._last_used[name] = time.time()
                 self._load_errors.pop(name, None)
-                logger.info("Loaded model %s via %s (RSS=%.1f MB)", name, provider, self.current_rss_mb())
+                logger.info(
+                    "Loaded model %s (%s) via %s (RSS=%.1f MB)",
+                    name,
+                    path.name,
+                    provider,
+                    self.current_rss_mb(),
+                )
                 return instance
             except Exception as exc:
                 self._load_errors[name] = str(exc)
@@ -356,15 +462,6 @@ class ModelManager:
                 )
                 return vision.FaceLandmarker.create_from_options(opts), "MediaPipe-XNNPACK-CPU"
 
-            if name == "mediapipe_pose_landmarker":
-                opts = vision.PoseLandmarkerOptions(
-                    base_options=base_opts,
-                    num_poses=2,
-                    min_pose_detection_confidence=0.35,
-                    min_pose_presence_confidence=0.35,
-                )
-                return vision.PoseLandmarker.create_from_options(opts), "MediaPipe-XNNPACK-CPU"
-
             if name == "mediapipe_selfie_multiclass":
                 opts = vision.ImageSegmenterOptions(
                     base_options=base_opts,
@@ -386,6 +483,7 @@ class ModelManager:
             providers = get_ort_providers_and_options(
                 self.device_info,
                 model_vram_limit_mb=int(spec.get("estimated_vram_mb", 1024)) + 512,
+                fixed_shape=bool(spec.get("fixed_shape", True)),
             )
             sess = ort.InferenceSession(str(path), sess_options=sess_opts, providers=providers)
             active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
@@ -416,13 +514,45 @@ class ModelManager:
                     "resident": self.is_resident(name),
                     "loaded": name in self._instances,
                     "weightPresent": exists,
+                    "weightFile": wpath.name,
                     "weightSizeMb": round(wpath.stat().st_size / (1024 * 1024), 2) if exists else 0.0,
                     "provider": self._providers_used.get(name, "unloaded"),
                     "estimatedVramMb": spec["estimated_vram_mb"],
+                    "optional": bool(spec.get("optional", False)),
                     "description": spec["description"],
                 }
             )
         return report
+
+    def optional_model_status(self, name: str) -> Dict[str, Any]:
+        """Cheap availability status for an OPTIONAL model (never hashes or loads on the health path).
+
+        `available` means: weight file present, pinned in weights_manifest.json, and no recorded
+        integrity/load failure. Integrity is still fully verified (SHA-256) on first real load.
+        """
+        spec = MODEL_SPECS.get(name)
+        if spec is None:
+            return {"available": False, "weightPresent": False, "reason": "unknown_model"}
+        wpath = self.weight_path(name)
+        present = wpath.exists() and wpath.stat().st_size > 10_000
+        pinned = self.expected_sha256(name, wpath) is not None
+        err = self._load_errors.get(name)
+        reason: Optional[str] = None
+        if not present:
+            reason = f"weight file missing at {wpath} (run download_weights.py --with-{name})"
+        elif not pinned and self.verify_sha256_enabled():
+            reason = f"{wpath.name} is not pinned in weights_manifest.json"
+        elif err:
+            reason = err
+        return {
+            "available": bool(present and (pinned or not self.verify_sha256_enabled()) and not err),
+            "weightPresent": bool(present),
+            "weightFile": wpath.name,
+            "loaded": name in self._instances,
+            "provider": self._providers_used.get(name, "unloaded"),
+            "estimatedVramMb": int(spec.get("estimated_vram_mb", 0)),
+            "reason": reason,
+        }
 
     def shutdown(self) -> None:
         """Explicitly close MediaPipe & ONNX sessions to avoid shutdown warnings."""

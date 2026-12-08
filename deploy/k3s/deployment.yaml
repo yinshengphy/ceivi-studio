@@ -34,8 +34,8 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       # First-boot weight sync + strict SHA-256 verification against /app/backend/weights_manifest.json.
-      # Optional ABPN ONNX files (retouch_generator/local_detection/local_inpainting) may be copied into PVC
-      # after rollout; if absent, backend uses OpenCV guided-filter neutral-gray fallback automatically.
+      # Pre-exported ABPN ONNX files (retouch_generator/local_detection/local_inpainting) are required in PVC;
+      # optional RetouchFormer ONNX (retouchformer_fp32.onnx / retouchformer_fp16.onnx) enables `features.deepRetouch`.
       initContainers:
         - name: weights-bootstrap
           image: ceivi-studio:3.0.0-cpu-amd64

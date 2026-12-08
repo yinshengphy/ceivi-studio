@@ -1,12 +1,12 @@
-"""v2.8.0 Next-Gen Open-Source Model Stack Verification Tests.
+"""v3.0.0 Open-Source Model Stack Verification Tests.
 
 Validates:
-1. Commercial-safe manifest integrity (MIT / Apache-2.0) and pinned SHA-256 for all 15 models.
+1. Commercial-safe manifest integrity (MIT / Apache-2.0) and pinned SHA-256 for all 13 models
+   (12 required/hardware-selectable + optional RetouchFormer), with pose models removed.
 2. Live EasyPortrait FPN-ResNet50 512x512 face parsing (skin, eyes, eyebrows, lips, teeth).
-3. Live OpenMMLab YOLOX-m + RTMW-x Cocktail14 133-keypoint multi-person pose estimation & 33-pt mapping.
-4. Live Picsart MI-GAN Pipeline v2 local neural inpainting (exact boundary preservation + hole fill).
-5. Matting engine routing & BEN2 / BiRefNet-Matting weight verification.
-6. End-to-end /api/health v2.8.0 telemetry & /api/analyze/portrait response with multi-person `poses`.
+3. Live Picsart MI-GAN Pipeline v2 local neural inpainting (when weight present locally).
+4. Matting engine routing & strict no-fallback hardware-best selection matrix.
+5. End-to-end /api/health v3.0.0 telemetry & lazy /api/analyze/portrait response (15 masks, no pose/cleanBgPlate).
 """
 
 from __future__ import annotations
@@ -25,12 +25,12 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
+from app import main as main_mod
 from app.algorithms.face_parsing import run_easyportrait_face_parsing
 from app.algorithms.inpaint import _try_migan_inpaint, run_seamless_inpaint
-from app.algorithms.pose_rtmw import detect_person_boxes_yolox, estimate_wholebody_poses_rtmw
 from app.config import MODEL_SPECS
 from app.main import APP_VERSION, app
-from core.device import DEVICE_INFO, DeviceInfo
+from core.device import DEVICE_INFO, required_model_names_for_device
 from core.model_manager import WEIGHTS_MANIFEST_PATH, model_manager
 
 client = TestClient(app)
@@ -42,6 +42,7 @@ def _load_sample_portrait() -> np.ndarray:
     for candidate in (
         project_root / "frontend" / "dist" / "demo" / "portrait_business.jpg",
         project_root / "frontend" / "public" / "demo" / "portrait_business.jpg",
+        project_root / "tools" / "presets" / "golden" / "g01_cafe_window.jpg",
     ):
         if candidate.exists():
             bgr = cv2.imread(str(candidate))
@@ -57,21 +58,38 @@ def _load_sample_portrait() -> np.ndarray:
     return rgb
 
 
-def test_v28_manifest_and_commercial_safe_licenses():
-    """Every model in MODEL_SPECS must be pinned in weights_manifest.json under MIT or Apache-2.0."""
+def test_v30_manifest_and_commercial_safe_licenses():
+    """Every model in MODEL_SPECS must be pinned in weights_manifest.json under MIT or Apache-2.0,
+    and removed pose models must be completely absent."""
     manifest = json.loads(WEIGHTS_MANIFEST_PATH.read_text(encoding="utf-8"))
     models = manifest["models"]
 
-    expected_v28 = {
+    removed_pose = {"yolox_person_det", "rtmw_wholebody_pose", "mediapipe_pose_landmarker"}
+    assert removed_pose.isdisjoint(set(MODEL_SPECS.keys()))
+    assert removed_pose.isdisjoint(set(models.keys()))
+    assert removed_pose.isdisjoint(set(required_model_names_for_device(DEVICE_INFO)))
+
+    expected_models = {
         "ben2_matting",
         "birefnet_matting",
+        "birefnet_lite_matting",
+        "modnet_portrait_matting",
         "easyportrait_face_parsing",
-        "yolox_person_det",
-        "rtmw_wholebody_pose",
         "migan_inpaint",
+        "lama_inpaint",
+        "abpn_retouch_generator",
+        "abpn_local_detection",
+        "abpn_local_inpainting",
+        "retouchformer",
     }
-    assert expected_v28.issubset(set(MODEL_SPECS.keys()))
-    assert expected_v28.issubset(set(models.keys()))
+    assert expected_models.issubset(set(MODEL_SPECS.keys()))
+    assert expected_models.issubset(set(models.keys()))
+
+    # Optional RetouchFormer pins both FP32 and FP16 variants with url: null
+    rf_entry = models["retouchformer"]
+    assert rf_entry["optional"] is True and rf_entry["url"] is None
+    assert len(rf_entry["variants"]["fp32"]["sha256"]) == 64
+    assert len(rf_entry["variants"]["fp16"]["sha256"]) == 64
 
     for name, spec in MODEL_SPECS.items():
         assert spec["license"] in ("MIT", "Apache-2.0"), f"Unexpected license for {name}: {spec['license']}"
@@ -108,30 +126,6 @@ def test_v28_easyportrait_512_face_parsing_live():
     assert float(parsed["skin"].max()) > 0.7
 
 
-def test_v28_yolox_and_rtmw_133_pose_live():
-    """YOLOX-m + RTMW-x detects persons and outputs valid 33-pt mapped whole-body pose."""
-    if not model_manager.weight_path("rtmw_wholebody_pose").exists():
-        pytest.skip("rtmw_x_wholebody_384x288.onnx not present locally")
-
-    rgb = _load_sample_portrait()
-    boxes = detect_person_boxes_yolox(rgb)
-    assert boxes is not None
-    assert len(boxes) >= 1
-
-    primary, all_poses = estimate_wholebody_poses_rtmw(rgb)
-
-    assert primary is not None
-    assert len(all_poses) >= 1
-    assert primary["engine"] == "rtmw_x_133"
-    assert primary["wholebodyCount"] == 133
-    assert len(primary["landmarks"]) == 33
-    # Verify normalized bounds [0, 1]
-    for x, y, vis in primary["landmarks"]:
-        assert 0.0 <= x <= 1.0
-        assert 0.0 <= y <= 1.0
-        assert 0.0 <= vis <= 1.0
-
-
 def test_v28_migan_inpaint_live():
     """MI-GAN Pipeline v2 fills masked region cleanly while preserving outside pixels verbatim."""
     if not model_manager.weight_path("migan_inpaint").exists():
@@ -155,8 +149,8 @@ def test_v28_migan_inpaint_live():
     assert out.dtype == np.uint8
 
 
-def test_v28_health_and_portrait_api_contract():
-    """/api/health exposes v3.0.0 strict hardware-best engines and /api/analyze/portrait returns `poses` + 15 masks."""
+def test_v30_health_and_lazy_portrait_api_contract(monkeypatch):
+    """/api/health exposes v3.0.0 engines + features.deepRetouch and /api/analyze/portrait returns 15 masks (no pose/cleanBgPlate)."""
     h_resp = client.get("/api/health")
     assert h_resp.status_code == 200
     h_data = h_resp.json()
@@ -164,9 +158,24 @@ def test_v28_health_and_portrait_api_contract():
     assert h_data["strict_no_fallback"] is True
     assert h_data["matting_engine"] in ("ben2", "birefnet_matting", "birefnet_lite", "modnet")
     assert h_data["face_parsing_engine"] == "easyportrait"
-    assert h_data["pose_engine"] == "rtmw"
+    assert "pose_engine" not in h_data
     assert h_data["inpaint_engine"] in ("auto", "migan", "lama")
-    assert isinstance(h_data["required_models"], list) and len(h_data["required_models"]) >= 11
+    assert isinstance(h_data["features"]["deepRetouch"], bool)
+    assert isinstance(h_data["required_models"], list) and len(h_data["required_models"]) == 9
+
+    for base_model in ("mediapipe_face_landmarker", "mediapipe_selfie_multiclass", "easyportrait_face_parsing"):
+        if not model_manager.weight_path(base_model).exists():
+            pytest.skip(f"{base_model} weight not present locally")
+
+    # Stub only ABPN deltas when pre-exported ABPN ONNX weights aren't present locally,
+    # keeping MediaPipe Face + SelfieMulticlass + EasyPortrait 512px 100% live!
+    abpn_present = all(
+        model_manager.weight_path(m).exists()
+        for m in ("abpn_retouch_generator", "abpn_local_detection", "abpn_local_inpainting")
+    )
+    if not abpn_present:
+        monkeypatch.setattr(main_mod, "generate_neutral_gray_delta", lambda rgb, masks, faces: np.full_like(rgb, 128))
+        monkeypatch.setattr(main_mod, "generate_blemish_delta", lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy())
 
     rgb = cv2.resize(_load_sample_portrait(), (480, 640))
     ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
@@ -174,14 +183,16 @@ def test_v28_health_and_portrait_api_contract():
 
     resp = client.post(
         "/api/analyze/portrait",
-        files={"image": ("portrait_v28_test.jpg", enc.tobytes(), "image/jpeg")},
+        files={"image": ("portrait_v30_test.jpg", enc.tobytes(), "image/jpeg")},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
     data = resp.json()
-    assert "poses" in data and isinstance(data["poses"], list)
+    assert "pose" not in data and "poses" not in data and "cleanBgPlate" not in data
     assert len(data["masks"]) == 15
     for k in ("person", "skin", "faceSkin", "eyes", "eyebrows", "lips", "teeth"):
         assert k in data["masks"]
+    for dk in ("neutralGrayDelta", "blemishDelta", "wrinkleDelta"):
+        assert data["deltas"][dk].startswith("/api/cache/")
 
 
 def test_v29_strict_no_fallback_hardware_best_policy():

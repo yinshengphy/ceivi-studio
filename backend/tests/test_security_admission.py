@@ -143,7 +143,7 @@ def test_gate1_job_queue_saturation_dedupe_health_and_recovery(monkeypatch):
     gate_release = threading.Event()
     job1_started = threading.Event()
 
-    def _fake_slow_pipeline(_raw: bytes, photo_hash: str, progress_cb=None):
+    def _fake_slow_pipeline(_raw: bytes, photo_hash: str, progress_cb=None, deep_strength=None):
         if progress_cb:
             progress_cb("running", "模拟慢速推理…", 50)
         job1_started.set()
@@ -153,10 +153,8 @@ def test_gate1_job_queue_saturation_dedupe_health_and_recovery(monkeypatch):
             "width": 160,
             "height": 160,
             "faces": [],
-            "pose": None,
             "masks": {},
             "deltas": {"neutralGrayDelta": "", "blemishDelta": "", "wrinkleDelta": ""},
-            "cleanBgPlate": "",
             "timingMs": 50.0,
         }
 
@@ -233,7 +231,7 @@ def test_gate1_job_queue_saturation_dedupe_health_and_recovery(monkeypatch):
 
 
 def test_gate1_legacy_heavy_concurrency_and_upload_memory_bounds(monkeypatch):
-    """Prove legacy sync heavy endpoints share max_concurrent_heavy (503 on saturation),
+    """Prove sync heavy endpoints share max_concurrent_heavy (503 on saturation),
     enforce single-file max_upload_bytes (413), and enforce aggregate inflight upload RAM (429),
     then recover cleanly.
     """
@@ -260,7 +258,7 @@ def test_gate1_legacy_heavy_concurrency_and_upload_memory_bounds(monkeypatch):
     r_mem_ok = client.post("/api/auto-color", files={"image": ("b.jpg", img_b, "image/jpeg")})
     assert r_mem_ok.status_code == 200, r_mem_ok.text
 
-    # C. Legacy sync heavy concurrency saturation -> 503 + Retry-After, then recover!
+    # C. Sync heavy concurrency saturation -> 503 + Retry-After, then recover!
     admission_controller.configure(max_concurrent_heavy=1, max_inflight_upload_bytes=64 * 1024 * 1024)
     with admission_controller.heavy_slot():
         img_c = _make_jpeg_bytes(seed=203, w=120, h=120)
@@ -270,16 +268,16 @@ def test_gate1_legacy_heavy_concurrency_and_upload_memory_bounds(monkeypatch):
         assert r_sync_busy.json()["retryable"] is True
         assert int(r_sync_busy.headers.get("Retry-After", "0")) >= 1
 
-        # /api/matting and /api/enhance also respect the shared heavy concurrency cap
+        # /api/matting and /api/auto-color also respect the shared heavy concurrency cap
         r_mat_busy = client.post("/api/matting", files={"image": ("c.jpg", img_c, "image/jpeg")})
         assert r_mat_busy.status_code == 503
-        r_enh_busy = client.post("/api/enhance", files={"image": ("c.jpg", img_c, "image/jpeg")})
-        assert r_enh_busy.status_code == 503
+        r_ac_busy = client.post("/api/auto-color", files={"image": ("c.jpg", img_c, "image/jpeg")})
+        assert r_ac_busy.status_code == 503
 
         # /api/health still responds 200 OK while saturated
         assert client.get("/api/health").status_code == 200
 
-    # After heavy slot released -> legacy route recovers cleanly
+    # After heavy slot released -> route recovers cleanly
     img_d = _make_jpeg_bytes(seed=204, w=120, h=120)
     r_recover = client.post("/api/auto-color", files={"image": ("d.jpg", img_d, "image/jpeg")})
     assert r_recover.status_code == 200
@@ -324,6 +322,8 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     - Valid RS256 Cloudflare Access JWT (header OR CF_Authorization cookie) succeeds across
       upload, job polling, and /api/cache/* reads with Cache-Control: private!
     """
+    import app.main as main_mod
+
     priv, kid, jwks_json = _generate_ephemeral_cf_access_keys()
     team_domain = "trial-team.cloudflareaccess.com"
     expected_iss = f"https://{team_domain}"
@@ -341,13 +341,16 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     wrong_aud_jwt = _sign_cf_jwt(priv, kid, iss=expected_iss, aud="wrong-aud-value")
 
     img = _make_jpeg_bytes(seed=302, w=128, h=128)
+    mask_png = cv2.imencode(".png", np.full((128, 128), 255, dtype=np.uint8))[1].tobytes()
+    monkeypatch.setattr(main_mod, "run_seamless_inpaint", lambda rgb, mask_f: rgb.copy())
 
-    # 1. Unauthenticated /api/health -> 200 sanitized (NO models/rss/cacheStats leak)
+    # 1. Unauthenticated /api/health -> 200 sanitized (NO models/rss/cacheStats leak, features present)
     rh_unauth = client.get("/api/health")
     assert rh_unauth.status_code == 200
     h_unauth = rh_unauth.json()
     assert h_unauth["authMode"] == "cloudflare_access"
     assert h_unauth["authConfigured"] is True
+    assert isinstance(h_unauth["features"]["deepRetouch"], bool)
     assert "rss_mb" not in h_unauth
     assert "cacheStats" not in h_unauth
 
@@ -356,7 +359,7 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     assert client.post("/api/analyze/portrait/jobs", files={"image": ("p.jpg", img, "image/jpeg")}).status_code == 401
     assert (
         client.post(
-            "/api/enhance",
+            "/api/auto-color",
             headers={"Cf-Access-Jwt-Assertion": expired_jwt},
             files={"image": ("p.jpg", img, "image/jpeg")},
         ).status_code
@@ -364,7 +367,7 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     )
     assert (
         client.post(
-            "/api/enhance",
+            "/api/auto-color",
             headers={"Cf-Access-Jwt-Assertion": wrong_aud_jwt},
             files={"image": ("p.jpg", img, "image/jpeg")},
         ).status_code
@@ -372,13 +375,16 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     )
 
     # 3. Authenticated upload via header produces a real /api/cache/* file
-    r_enh = client.post(
-        "/api/enhance",
+    r_inp = client.post(
+        "/api/inpaint",
         headers={"Cf-Access-Jwt-Assertion": valid_jwt},
-        files={"image": ("p.jpg", img, "image/jpeg")},
+        files={
+            "image": ("p.jpg", img, "image/jpeg"),
+            "mask": ("m.png", mask_png, "image/png"),
+        },
     )
-    assert r_enh.status_code == 200, r_enh.text
-    cache_url = r_enh.json()["resultUrl"]
+    assert r_inp.status_code == 200, r_inp.text
+    cache_url = r_inp.json()["resultUrl"]
     assert cache_url.startswith("/api/cache/")
 
     # 4. Unauthenticated read of that EXACT /api/cache/* artifact MUST be 401!
@@ -391,20 +397,16 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     assert "private" in r_cache_auth.headers.get("Cache-Control", "")
 
     # 6. Authenticated job submission + unauthenticated job status read MUST be 401!
-    import app.main as main_mod
-
     monkeypatch.setattr(
         main_mod,
         "_run_portrait_analysis_pipeline",
-        lambda _raw, ph, progress_cb=None: {
+        lambda _raw, ph, progress_cb=None, deep_strength=None: {
             "photoHash": ph,
             "width": 128,
             "height": 128,
             "faces": [],
-            "pose": None,
             "masks": {},
             "deltas": {"neutralGrayDelta": "", "blemishDelta": "", "wrinkleDelta": ""},
-            "cleanBgPlate": "",
             "timingMs": 5.0,
         },
     )
@@ -420,8 +422,10 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     assert client.get(f"/api/jobs/{jid}", cookies={"CF_Authorization": valid_jwt}).status_code == 200
 
 
-def test_gate2_proxy_header_mode_fail_closed_and_success():
+def test_gate2_proxy_header_mode_fail_closed_and_success(monkeypatch):
     """In `proxy_header` mode, constant-time shared secret + user header are strictly required."""
+    import app.main as main_mod
+
     ephemeral_secret = "ephemeral-unit-test-shared-secret-32chars"
     os.environ["CEIVI_AUTH_MODE"] = "proxy_header"
     os.environ["CEIVI_PROXY_SHARED_SECRET"] = ephemeral_secret
@@ -429,13 +433,15 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
     os.environ["CEIVI_AUTH_USER_HEADER"] = "X-Forwarded-User"
 
     img = _make_jpeg_bytes(seed=303, w=128, h=128)
+    mask_png = cv2.imencode(".png", np.full((128, 128), 255, dtype=np.uint8))[1].tobytes()
+    monkeypatch.setattr(main_mod, "run_seamless_inpaint", lambda rgb, mask_f: rgb.copy())
 
     # Missing secret -> 401
-    assert client.post("/api/enhance", files={"image": ("a.jpg", img, "image/jpeg")}).status_code == 401
+    assert client.post("/api/auto-color", files={"image": ("a.jpg", img, "image/jpeg")}).status_code == 401
     # Wrong secret -> 401
     assert (
         client.post(
-            "/api/enhance",
+            "/api/auto-color",
             headers={"X-Ceivi-Proxy-Secret": "wrong-secret-value-1234", "X-Forwarded-User": "alice"},
             files={"image": ("a.jpg", img, "image/jpeg")},
         ).status_code
@@ -444,7 +450,7 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
     # Valid secret but missing user header -> 401
     assert (
         client.post(
-            "/api/enhance",
+            "/api/auto-color",
             headers={"X-Ceivi-Proxy-Secret": ephemeral_secret},
             files={"image": ("a.jpg", img, "image/jpeg")},
         ).status_code
@@ -453,7 +459,14 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
 
     # Valid secret + user header -> 200 + private cache
     ok_headers = {"X-Ceivi-Proxy-Secret": ephemeral_secret, "X-Forwarded-User": "alice@trial.invalid"}
-    r_ok = client.post("/api/enhance", headers=ok_headers, files={"image": ("a.jpg", img, "image/jpeg")})
+    r_ok = client.post(
+        "/api/inpaint",
+        headers=ok_headers,
+        files={
+            "image": ("a.jpg", img, "image/jpeg"),
+            "mask": ("m.png", mask_png, "image/png"),
+        },
+    )
     assert r_ok.status_code == 200, r_ok.text
     cache_url = r_ok.json()["resultUrl"]
 
@@ -473,7 +486,7 @@ def test_weights_manifest_sha256_verify_and_tamper_rejection():
     from app.config import MODEL_SPECS
 
     manifest = json.loads(WEIGHTS_MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
-    assert len(manifest) == len(MODEL_SPECS) >= 15
+    assert len(manifest) == len(MODEL_SPECS) == 13
     for name, entry in manifest.items():
         assert len(entry["sha256"]) == 64, f"Invalid SHA-256 for {name}"
         assert entry["sizeBytes"] > 10_000, f"Invalid byte size for {name}"

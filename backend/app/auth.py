@@ -17,6 +17,13 @@ Protected surface:
   - Optionally frontend `/` routes when `CEIVI_AUTH_PROTECT_FRONTEND=1`.
   - ONLY `/api/health` and `/api/healthz` remain probe-accessible unauthenticated, and
     return sanitized minimal health JSON when unauthenticated in protected modes.
+
+TODO (Capacitor Android/iOS WebView):
+  - Cross-origin requests from `capacitor://localhost` / `https://localhost` to a remote
+    HTTPS backend often cannot rely on `SameSite` `CF_Authorization` cookies. Add a
+    dedicated bearer/API-token header mode (or pass Cloudflare Access Service Token /
+    `Cf-Access-Jwt-Assertion` / `Authorization: Bearer` headers from the native client)
+    before shipping private-auth mobile builds.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
-"""Multi-face 478-landmark detection, 133-point multi-person pose estimation, and 15-class semantic masks.
+"""Multi-face 478-landmark detection and 15-class semantic masks.
 
 Strictly powered by hardware-best open-source neural models (MediaPipe FaceLandmarker +
-YOLOX-m/RTMW-x 133-pt + EasyPortrait 512px + BiRefNet/BEN2/MODNet) with zero silent fallbacks.
+MediaPipe selfie multiclass + EasyPortrait 512px) with zero silent fallbacks.
 """
 
 from __future__ import annotations
@@ -267,19 +267,18 @@ def _deduplicate_face_landmarks(
     return [t[2] for t in kept]
 
 
-def detect_faces_and_poses(
+def detect_faces(
     rgb: np.ndarray,
     hair_mask: Optional[np.ndarray] = None,
-) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Strictly run MediaPipe FaceLandmarker (478 pts) + YOLOX-m/RTMW-x 133-pt multi-person pose (zero fallback)."""
+) -> List[Dict[str, Any]]:
+    """Strictly run MediaPipe FaceLandmarker (478 pts) multi-face detection (zero fallback).
+
+    Body pose estimation (YOLOX/RTMW) was removed in the mobile redesign; the lazy portrait
+    analysis only needs face landmarks + parsing + skin retouch.
+    """
     import mediapipe as mp
-    from app.algorithms.pose_rtmw import estimate_wholebody_poses_rtmw
 
-    h, w = rgb.shape[:2]
     mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
-
-    # Strict multi-person 133-keypoint whole-body pose via YOLOX-m + RTMW-x (NO MediaPipe Pose Lite fallback)
-    pose_dict, all_poses = estimate_wholebody_poses_rtmw(rgb)
 
     raw_face_landmarks: List[List[Tuple[float, float]]] = []
     face_model = model_manager.require_model("mediapipe_face_landmarker")
@@ -296,34 +295,6 @@ def detect_faces_and_poses(
         raise StrictModelUnavailableError(
             "mediapipe_face_landmarker", f"FaceLandmarker inference failed: {exc}"
         ) from exc
-
-    # Neural head-crop assist for distant full-body portraits using RTMW-x head anchor (zero Haar/synthetic fallback)
-    if not raw_face_landmarks and all_poses:
-        for p in all_poses:
-            lm = p.get("landmarks", [])
-            if len(lm) > 12 and lm[0][2] > 0.2:
-                nx, ny = lm[0][0] * w, lm[0][1] * h
-                pb = p.get("bbox", [0.0, 0.0, 1.0, 1.0])
-                span = max(80.0, pb[2] * w * 0.55)
-                x1 = max(0, int(round(nx - span * 0.75)))
-                y1 = max(0, int(round(ny - span * 0.75)))
-                x2 = min(w, int(round(nx + span * 0.75)))
-                y2 = min(h, int(round(ny + span * 0.85)))
-                crop = np.ascontiguousarray(rgb[y1:y2, x1:x2])
-                if crop.shape[0] >= 32 and crop.shape[1] >= 32:
-                    crop_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=crop)
-                    with model_manager.lock_for("mediapipe_face_landmarker"):
-                        cres = face_model.detect(crop_mp)
-                    if cres.face_landmarks:
-                        ch, cw = crop.shape[:2]
-                        pts = [
-                            (
-                                float(np.clip((x1 + pt.x * cw) / w, 0.0, 1.0)),
-                                float(np.clip((y1 + pt.y * ch) / h, 0.0, 1.0)),
-                            )
-                            for pt in cres.face_landmarks[0]
-                        ]
-                        raw_face_landmarks.append(pts)
 
     raw_face_landmarks = _deduplicate_face_landmarks(raw_face_landmarks)
 
@@ -363,16 +334,7 @@ def detect_faces_and_poses(
             }
         )
 
-    return faces, pose_dict, all_poses
-
-
-def detect_faces_and_pose(
-    rgb: np.ndarray,
-    hair_mask: Optional[np.ndarray] = None,
-) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Backward-compatible wrapper returning (faces, primary_pose)."""
-    faces, pose_dict, _ = detect_faces_and_poses(rgb, hair_mask=hair_mask)
-    return faces, pose_dict
+    return faces
 
 
 def _poly_pts(

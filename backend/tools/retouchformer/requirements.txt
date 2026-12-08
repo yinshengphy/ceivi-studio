@@ -1,0 +1,12 @@
+# Offline export tool only (never installed into the backend runtime env).
+# CPU wheels are enough: `pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0`
+# Versions below are the ones used to produce the SHA-256 pinned in backend/weights_manifest.json.
+torch==2.15.0
+onnx==1.23.2
+onnxruntime==1.32.0
+onnxconverter-common==1.16.0
+onnxscript
+numpy
+pillow
+einops
+timm

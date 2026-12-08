@@ -13,12 +13,12 @@ services:
     environment:
       CEIVI_DEVICE: "cpu"
       CEIVI_MATTING_ENGINE: "${CEIVI_MATTING_ENGINE:-auto}"
-      CEIVI_FACE_PARSING_ENGINE: "${CEIVI_FACE_PARSING_ENGINE:-auto}"
-      CEIVI_POSE_ENGINE: "${CEIVI_POSE_ENGINE:-auto}"
+      CEIVI_FACE_PARSING_ENGINE: "${CEIVI_FACE_PARSING_ENGINE:-easyportrait}"
       CEIVI_INPAINT_ENGINE: "${CEIVI_INPAINT_ENGINE:-auto}"
       CEIVI_UNLOAD_HEAVY_AFTER_USE: "1"
       CEIVI_VERIFY_WEIGHT_SHA256: "1"
       CEIVI_AUTH_MODE: "${CEIVI_AUTH_MODE:-off}"
+      CEIVI_CORS_ORIGINS: "${CEIVI_CORS_ORIGINS:-}"
       NVIDIA_VISIBLE_DEVICES: "none"
     volumes:
       - ceivi_weights:/app/backend/weights

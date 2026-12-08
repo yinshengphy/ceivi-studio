@@ -11,8 +11,9 @@ Reads (legacy PIXCAKE_* aliases are also accepted):
   - CEIVI_CPU_RAM_LIMIT_MB=2400
   - CEIVI_MATTING_ENGINE=auto|birefnet_matting|ben2|birefnet_lite|modnet
   - CEIVI_FACE_PARSING_ENGINE=easyportrait
-  - CEIVI_POSE_ENGINE=rtmw
   - CEIVI_INPAINT_ENGINE=auto|migan|lama
+  - CEIVI_CUDNN_CONV_ALGO_SEARCH=EXHAUSTIVE|HEURISTIC|DEFAULT|auto
+    (default: EXHAUSTIVE for fixed-shape CUDA sessions, HEURISTIC for dynamic-shape sessions)
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ from core.env import ceivi_env_int, ceivi_env_str
 
 logger = logging.getLogger("ceivi.device")
 
+_VALID_CUDNN_SEARCH = ("EXHAUSTIVE", "HEURISTIC", "DEFAULT")
+
 
 @dataclass(frozen=True)
 class DeviceInfo:
@@ -37,7 +40,6 @@ class DeviceInfo:
     cpu_ram_limit_mb: int
     matting_engine: str  # "birefnet_matting" | "ben2" | "birefnet_lite" | "modnet"
     face_parsing_engine: str  # "easyportrait"
-    pose_engine: str  # "rtmw"
     inpaint_engine: str  # "auto" | "migan" | "lama"
     strict_no_fallback: bool
     unload_heavy_after_use: bool
@@ -105,11 +107,6 @@ def _resolve_face_parsing_engine() -> str:
     return "easyportrait"
 
 
-def _resolve_pose_engine() -> str:
-    # Always OpenMMLab YOLOX-m + RTMW-x 133-keypoint multi-person pose (2024, Apache-2.0) on both CUDA and CPU.
-    return "rtmw"
-
-
 def _resolve_inpaint_engine() -> str:
     req = ceivi_env_str("INPAINT_ENGINE", "auto").strip().lower()
     if req in ("auto", "migan", "lama"):
@@ -126,6 +123,25 @@ def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
     return not use_cuda
 
 
+def resolve_cudnn_conv_algo_search(fixed_shape: bool = True) -> str:
+    """Resolve ORT CUDA `cudnn_conv_algo_search` mode from `CEIVI_CUDNN_CONV_ALGO_SEARCH`.
+
+    Defaults to `EXHAUSTIVE` for fixed-shape sessions (faster steady-state Tensor Core kernels
+    after one-time warmup) and `HEURISTIC` for dynamic-shape sessions (avoids per-shape autotune
+    overhead). Explicit env values `EXHAUSTIVE`, `HEURISTIC`, or `DEFAULT` override globally.
+    """
+    raw = ceivi_env_str("CUDNN_CONV_ALGO_SEARCH", "").strip().upper()
+    if raw in _VALID_CUDNN_SEARCH:
+        return raw
+    if raw and raw != "AUTO":
+        logger.warning(
+            "Ignoring invalid CEIVI_CUDNN_CONV_ALGO_SEARCH=%r (expected %s or AUTO)",
+            raw,
+            "/".join(_VALID_CUDNN_SEARCH),
+        )
+    return "EXHAUSTIVE" if fixed_shape else "HEURISTIC"
+
+
 def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
     """Return the exact set of hardware-best models strictly required for this device."""
     matting_map = {
@@ -140,8 +156,6 @@ def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
         "mediapipe_selfie_multiclass",
         matting_model,
         "easyportrait_face_parsing",
-        "yolox_person_det",
-        "rtmw_wholebody_pose",
         "abpn_retouch_generator",
         "abpn_local_detection",
         "abpn_local_inpainting",
@@ -186,7 +200,6 @@ def detect_device() -> DeviceInfo:
 
     matting_engine = _resolve_matting_engine(use_cuda, vram_limit_mb, cpu_ram_limit)
     face_parsing_engine = _resolve_face_parsing_engine()
-    pose_engine = _resolve_pose_engine()
     inpaint_engine = _resolve_inpaint_engine()
     unload_heavy = _resolve_unload_heavy_after_use(use_cuda)
 
@@ -199,7 +212,6 @@ def detect_device() -> DeviceInfo:
         cpu_ram_limit_mb=cpu_ram_limit,
         matting_engine=matting_engine,
         face_parsing_engine=face_parsing_engine,
-        pose_engine=pose_engine,
         inpaint_engine=inpaint_engine,
         strict_no_fallback=True,
         unload_heavy_after_use=unload_heavy,
@@ -212,6 +224,8 @@ def detect_device() -> DeviceInfo:
 def get_ort_providers_and_options(
     device_info: DeviceInfo,
     model_vram_limit_mb: int | None = None,
+    *,
+    fixed_shape: bool = True,
 ) -> List[Any]:
     """Return strict ONNX Runtime provider list (no silent CUDA -> CPU downgrade)."""
     if device_info.device == "cuda":
@@ -225,7 +239,7 @@ def get_ort_providers_and_options(
             "device_id": 0,
             "arena_extend_strategy": "kSameAsRequested",
             "gpu_mem_limit": int(cap_mb) * 1024 * 1024,
-            "cudnn_conv_algo_search": "HEURISTIC",
+            "cudnn_conv_algo_search": resolve_cudnn_conv_algo_search(fixed_shape=fixed_shape),
             "do_copy_in_default_stream": True,
         }
         return [("CUDAExecutionProvider", cuda_opts)]

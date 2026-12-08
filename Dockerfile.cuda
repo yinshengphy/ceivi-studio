@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Ceivi Studio (曦微影像) — Reproducible NVIDIA CUDA 12 GPU Production Image (linux/amd64)
 # Designed for Linux RTX 2060 6GB+ VRAM (strict zero-fallback hardware-best mode under CEIVI_VRAM_LIMIT_MB=4500:
-# BiRefNet-Matting Swin-L 1024px + EasyPortrait 512px + YOLOX-m/RTMW-x 133-pt + ABPN + MI-GAN/LaMa on CUDA).
+# BiRefNet-Matting Swin-L 1024px + EasyPortrait 512px + ABPN + optional RetouchFormer + MI-GAN/LaMa on CUDA).
 #
 # Build (sanitized no-demo default):
 #   docker build -f Dockerfile.cuda --platform linux/amd64 -t ceivi-studio:3.0.0-cuda-amd64 .
@@ -31,15 +31,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CEIVI_PORT=8000 \
     CEIVI_DEVICE=cuda \
     CEIVI_MATTING_ENGINE=auto \
-    CEIVI_FACE_PARSING_ENGINE=auto \
-    CEIVI_POSE_ENGINE=auto \
+    CEIVI_FACE_PARSING_ENGINE=easyportrait \
     CEIVI_INPAINT_ENGINE=auto \
+    CEIVI_PREFER_FP16=1 \
+    CEIVI_CUDNN_CONV_ALGO_SEARCH=auto \
+    CEIVI_RETOUCHFORMER_PRECISION=auto \
     CEIVI_UNLOAD_HEAVY_AFTER_USE=1 \
     CEIVI_VRAM_LIMIT_MB=4500 \
     CEIVI_CPU_RAM_LIMIT_MB=2400 \
     CEIVI_ENABLE_LAMA=1 \
     CEIVI_VERIFY_WEIGHT_SHA256=1 \
     CEIVI_AUTH_MODE=off \
+    CEIVI_CORS_LOCAL_PORTS=1 \
     CEIVI_MAX_CONCURRENT_HEAVY=2 \
     CEIVI_MAX_QUEUED_JOBS=4 \
     CEIVI_MAX_UPLOAD_BYTES=33554432 \
@@ -55,7 +58,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libegl1 \
     libgles2 \
     libgomp1 \
-    libraw20 \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

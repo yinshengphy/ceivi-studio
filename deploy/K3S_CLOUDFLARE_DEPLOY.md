@@ -136,14 +136,16 @@ kubectl -n ceivi create secret generic ceivi-proxy-auth-secret \
 # 本地 Overlay 将 resources 指向 ../k3s-private-trial/proxy-auth 并挂载 ForwardAuth Middleware 即可
 ```
 
-### 权重 SHA-256 运行时核验（含可选 ABPN 权重）
+### 权重 SHA-256 运行时核验（含 ABPN 与可选 RetouchFormer）
 
-`weights-bootstrap` initContainer 会下载并按 `/app/backend/weights_manifest.json` 强制校验全部核心权重（MediaPipe 3 模型 + MODNet + BiRefNet-Lite + LaMa ONNX）。可随时执行只读完整性审计：
+`weights-bootstrap` initContainer 会下载并按 `/app/backend/weights_manifest.json` 强制校验核心权重（MediaPipe Face + SelfieMulticlass + EasyPortrait 512px + MI-GAN v2 + MODNet/BiRefNet + LaMa ONNX）；预导出的 ABPN 3 模型需置入权重 PVC。可选的深度祛瑕模型 **RetouchFormer**（`retouchformer_fp32.onnx` / GPU 用 `retouchformer_fp16.onnx`，由 `backend/tools/retouchformer/export_onnx.py` 离线导出）缺失时不会影响健康探针或严格模式，仅将 `/api/health` 中的 `features.deepRetouch` 置为 `false`。可随时执行只读完整性审计：
 
 ```bash
 POD=$(kubectl -n ceivi get pod -l app=ceivi-studio -o jsonpath='{.items[0].metadata.name}')
 kubectl -n ceivi exec "$POD" -- python3 /app/backend/download_weights.py --verify-only
 ```
+
+> **Capacitor 移动端跨域与认证提示**：后端通过 `CEIVI_CORS_ORIGINS` 默认放行 `capacitor://localhost` / `https://localhost` 与本地开发端口。若在原生 Capacitor WebView 中访问开启 `CEIVI_AUTH_MODE=cloudflare_access` 的远端服务，跨源请求可能无法自动携带 `SameSite` `CF_Authorization` Cookie，后续移动私测版需配合请求头令牌认证（如 `Cf-Access-Jwt-Assertion` / Service Token 或规划中的 Bearer Token 头认证，见 `backend/app/auth.py` TODO）。
 
 ---
 

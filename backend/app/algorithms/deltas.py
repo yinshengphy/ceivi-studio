@@ -1,14 +1,14 @@
-"""L2 Portrait Retouching Delta Generators & Clean Background Plate.
+"""L2 Portrait Retouching Delta Generators.
 
-Produces four core Ceivi Studio L2 textures:
+Produces Ceivi Studio L2 skin/portrait retouch textures:
 1. neutralGrayDelta: 128-centered Soft-Light map that evens out mid-frequency
    skin shadow/highlight blotches while leaving fine pores 100% intact.
 2. blemishDelta: Full-strength RGB image with automatic acne, erythema, freckle,
-   and specular oil-shine removal inside skin regions.
+   and specular oil-shine removal inside skin regions (ABPN local detect + inpaint).
 3. wrinkleDelta: Full-strength RGB image with targeted reduction of dark circles
    (undereye), nasolabial folds, forehead lines, crow's feet, and neck creases.
-4. cleanBgPlate: Person-free background plate via dilated person mask +
-   strict LaMa neural inpainting (zero OpenCV fallback) so body liquify never warps walls.
+4. deepRetouchDelta (optional): RetouchFormer mask-guided low-frequency fusion
+   built on top of blemishDelta when `deep_retouch=true` is requested.
 """
 
 from __future__ import annotations
@@ -49,6 +49,24 @@ def generate_blemish_delta(
     from app.algorithms.abpn_skin import run_abpn_local_blemish
 
     return run_abpn_local_blemish(rgb, faces, masks, neutral_gray_u8=neutral_gray_u8)
+
+
+def generate_deep_retouch_delta(
+    base_rgb: np.ndarray,
+    masks: Dict[str, np.ndarray],
+    faces: List[Dict[str, Any]],
+    strength: float = 0.6,
+):
+    """Optional RetouchFormer (AAAI 2024) mask-guided low-frequency deep retouch.
+
+    `base_rgb` is the ABPN-cleaned image (the blemishDelta result, i.e. after ABPN local repair +
+    neutral-gray spot blend). Returns a `DeepRetouchResult` whose `.rgb` is a full-strength RGB image
+    with the same semantics as blemishDelta (drop-in alternative) and `.imperfection_mask` the
+    full-resolution soft imperfection mask (can drive ABPN local inpainting via `guide_mask`).
+    """
+    from app.algorithms.retouchformer_skin import run_retouchformer_fusion
+
+    return run_retouchformer_fusion(base_rgb, faces, masks, strength=strength)
 
 
 def generate_wrinkle_delta(
@@ -156,34 +174,3 @@ def generate_wrinkle_delta(
     a3 = active[:, :, None]
     blended = rgb.astype(np.float32) * (1.0 - a3) + out_rgb.astype(np.float32) * a3
     return np.clip(blended, 0, 255).astype(np.uint8)
-
-
-def generate_clean_bg_plate(
-    rgb: np.ndarray,
-    person_mask: np.ndarray,
-) -> np.ndarray:
-    """Strictly generate a person-free background plate via LaMa Fourier Convolution ONNX (zero fallback)."""
-    h, w = rgb.shape[:2]
-    long_edge = max(h, w)
-    dilate_px = max(8, int(round(14 * (long_edge / 1024.0))))
-
-    fg_bin = (person_mask > 0.14).astype(np.uint8) * 255
-    if np.count_nonzero(fg_bin) == 0:
-        return rgb.copy()
-
-    fg_ratio = float(np.count_nonzero(fg_bin)) / float(h * w)
-    if fg_ratio > 0.90:
-        dilate_px = max(4, dilate_px // 3)
-
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1)
-    )
-    hole_full = cv2.dilate(fg_bin, kernel)
-
-    from app.algorithms.inpaint import _try_lama_inpaint
-
-    neural_pred = _try_lama_inpaint(rgb, hole_full)
-    alpha = feather_mask(hole_full.astype(np.float32) / 255.0, max(3, dilate_px // 3))
-    alpha3 = alpha[:, :, None]
-    plate = rgb.astype(np.float32) * (1.0 - alpha3) + neural_pred.astype(np.float32) * alpha3
-    return np.clip(plate, 0, 255).astype(np.uint8)

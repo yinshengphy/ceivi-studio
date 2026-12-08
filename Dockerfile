@@ -72,6 +72,8 @@ COPY --chown=10001:10001 --from=frontend-builder /src/frontend/dist /app/fronten
 
 USER ceivi
 EXPOSE 8000
+ARG CEIVI_BUILD_REVISION=""
+ENV CEIVI_BUILD_REVISION=${CEIVI_BUILD_REVISION}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import os
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
@@ -209,6 +210,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
     return {
         "status": status_str,
         "version": APP_VERSION,
+        "revision": os.environ.get("CEIVI_BUILD_REVISION", ""),
         "authMode": auth_guard.mode(),
         "authConfigured": auth_guard.is_configured(),
         "features": features,

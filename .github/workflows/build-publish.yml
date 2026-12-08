@@ -37,7 +37,9 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
-          build-args: CEIVI_RUN_FRONTEND_TESTS=1
+          build-args: |
+            CEIVI_RUN_FRONTEND_TESTS=1
+            CEIVI_BUILD_REVISION=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -57,7 +59,7 @@ jobs:
           for i in {1..35}; do
             test "$(docker inspect -f '{{.State.Running}}' ceivi-ci)" = true
             if docker exec ceivi-ci curl -fsS http://127.0.0.1:8000/api/health > health.json; then
-              jq -e '(.status == "ok" or .status == "degraded") and .device == "cpu"' health.json
+              jq -e --arg revision "$GITHUB_SHA" '(.status == "ok" or .status == "degraded") and .device == "cpu" and .revision == $revision' health.json
               docker exec ceivi-ci curl -fsS http://127.0.0.1:8000/ > index.html
               grep -q '/assets/' index.html
               exit 0
@@ -97,3 +99,8 @@ jobs:
           docker push "$image"
           docker tag "$image" "$IMAGE:candidate"
           docker push "$IMAGE:candidate"
+          head="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            docker tag "$image" "$IMAGE:production"
+            docker push "$IMAGE:production"
+          fi

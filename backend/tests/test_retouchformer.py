@@ -506,11 +506,14 @@ def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stub
         model_vram_limit_mb=3112,
         fixed_shape=True,
         arena_limit_mb=retouchformer_cuda_limit_mib(cuda_info),
+        cudnn_conv_use_max_workspace=False,
     )
     assert rf_provs[0][1]["gpu_mem_limit"] == 3600 * 1024 * 1024
+    assert rf_provs[0][1]["cudnn_conv_use_max_workspace"] == "0"
     # Other models remain strictly bounded by CEIVI_VRAM_LIMIT_MB (2400 MiB)
     other_provs = get_ort_providers_and_options(cuda_info, model_vram_limit_mb=3112, fixed_shape=True)
     assert other_provs[0][1]["gpu_mem_limit"] == 2400 * 1024 * 1024
+    assert "cudnn_conv_use_max_workspace" not in other_provs[0][1]
 
     # Excessive requests are capped at hardware headroom (vram_total_mb - 1200)
     monkeypatch.setenv("CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB", "9000")

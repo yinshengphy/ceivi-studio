@@ -249,6 +249,7 @@ def get_ort_providers_and_options(
     *,
     fixed_shape: bool = True,
     arena_limit_mb: int | None = None,
+    cudnn_conv_use_max_workspace: bool | None = None,
 ) -> List[Any]:
     """Return strict ONNX Runtime provider list (no silent CUDA -> CPU downgrade)."""
     if device_info.device == "cuda":
@@ -265,6 +266,8 @@ def get_ort_providers_and_options(
             "cudnn_conv_algo_search": resolve_cudnn_conv_algo_search(fixed_shape=fixed_shape),
             "do_copy_in_default_stream": True,
         }
+        if cudnn_conv_use_max_workspace is not None:
+            cuda_opts["cudnn_conv_use_max_workspace"] = "1" if cudnn_conv_use_max_workspace else "0"
         return [("CUDAExecutionProvider", cuda_opts)]
     return ["CPUExecutionProvider"]
 
@@ -273,6 +276,9 @@ def create_ort_session_options(
     intra_threads: int = 2,
     inter_threads: int = 1,
     is_cuda: bool = False,
+    *,
+    enable_mem_pattern: bool | None = None,
+    enable_mem_reuse: bool | None = None,
 ):
     """Build CPU/GPU-friendly ONNX Runtime SessionOptions."""
     import onnxruntime as ort
@@ -282,11 +288,13 @@ def create_ort_session_options(
     opts.intra_op_num_threads = intra_threads
     opts.inter_op_num_threads = inter_threads
     if is_cuda:
-        opts.enable_mem_pattern = True
+        opts.enable_mem_pattern = True if enable_mem_pattern is None else enable_mem_pattern
         opts.enable_cpu_mem_arena = True
     else:
-        opts.enable_mem_pattern = False
+        opts.enable_mem_pattern = False if enable_mem_pattern is None else enable_mem_pattern
         opts.enable_cpu_mem_arena = False
+    if enable_mem_reuse is not None:
+        opts.enable_mem_reuse = enable_mem_reuse
     return opts
 
 

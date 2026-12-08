@@ -499,14 +499,20 @@ class ModelManager:
 
             cpu_threads = ceivi_env_int("ORT_THREADS", min(4, os.cpu_count() or 2))
             is_cuda = self.device_info.device == "cuda"
+            is_retouchformer_cuda = is_cuda and name == "retouchformer"
+            # RetouchFormer is released right after use and has large chunked VRT attention tensors.
+            # Disabling static mem_reuse/mem_pattern lets BFCArena immediately recycle freed attention
+            # buffers (~2.5 GiB peak instead of >4.5 GiB on RTX 2060 6GB).
             sess_opts = create_ort_session_options(
                 intra_threads=max(1, cpu_threads),
                 inter_threads=1,
                 is_cuda=is_cuda,
+                enable_mem_pattern=False if is_retouchformer_cuda else None,
+                enable_mem_reuse=False if is_retouchformer_cuda else None,
             )
             arena_limit_mb = (
                 retouchformer_cuda_limit_mib(self.device_info)
-                if is_cuda and name == "retouchformer"
+                if is_retouchformer_cuda
                 else None
             )
             providers = get_ort_providers_and_options(
@@ -514,6 +520,7 @@ class ModelManager:
                 model_vram_limit_mb=int(spec.get("estimated_vram_mb", 1024)) + 512,
                 fixed_shape=bool(spec.get("fixed_shape", True)),
                 arena_limit_mb=arena_limit_mb,
+                cudnn_conv_use_max_workspace=False if is_retouchformer_cuda else None,
             )
             sess = ort.InferenceSession(str(path), sess_options=sess_opts, providers=providers)
             active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"

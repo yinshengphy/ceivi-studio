@@ -2,7 +2,7 @@
 
 Zero-fallback policy:
   - Always runs ONLY the single best matting model supported by the detected hardware
-    (or explicitly selected via PIXCAKE_MATTING_ENGINE):
+    (or explicitly selected via CEIVI_MATTING_ENGINE):
       * CUDA GPU (>= 2000 MB VRAM): BiRefNet-Matting Swin-L 1024px (2025, MIT)
       * Low-VRAM CUDA GPU (< 2000 MB VRAM): BEN2 Base 1024px FP16 (2025, MIT)
       * High-RAM CPU (>= 4096 MB RAM budget): BiRefNet-Lite 1024px (2024, MIT)
@@ -22,7 +22,7 @@ from app.image_utils import fast_guided_filter
 from core.device import DEVICE_INFO
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.matting")
+logger = logging.getLogger("ceivi.matting")
 
 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)

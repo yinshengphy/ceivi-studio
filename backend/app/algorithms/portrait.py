@@ -19,7 +19,7 @@ from app.image_utils import (
 )
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.portrait")
+logger = logging.getLogger("ceivi.portrait")
 
 # Canonical MediaPipe Face Mesh (468/478) polygon landmark indices
 FACE_OVAL_IDX = [

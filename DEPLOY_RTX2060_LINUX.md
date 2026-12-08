@@ -1,4 +1,4 @@
-# PixCake Web Studio — Linux + NVIDIA RTX 2060 (6GB / 12GB) 部署指南
+# Ceivi Studio (曦微影像) — Linux + NVIDIA RTX 2060 (6GB / 12GB) 部署指南
 
 本文档面向 **Ubuntu / Debian / Rocky Linux + NVIDIA RTX 2060（按 6GB VRAM 安全基线设计，兼容 12GB 版及任意 Turing / Ampere / Ada GPU）**，提供 **100% 开源模型、零闭源付费 API 依赖** 的开箱即用 GPU 加速部署方案。
 
@@ -6,13 +6,13 @@
 
 ## 1. 架构特性与 6GB 显存防 OOM 机制
 
-- **统一硬件调度（`backend/core/device.py`）**：通过环境变量 `PIXCAKE_DEVICE=auto|cuda|cpu` 自动检测 CUDA 环境。
+- **统一硬件调度（`backend/core/device.py`）**：通过环境变量 `CEIVI_DEVICE=auto|cuda|cpu` 自动检测 CUDA 环境。
   - 在无 GPU 云服务器/开发机上自动启用 `CPUExecutionProvider`；
   - 在 Linux + RTX 2060 上自动启用 `CUDAExecutionProvider`（带显存硬上限 `gpu_mem_limit` 与 `kSameAsRequested` 按需分配策略），零代码修改即可获得 **10x+ 推理加速**。
 - **6GB 显存安全调度（`backend/core/model_manager.py`）**：
-  - 默认设置安全显存预算 `PIXCAKE_VRAM_LIMIT_MB=4500`（为系统桌面/CUDA Context 预留 ~1.5GB 余量，6GB RTX 2060 永不 OOM）；
+  - 默认设置安全显存预算 `CEIVI_VRAM_LIMIT_MB=4500`（为系统桌面/CUDA Context 预留 ~1.5GB 余量，6GB RTX 2060 永不 OOM）；
   - **常驻轻型模型（总计 < 1.1 GB 显存/内存）**：MediaPipe FaceLandmarker + PoseLandmarker Lite + SelfieMulticlass + MODNet ONNX；
-  - **按需重型模型（闲置自动卸载）**：如 LaMa ONNX（~1.85 GB VRAM），仅在调用 `/api/inpaint` 时按需加载，超过 `PIXCAKE_HEAVY_IDLE_SEC=120` 秒或显存预算不足时自动 `unload_model()` + `gc.collect()` 释放显存。
+  - **按需重型模型（闲置自动卸载）**：如 LaMa ONNX（~1.85 GB VRAM），仅在调用 `/api/inpaint` 时按需加载，超过 `CEIVI_HEAVY_IDLE_SEC=120` 秒或显存预算不足时自动 `unload_model()` + `gc.collect()` 释放显存。
 
 ---
 
@@ -48,7 +48,7 @@ node -v             # 需要 Node.js >= 20（构建前端静态包）
 ### 3.2 创建独立 Python 虚拟环境并安装 CUDA GPU 依赖
 
 ```bash
-cd pixcake-web
+cd ceivi-studio
 
 # 1. 创建项目专属 venv（start.sh 会自动检测并使用 backend/.venv）
 python3 -m venv backend/.venv
@@ -83,9 +83,9 @@ npm ci && npm run build
 cd ..
 
 # 启用 RTX 2060 CUDA 加速 + LaMa ONNX 一键启动（默认监听 0.0.0.0:8000）
-PIXCAKE_DEVICE=cuda \
-PIXCAKE_VRAM_LIMIT_MB=4500 \
-PIXCAKE_ENABLE_LAMA=1 \
+CEIVI_DEVICE=cuda \
+CEIVI_VRAM_LIMIT_MB=4500 \
+CEIVI_ENABLE_LAMA=1 \
 ./start.sh --bg
 ```
 
@@ -126,7 +126,7 @@ curl -s http://127.0.0.1:8000/api/health | python3 -m json.tool
 | 扩展方向 | 推荐开源模型 | 开源协议 | FP16 峰值 VRAM | RTX 2060 耗时 | 接入方式 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | 极致发丝/婚纱半透抠图 | **BiRefNet-lite (FP16 ONNX)** | MIT | ~1.4 GB | ~65 ms | 在 `MODEL_SPECS` 注册并替换 `matting.py` 的前景推理分支 |
-| 高级路人/杂物大面积消除 | **LaMa-Fourier ONNX**（已内置支持） | Apache-2.0 | ~1.85 GB | ~55 ms | 设置 `PIXCAKE_ENABLE_LAMA=1` 即可直接启用 |
+| 高级路人/杂物大面积消除 | **LaMa-Fourier ONNX**（已内置支持） | Apache-2.0 | ~1.85 GB | ~55 ms | 设置 `CEIVI_ENABLE_LAMA=1` 即可直接启用 |
 | 暗光高感 AI 无损降噪 | **NAFNet-SIDD-width32 (FP16)** | MIT | ~1.1 GB | ~90 ms | 按 512×512 Tile 推理接入 `algorithms/enhance.py` |
 | 2x 商业画质超清重建 | **Real-ESRGAN-x2plus (FP16 Tile)** | BSD-3-Clause | ~1.3 GB | ~140 ms | 按 384px 重叠瓦片推理接入 `algorithms/enhance.py` |
 | 模糊人脸细节微恢复 | **GFPGAN v1.4 (FP16)** | Apache-2.0（含第三方组件条款） | ~1.5 GB | ~110 ms | 仅裁剪人脸 512×512 ROI 推理后泊松融合 |

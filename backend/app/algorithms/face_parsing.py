@@ -16,7 +16,7 @@ import numpy as np
 
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.face_parsing")
+logger = logging.getLogger("ceivi.face_parsing")
 
 # Official EasyPortrait BGR normalization constants from sadzip/EasyPortrait-ONNX manifest.json
 _EP_MEAN_BGR = np.array([143.55267075, 132.96705975, 126.94924335], dtype=np.float32)

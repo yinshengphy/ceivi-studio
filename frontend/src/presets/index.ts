@@ -1,5 +1,5 @@
 /**
- * Barrel exports for PixCake Web Studio Presets & File Parsers module.
+ * Barrel exports for Ceivi Studio (曦微影像) Presets & File Parsers module.
  */
 
 export {

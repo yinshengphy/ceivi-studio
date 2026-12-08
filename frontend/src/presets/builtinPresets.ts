@@ -1,5 +1,5 @@
 /**
- * PixCake Web Studio — 31 Curated Professional Built-in Presets
+ * Ceivi Studio (曦微影像) — 31 Curated Professional Built-in Presets
  *
  * Covers 5 distinct commercial retouching categories:
  *   - all_in_one (8): One-click beauty + color grading combined

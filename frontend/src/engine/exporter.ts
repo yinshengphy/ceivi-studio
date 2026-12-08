@@ -5,7 +5,7 @@ import type {
   PhotoAiAssets,
   PhotoItem,
 } from '../types/recipe';
-import { PixCakeEngine } from './PixCakeEngine';
+import { CeiviEngine } from './CeiviEngine';
 
 export interface ExportPhotoMetadata {
   blob: Blob;
@@ -31,11 +31,11 @@ const FORMAT_EXT: Record<ExportFormat, string> = {
  * Generate a clean commercial output filename for an exported photo.
  */
 export function buildExportFilename(photoName: string, format: ExportFormat): string {
-  const base = (photoName || 'pixcake_export')
+  const base = (photoName || 'ceivi_export')
     .replace(/\.[^/.]+$/, '')
     .replace(/[\\/:*?"<>|]+/g, '_')
     .trim();
-  return `${base || 'pixcake_export'}_pixcake.${FORMAT_EXT[format] ?? 'jpg'}`;
+  return `${base || 'ceivi_export'}_ceivi.${FORMAT_EXT[format] ?? 'jpg'}`;
 }
 
 function drawWatermark(
@@ -98,7 +98,7 @@ function canvasToBlob(
 
 /**
  * High-resolution WYSIWYG offline exporter:
- * Creates an isolated offscreen WebGL2 PixCakeEngine, runs the exact same 5-pass shader
+ * Creates an isolated offscreen WebGL2 CeiviEngine, runs the exact same 5-pass shader
  * pipeline at target resolution (original or `options.maxEdge`), applies optional typography
  * watermark, encodes to JPG/PNG/WebP Blob, and releases all GPU resources immediately.
  */
@@ -118,7 +118,7 @@ export async function exportPhotoWithMetadata(
       ? Math.min(4096, Math.round(options.maxEdge / cropScale))
       : 4096;
 
-  const engine = new PixCakeEngine(glCanvas, { maxPreviewEdge: loadMaxEdge });
+  const engine = new CeiviEngine(glCanvas, { maxPreviewEdge: loadMaxEdge });
   try {
     await engine.loadImage(photo.originalUrl, { maxEdge: loadMaxEdge });
     if (aiAssets) {

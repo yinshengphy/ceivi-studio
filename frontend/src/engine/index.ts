@@ -1,10 +1,11 @@
 export {
-  PixCakeEngine,
+  CeiviEngine,
+  CeiviEngine as PixCakeEngine,
   computeWhiteBalanceFromRgb,
   type EngineCapabilities,
   type EngineOptions,
   type RenderOptions,
-} from './PixCakeEngine';
+} from './CeiviEngine';
 
 export {
   exportPhotoBlob,

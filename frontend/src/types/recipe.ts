@@ -1,5 +1,5 @@
 // ============================================================================
-// PixCake Web Studio — Single Source of Truth Types & API Contracts
+// Ceivi Studio (曦微影像) — Single Source of Truth Types & API Contracts
 // Owned exclusively by `architect`. Consumed by all frontend & backend modules.
 // ============================================================================
 

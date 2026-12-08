@@ -81,7 +81,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ open, onClose })
             </div>
             <div>
               <h2 className="text-[13px] font-semibold text-[#ECEEF2]">快捷键一览</h2>
-              <p className="text-[11px] text-[#7D8594]">像素蛋糕 Web Studio 高效暗室键盘操作</p>
+              <p className="text-[11px] text-[#7D8594]">曦微影像 · Ceivi Studio 高效暗室键盘操作</p>
             </div>
           </div>
           <button

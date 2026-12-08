@@ -1,8 +1,8 @@
 """Focused E2E browser verification for both packaged NO-DEMO and DEMO-ENABLED variants.
 
 Run with:
-  PIXCAKE_URL=http://127.0.0.1:8000 PIXCAKE_EXPECT_DEMO=0 pytest -v -s tests/e2e/test_no_demo_and_demo_variants.py
-  PIXCAKE_URL=http://127.0.0.1:8000 PIXCAKE_EXPECT_DEMO=1 pytest -v -s tests/e2e/test_no_demo_and_demo_variants.py
+  CEIVI_URL=http://127.0.0.1:8000 CEIVI_EXPECT_DEMO=0 pytest -v -s tests/e2e/test_no_demo_and_demo_variants.py
+  CEIVI_URL=http://127.0.0.1:8000 CEIVI_EXPECT_DEMO=1 pytest -v -s tests/e2e/test_no_demo_and_demo_variants.py
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-BASE_URL = os.environ.get("PIXCAKE_URL", "http://127.0.0.1:8000").rstrip("/")
-EXPECT_DEMO = os.environ.get("PIXCAKE_EXPECT_DEMO", "0").strip() == "1"
+BASE_URL = os.environ.get("CEIVI_URL", "http://127.0.0.1:8000").rstrip("/")
+EXPECT_DEMO = os.environ.get("CEIVI_EXPECT_DEMO", "0").strip() == "1"
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCREENSHOT_DIR = Path(__file__).resolve().parent / "screenshots_variants"
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)

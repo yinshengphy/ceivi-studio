@@ -2,9 +2,9 @@
 #
 # Prerequisites on K3s node:
 #   - NVIDIA Container Toolkit & k8s-device-plugin installed (`runtimeClassName: nvidia`)
-#   - Built/imported GPU image: `pixcake-web:2.9.0-cuda-amd64` (built from `Dockerfile.cuda`)
+#   - Built/imported GPU image: `ceivi-studio:3.0.0-cuda-amd64` (built from `Dockerfile.cuda`)
 #   - Note: On a single RTX 2060 6GB node also running Ollama, either pause Ollama during
-#     retouching sessions or ensure `PIXCAKE_UNLOAD_HEAVY_AFTER_USE=1` + `PIXCAKE_VRAM_LIMIT_MB=3600`
+#     retouching sessions or ensure `CEIVI_UNLOAD_HEAVY_AFTER_USE=1` + `CEIVI_VRAM_LIMIT_MB=3600`
 #     (or enable NVIDIA MPS / time-slicing) so total VRAM fits inside 6 GiB.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -16,11 +16,11 @@ patches:
   - target:
       version: v1
       kind: ConfigMap
-      name: pixcake-config
-      namespace: pixcake
+      name: ceivi-config
+      namespace: ceivi
     patch: |-
       - op: replace
-        path: /data/PIXCAKE_DEVICE
+        path: /data/CEIVI_DEVICE
         value: "cuda"
       - op: replace
         path: /data/NVIDIA_VISIBLE_DEVICES
@@ -29,30 +29,30 @@ patches:
         path: /data/NVIDIA_DRIVER_CAPABILITIES
         value: "compute,utility"
       - op: replace
-        path: /data/PIXCAKE_MATTING_ENGINE
+        path: /data/CEIVI_MATTING_ENGINE
         value: "auto"
       - op: replace
-        path: /data/PIXCAKE_VRAM_LIMIT_MB
+        path: /data/CEIVI_VRAM_LIMIT_MB
         value: "4500"
       - op: replace
-        path: /data/PIXCAKE_UNLOAD_HEAVY_AFTER_USE
+        path: /data/CEIVI_UNLOAD_HEAVY_AFTER_USE
         value: "1"
   - target:
       group: apps
       version: v1
       kind: Deployment
-      name: pixcake-web
-      namespace: pixcake
+      name: ceivi-studio
+      namespace: ceivi
     patch: |-
       - op: add
         path: /spec/template/spec/runtimeClassName
         value: "nvidia"
       - op: replace
         path: /spec/template/spec/initContainers/0/image
-        value: "pixcake-web:2.9.0-cuda-amd64"
+        value: "ceivi-studio:3.0.0-cuda-amd64"
       - op: replace
         path: /spec/template/spec/containers/0/image
-        value: "pixcake-web:2.9.0-cuda-amd64"
+        value: "ceivi-studio:3.0.0-cuda-amd64"
       - op: add
         path: /spec/template/spec/containers/0/resources/limits/nvidia.com~1gpu
         value: "1"

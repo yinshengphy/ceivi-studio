@@ -1,6 +1,6 @@
 """L2 Portrait Retouching Delta Generators & Clean Background Plate.
 
-Produces four core PixCake L2 textures:
+Produces four core Ceivi Studio L2 textures:
 1. neutralGrayDelta: 128-centered Soft-Light map that evens out mid-frequency
    skin shadow/highlight blotches while leaving fine pores 100% intact.
 2. blemishDelta: Full-strength RGB image with automatic acne, erythema, freckle,

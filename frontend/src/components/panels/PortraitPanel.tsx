@@ -176,7 +176,7 @@ export const PortraitPanel: React.FC = () => {
 
   return (
     <div className="flex flex-col" data-testid="portrait-panel">
-      {/* Multi-Face Selector & Per-Face Override Header (Signature PixCake Feature) */}
+      {/* Multi-Face Selector & Per-Face Override Header (Signature Ceivi Studio Feature) */}
       <div
         className="px-3 py-2.5 border-b border-white/[0.07] bg-[#16181D] flex flex-col gap-2"
         data-testid="face-selector-bar"

@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FolderUp, ImagePlus, Loader2, MoveHorizontal, Sparkles } from 'lucide-react';
 import {
-  PixCakeEngine,
+  CeiviEngine,
   computeWhiteBalanceFromRgb,
-} from '../../engine/PixCakeEngine';
+} from '../../engine/CeiviEngine';
 import { computeHistogram } from '../../engine/histogram';
 import { useEditorStore } from '../../store/useEditorStore';
 import {
@@ -131,7 +131,7 @@ export const CanvasViewport: React.FC = () => {
   const eraseVisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const eraseMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const engineRef = useRef<PixCakeEngine | null>(null);
+  const engineRef = useRef<CeiviEngine | null>(null);
   const origImgRef = useRef<HTMLImageElement | null>(null);
   const loadedPhotoIdRef = useRef<string | null>(null);
   const lastSentAiAssetsRef = useRef<unknown>(null);
@@ -216,12 +216,12 @@ export const CanvasViewport: React.FC = () => {
     [setHistogram]
   );
 
-  // Initialize WebGL2 PixCakeEngine once on mount
+  // Initialize WebGL2 CeiviEngine once on mount
   useEffect(() => {
     const canvas = mainCanvasRef.current;
     if (!canvas) return;
     try {
-      const engine = new PixCakeEngine(canvas, {
+      const engine = new CeiviEngine(canvas, {
         maxPreviewEdge: 2400,
         onRender: (c) => {
           scheduleHistogramUpdate(c);
@@ -252,7 +252,7 @@ export const CanvasViewport: React.FC = () => {
     }
   }, [activePhoto?.id, activePhoto?.aiAssets.status, triggerAnalyzePortrait]);
 
-  // Load photo image into PixCakeEngine & cache original HTMLImageElement for Before canvas
+  // Load photo image into CeiviEngine & cache original HTMLImageElement for Before canvas
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;

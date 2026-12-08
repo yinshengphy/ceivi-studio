@@ -80,13 +80,13 @@ class ByteReservation:
 
 class AdmissionController:
     def __init__(self) -> None:
+        from core.env import ceivi_env_int
+
         self._lock = threading.Lock()
-        self.max_concurrent_heavy = int(os.environ.get("PIXCAKE_MAX_CONCURRENT_HEAVY", "2"))
-        self.max_queued_jobs = int(os.environ.get("PIXCAKE_MAX_QUEUED_JOBS", "4"))
-        self.max_upload_bytes = int(os.environ.get("PIXCAKE_MAX_UPLOAD_BYTES", str(32 * 1024 * 1024)))
-        self.max_inflight_upload_bytes = int(
-            os.environ.get("PIXCAKE_MAX_INFLIGHT_UPLOAD_BYTES", str(64 * 1024 * 1024))
-        )
+        self.max_concurrent_heavy = ceivi_env_int("MAX_CONCURRENT_HEAVY", 2)
+        self.max_queued_jobs = ceivi_env_int("MAX_QUEUED_JOBS", 4)
+        self.max_upload_bytes = ceivi_env_int("MAX_UPLOAD_BYTES", 32 * 1024 * 1024)
+        self.max_inflight_upload_bytes = ceivi_env_int("MAX_INFLIGHT_UPLOAD_BYTES", 64 * 1024 * 1024)
         self._active_heavy = 0
         self._inflight_upload_bytes = 0
 

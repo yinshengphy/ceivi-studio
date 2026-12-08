@@ -1,4 +1,4 @@
-"""PixCake Web Studio — FastAPI Backend & L2 Open-Source AI Vision Engine.
+"""Ceivi Studio (曦微影像) — FastAPI Backend & L2 Open-Source AI Vision Engine.
 
 All 11 API routes are 100% aligned with `frontend/src/types/recipe.ts` and `aiClient.ts`.
 Supports automatic CUDA (Linux RTX 2060 6GB VRAM safe) & CPU execution via `core/device.py`.
@@ -56,15 +56,15 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("pixcake.api")
+logger = logging.getLogger("ceivi.api")
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "3.0.0"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
-        "Starting PixCake Web Studio backend (%s, strict_no_fallback=%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, face_parsing=%s, pose=%s, inpaint=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
+        "Starting Ceivi Studio (曦微影像) backend (%s, strict_no_fallback=%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, face_parsing=%s, pose=%s, inpaint=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
         APP_VERSION,
         DEVICE_INFO.strict_no_fallback,
         DEVICE_INFO.device,
@@ -82,13 +82,13 @@ async def lifespan(_app: FastAPI):
     )
     model_manager.warmup_resident_models()
     yield
-    logger.info("Shutting down PixCake Web Studio jobs & models cleanly...")
+    logger.info("Shutting down Ceivi Studio jobs & models cleanly...")
     job_manager.shutdown()
     model_manager.shutdown()
 
 
 app = FastAPI(
-    title="PixCake Web Studio L2 AI Engine",
+    title="Ceivi Studio (曦微影像) L2 AI Engine",
     version=APP_VERSION,
     lifespan=lifespan,
 )
@@ -776,7 +776,7 @@ def export_batch_zip(files: List[UploadFile] = File(...)) -> Response:
                 buf,
                 media_type="application/zip",
                 headers={
-                    "Content-Disposition": 'attachment; filename="pixcake_batch_export.zip"',
+                    "Content-Disposition": 'attachment; filename="ceivi_batch_export.zip"',
                 },
             )
 
@@ -814,7 +814,7 @@ def serve_frontend_spa(full_path: str):
         return JSONResponse(
             status_code=200,
             content={
-                "service": "PixCake Web Studio L2 Backend",
+                "service": "Ceivi Studio (曦微影像) L2 Backend",
                 "status": "ok",
                 "note": "frontend/dist not built yet. Run `npm run build` in frontend/ or open Vite dev server.",
             },

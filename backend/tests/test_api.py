@@ -1,4 +1,4 @@
-"""Comprehensive pytest suite for all 11 PixCake Web Studio L2 AI API routes.
+"""Comprehensive pytest suite for all 11 Ceivi Studio (曦微影像) L2 AI API routes.
 
 Validates:
 - Real HTTP 200 responses aligned with frontend/src/types/recipe.ts contracts

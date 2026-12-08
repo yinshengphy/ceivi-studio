@@ -17,7 +17,7 @@ from PIL import ExifTags, Image, ImageOps
 from app.config import MAX_RAW_PROXY_LONG_EDGE
 from app.image_utils import resize_long_edge
 
-logger = logging.getLogger("pixcake.raw")
+logger = logging.getLogger("ceivi.raw")
 
 RAW_EXTENSIONS = {
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf",

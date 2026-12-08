@@ -1,29 +1,29 @@
 services:
-  pixcake-web:
+  ceivi-studio:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        PIXCAKE_INCLUDE_DEMO_ASSETS: "${PIXCAKE_INCLUDE_DEMO_ASSETS:-0}"
-    image: pixcake-web:2.9.0-cpu-amd64
-    container_name: pixcake-web-cpu
+        CEIVI_INCLUDE_DEMO_ASSETS: "${CEIVI_INCLUDE_DEMO_ASSETS:-0}"
+    image: ceivi-studio:3.0.0-cpu-amd64
+    container_name: ceivi-studio-cpu
     restart: unless-stopped
     ports:
-      - "${PIXCAKE_PORT:-8000}:8000"
+      - "${CEIVI_PORT:-8000}:8000"
     environment:
-      PIXCAKE_DEVICE: "cpu"
-      PIXCAKE_MATTING_ENGINE: "${PIXCAKE_MATTING_ENGINE:-auto}"
-      PIXCAKE_FACE_PARSING_ENGINE: "${PIXCAKE_FACE_PARSING_ENGINE:-auto}"
-      PIXCAKE_POSE_ENGINE: "${PIXCAKE_POSE_ENGINE:-auto}"
-      PIXCAKE_INPAINT_ENGINE: "${PIXCAKE_INPAINT_ENGINE:-auto}"
-      PIXCAKE_UNLOAD_HEAVY_AFTER_USE: "1"
-      PIXCAKE_VERIFY_WEIGHT_SHA256: "1"
-      PIXCAKE_AUTH_MODE: "${PIXCAKE_AUTH_MODE:-off}"
+      CEIVI_DEVICE: "cpu"
+      CEIVI_MATTING_ENGINE: "${CEIVI_MATTING_ENGINE:-auto}"
+      CEIVI_FACE_PARSING_ENGINE: "${CEIVI_FACE_PARSING_ENGINE:-auto}"
+      CEIVI_POSE_ENGINE: "${CEIVI_POSE_ENGINE:-auto}"
+      CEIVI_INPAINT_ENGINE: "${CEIVI_INPAINT_ENGINE:-auto}"
+      CEIVI_UNLOAD_HEAVY_AFTER_USE: "1"
+      CEIVI_VERIFY_WEIGHT_SHA256: "1"
+      CEIVI_AUTH_MODE: "${CEIVI_AUTH_MODE:-off}"
       NVIDIA_VISIBLE_DEVICES: "none"
     volumes:
-      - pixcake_weights:/app/backend/weights
-      - pixcake_cache:/app/backend/cache
+      - ceivi_weights:/app/backend/weights
+      - ceivi_cache:/app/backend/cache
 
 volumes:
-  pixcake_weights:
-  pixcake_cache:
+  ceivi_weights:
+  ceivi_cache:

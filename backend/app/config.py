@@ -1,15 +1,16 @@
-"""Backend configuration for PixCake Web Studio (v2.8.0 Next-Gen Open-Source Engine)."""
+"""Backend configuration for Ceivi Studio / 曦微影像 (v3.0.0 Strict Hardware-Best Engine)."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
+
+from core.env import ceivi_env_int, ceivi_env_str
 
 # Project directories
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = BACKEND_DIR.parent
-WEIGHTS_DIR = Path(os.environ.get("PIXCAKE_WEIGHTS_DIR", BACKEND_DIR / "weights"))
-CACHE_DIR = Path(os.environ.get("PIXCAKE_CACHE_DIR", BACKEND_DIR / "cache"))
+WEIGHTS_DIR = Path(ceivi_env_str("WEIGHTS_DIR", str(BACKEND_DIR / "weights")))
+CACHE_DIR = Path(ceivi_env_str("CACHE_DIR", str(BACKEND_DIR / "cache")))
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 DEMO_DIR = PROJECT_ROOT / "frontend" / "public" / "demo"
 
@@ -18,11 +19,11 @@ WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Runtime limits & tuning
-MAX_ANALYSIS_LONG_EDGE = int(os.environ.get("PIXCAKE_MAX_ANALYSIS_DIM", "1024"))
-MAX_MASK_LONG_EDGE = int(os.environ.get("PIXCAKE_MAX_MASK_DIM", "1024"))
-MAX_RAW_PROXY_LONG_EDGE = int(os.environ.get("PIXCAKE_MAX_RAW_DIM", "2048"))
-MEMORY_CACHE_MAX_ITEMS = int(os.environ.get("PIXCAKE_MEM_CACHE_ITEMS", "64"))
-DISK_CACHE_MAX_DIRS = int(os.environ.get("PIXCAKE_DISK_CACHE_DIRS", "128"))
+MAX_ANALYSIS_LONG_EDGE = ceivi_env_int("MAX_ANALYSIS_DIM", 1024)
+MAX_MASK_LONG_EDGE = ceivi_env_int("MAX_MASK_DIM", 1024)
+MAX_RAW_PROXY_LONG_EDGE = ceivi_env_int("MAX_RAW_DIM", 2048)
+MEMORY_CACHE_MAX_ITEMS = ceivi_env_int("MEM_CACHE_ITEMS", 64)
+DISK_CACHE_MAX_DIRS = ceivi_env_int("DISK_CACHE_DIRS", 128)
 
 # 100% Open-Source Commercial-Safe Model Registry (MIT / Apache-2.0, zero paid APIs)
 # Designed for Linux CUDA GPUs (e.g. RTX 2060 6GB+) and CPU hosts in strict zero-fallback hardware-best mode.
@@ -45,7 +46,7 @@ MODEL_SPECS = {
         "resident": False,
         "estimated_vram_mb": 160,
         "auto_download": False,
-        "description": "Legacy MediaPipe Pose Landmarker Lite (unused under v2.9.0 strict RTMW-x policy)",
+        "description": "Legacy MediaPipe Pose Landmarker Lite (unused under strict RTMW-x policy)",
     },
     "mediapipe_selfie_multiclass": {
         "filename": "selfie_multiclass_256x256.tflite",
@@ -65,7 +66,7 @@ MODEL_SPECS = {
         "resident": False,
         "resident_on_cuda": False,
         "estimated_vram_mb": 720,
-        "auto_download": os.environ.get("PIXCAKE_MATTING_ENGINE", "").strip().lower() == "ben2",
+        "auto_download": ceivi_env_str("MATTING_ENGINE", "").strip().lower() == "ben2",
         "description": "BEN2 Base 1024px FP16 (2025, MIT) Confidence-Guided Refiner Matting (low-VRAM CUDA primary)",
     },
     "birefnet_matting": {
@@ -77,8 +78,8 @@ MODEL_SPECS = {
         "resident_on_cuda": True,
         "estimated_vram_mb": 1650,
         "auto_download": (
-            os.environ.get("PIXCAKE_MATTING_ENGINE", "auto").strip().lower() in ("birefnet_matting", "birefnet")
-            or os.environ.get("PIXCAKE_DEVICE", "auto").strip().lower() == "cuda"
+            ceivi_env_str("MATTING_ENGINE", "auto").strip().lower() in ("birefnet_matting", "birefnet")
+            or ceivi_env_str("DEVICE", "auto").strip().lower() == "cuda"
         ),
         "description": "BiRefNet-Matting Swin-L 1024px (2025, MIT) Ultra Hair-Strand Alpha Matting (strict CUDA primary)",
     },
@@ -174,7 +175,7 @@ MODEL_SPECS = {
         "engine": "onnxruntime",
         "resident": False,
         "estimated_vram_mb": 1850,
-        "auto_download": os.environ.get("PIXCAKE_ENABLE_LAMA", "1") == "1",
+        "auto_download": ceivi_env_str("ENABLE_LAMA", "1") == "1",
         "description": "LaMa Large Mask Fourier Inpainting ONNX (clean background plate & large-area eraser, auto-evicted on 6GB VRAM)",
     },
     "modnet_portrait_matting": {

@@ -158,10 +158,10 @@ export function computeWhiteBalanceFromRgb(
 }
 
 /**
- * High-compatibility 60fps Non-Destructive WebGL2 Image Rendering Engine for PixCake Web Studio.
+ * High-compatibility 60fps Non-Destructive WebGL2 Image Rendering Engine for Ceivi Studio (曦微影像).
  * Automatically negotiates RGBA16F floating-point FBOs with zero-crash fallback to RGBA8 on SwiftShader.
  */
-export class PixCakeEngine {
+export class CeiviEngine {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
   private maxPreviewEdge: number;
@@ -277,7 +277,7 @@ export class PixCakeEngine {
     });
 
     if (!gl) {
-      throw new Error('PixCakeEngine requires WebGL2 support, which is unavailable in this browser.');
+      throw new Error('CeiviEngine requires WebGL2 support, which is unavailable in this browser.');
     }
 
     this.gl = gl;
@@ -1935,7 +1935,7 @@ export class PixCakeEngine {
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
       const log = gl.getShaderInfoLog(shader) || 'Unknown shader compile error';
       gl.deleteShader(shader);
-      throw new Error(`[PixCakeEngine] Shader compile failed (${label}): ${log}`);
+      throw new Error(`[CeiviEngine] Shader compile failed (${label}): ${log}`);
     }
     return shader;
   }
@@ -1953,7 +1953,7 @@ export class PixCakeEngine {
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
       const log = gl.getProgramInfoLog(program) || 'Unknown link error';
       gl.deleteProgram(program);
-      throw new Error(`[PixCakeEngine] Program link failed (${label}): ${log}`);
+      throw new Error(`[CeiviEngine] Program link failed (${label}): ${log}`);
     }
     return { program, uniforms: new Map() };
   }

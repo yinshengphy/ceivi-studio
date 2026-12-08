@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: pixcake
+  name: ceivi
   labels:
-    app.kubernetes.io/name: pixcake-web
-    app.kubernetes.io/part-of: pixcake-studio
+    app.kubernetes.io/name: ceivi-studio
+    app.kubernetes.io/part-of: ceivi-studio

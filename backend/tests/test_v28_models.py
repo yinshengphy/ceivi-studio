@@ -156,11 +156,11 @@ def test_v28_migan_inpaint_live():
 
 
 def test_v28_health_and_portrait_api_contract():
-    """/api/health exposes v2.9.0 strict hardware-best engines and /api/analyze/portrait returns `poses` + 15 masks."""
+    """/api/health exposes v3.0.0 strict hardware-best engines and /api/analyze/portrait returns `poses` + 15 masks."""
     h_resp = client.get("/api/health")
     assert h_resp.status_code == 200
     h_data = h_resp.json()
-    assert h_data["version"] == APP_VERSION == "2.9.0"
+    assert h_data["version"] == APP_VERSION == "3.0.0"
     assert h_data["strict_no_fallback"] is True
     assert h_data["matting_engine"] in ("ben2", "birefnet_matting", "birefnet_lite", "modnet")
     assert h_data["face_parsing_engine"] == "easyportrait"
@@ -191,14 +191,14 @@ def test_v29_strict_no_fallback_hardware_best_policy():
     from core.model_manager import StrictModelUnavailableError
 
     # 1. Hardware-best matting selection matrix
-    with mock.patch.dict(os.environ, {"PIXCAKE_MATTING_ENGINE": "auto"}):
+    with mock.patch.dict(os.environ, {"CEIVI_MATTING_ENGINE": "auto"}):
         assert _resolve_matting_engine(use_cuda=True, vram_limit_mb=4500, cpu_ram_limit_mb=2400) == "birefnet_matting"
         assert _resolve_matting_engine(use_cuda=True, vram_limit_mb=1500, cpu_ram_limit_mb=2400) == "ben2"
         assert _resolve_matting_engine(use_cuda=False, vram_limit_mb=0, cpu_ram_limit_mb=4096) == "birefnet_lite"
         assert _resolve_matting_engine(use_cuda=False, vram_limit_mb=0, cpu_ram_limit_mb=2400) == "modnet"
 
-    # 2. Explicit PIXCAKE_DEVICE=cuda without CUDAExecutionProvider MUST fail loudly (zero CPU fallback)
-    with mock.patch.dict(os.environ, {"PIXCAKE_DEVICE": "cuda"}), mock.patch(
+    # 2. Explicit CEIVI_DEVICE=cuda without CUDAExecutionProvider MUST fail loudly (zero CPU fallback)
+    with mock.patch.dict(os.environ, {"CEIVI_DEVICE": "cuda"}), mock.patch(
         "core.device._detect_ort_providers", return_value=("CPUExecutionProvider",)
     ):
         with pytest.raises(RuntimeError, match="Silent fallback to CPU is disabled"):

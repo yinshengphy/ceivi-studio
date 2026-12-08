@@ -94,19 +94,20 @@ export const TopBar: React.FC<TopBarProps> = ({
       {/* Left: Brand Logo + Import */}
       <div className="flex items-center gap-2.5 min-w-0 shrink-0">
         <div className="flex items-center gap-2">
-          {/* PixCake Studio Stylized Emblem */}
+          {/* Ceivi Studio Stylized Aperture Emblem */}
           <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#FFB84D] via-[#F5A623] to-[#C9790B] flex items-center justify-center shadow-[0_2px_10px_rgba(245,166,35,0.32)] shrink-0">
             <svg viewBox="0 0 24 24" className="w-4 h-4 text-[#111214]" fill="currentColor">
-              <path d="M12 2.8L4.2 7.3v9.4L12 21.2l7.8-4.5V7.3L12 2.8zm0 2.3l5.2 3-5.2 3-5.2-3 5.2-3zM6.2 9.9l4.8 2.8v5.5l-4.8-2.8V9.9zm6.8 8.3v-5.5l4.8-2.8v5.5L13 18.2z" />
+              <path d="M16.8 7.5a6.5 6.5 0 1 0 0 9l-2.1-1.9a3.7 3.7 0 1 1 0-5.2l2.1-1.9z" />
+              <circle cx="17.6" cy="12" r="1.8" />
             </svg>
           </div>
           <div className="flex flex-col leading-none">
             <div className="flex items-center gap-1.5">
               <span className="text-[13px] font-semibold tracking-tight text-[#F1F3F5] whitespace-nowrap">
-                像素蛋糕
+                曦微影像
               </span>
               <span className="text-[10px] font-semibold tracking-wide px-1.5 py-[1.5px] rounded bg-[#F5A623]/15 text-[#FFB84D] border border-[#F5A623]/30 whitespace-nowrap">
-                Web Studio
+                Ceivi Studio
               </span>
             </div>
             <span className="text-[9.5px] text-[#6E7685] mt-0.5 whitespace-nowrap">

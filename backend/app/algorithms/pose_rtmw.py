@@ -16,7 +16,7 @@ import numpy as np
 
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.pose_rtmw")
+logger = logging.getLogger("ceivi.pose_rtmw")
 
 _RTMW_W = 288
 _RTMW_H = 384

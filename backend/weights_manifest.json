@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1.1",
   "appVersion": "2.9.0",
-  "note": "Pinned SHA-256 integrity manifest for all 100% commercial-safe open-source weights (MIT / Apache-2.0). Verified at download and model load when PIXCAKE_VERIFY_WEIGHT_SHA256=1 (default).",
+  "note": "Pinned SHA-256 integrity manifest for all 100% commercial-safe open-source weights (MIT / Apache-2.0). Verified at download and model load when CEIVI_VERIFY_WEIGHT_SHA256=1 (default).",
   "models": {
     "mediapipe_face_landmarker": {
       "filename": "face_landmarker.task",

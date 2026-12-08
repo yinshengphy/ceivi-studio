@@ -31,7 +31,7 @@ export default defineConfig({
     react(),
     tailwindcss(),
     {
-      name: 'pixcake-strip-disabled-demos',
+      name: 'ceivi-strip-disabled-demos',
       closeBundle() {
         if (process.env.VITE_DISABLE_DEMO_ASSETS === '1') {
           const outDemoDir = path.resolve(__dirname, 'dist/demo');

@@ -1,6 +1,6 @@
 """Fail-closed authentication guard for private HTTPS trials behind Cloudflare Access or an Auth Proxy.
 
-Modes (`PIXCAKE_AUTH_MODE`):
+Modes (`CEIVI_AUTH_MODE`, legacy `PIXCAKE_AUTH_MODE` alias accepted):
   - `off`               : Disabled (local development / automated unit tests only).
   - `cloudflare_access` : Cryptographically verifies Cloudflare Access RS256 JWT
                           (`Cf-Access-Jwt-Assertion` header or `CF_Authorization` cookie)
@@ -14,7 +14,7 @@ Modes (`PIXCAKE_AUTH_MODE`):
 
 Protected surface:
   - ALL `/api/*` endpoints, including uploads, `/api/jobs/*`, and `/api/cache/*`!
-  - Optionally frontend `/` routes when `PIXCAKE_AUTH_PROTECT_FRONTEND=1`.
+  - Optionally frontend `/` routes when `CEIVI_AUTH_PROTECT_FRONTEND=1`.
   - ONLY `/api/health` and `/api/healthz` remain probe-accessible unauthenticated, and
     return sanitized minimal health JSON when unauthenticated in protected modes.
 """
@@ -25,7 +25,6 @@ import base64
 import hmac
 import json
 import logging
-import os
 import threading
 import time
 import urllib.request
@@ -36,7 +35,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import Request
 
-logger = logging.getLogger("pixcake.auth")
+from core.env import ceivi_env_str
+
+logger = logging.getLogger("ceivi.auth")
 
 
 @dataclass(frozen=True)
@@ -70,14 +71,14 @@ class FailClosedAuthGuard:
         self._jwks_ttl_sec: float = 300.0
 
     def mode(self) -> str:
-        raw = os.environ.get("PIXCAKE_AUTH_MODE", "off").strip().lower()
+        raw = ceivi_env_str("AUTH_MODE", "off").strip().lower()
         if raw in ("off", "cloudflare_access", "proxy_header"):
             return raw
         # Unknown mode -> fail closed!
         return "invalid"
 
     def protect_frontend(self) -> bool:
-        val = os.environ.get("PIXCAKE_AUTH_PROTECT_FRONTEND", "0").strip().lower()
+        val = ceivi_env_str("AUTH_PROTECT_FRONTEND", "0").strip().lower()
         return val in ("1", "true", "yes", "on")
 
     def is_enabled(self) -> bool:
@@ -88,11 +89,11 @@ class FailClosedAuthGuard:
         if m == "off":
             return True
         if m == "cloudflare_access":
-            team = os.environ.get("PIXCAKE_CF_ACCESS_TEAM_DOMAIN", "").strip()
-            aud = os.environ.get("PIXCAKE_CF_ACCESS_AUD", "").strip()
+            team = ceivi_env_str("CF_ACCESS_TEAM_DOMAIN", "").strip()
+            aud = ceivi_env_str("CF_ACCESS_AUD", "").strip()
             return bool(team and aud)
         if m == "proxy_header":
-            secret = os.environ.get("PIXCAKE_PROXY_SHARED_SECRET", "").strip()
+            secret = ceivi_env_str("PROXY_SHARED_SECRET", "").strip()
             return len(secret) >= 16
         return False
 
@@ -108,15 +109,15 @@ class FailClosedAuthGuard:
                 return dict(self._jwks_keys)
 
         # Optional static JWKS JSON (for air-gapped CI / offline deterministic testing)
-        static_json = os.environ.get("PIXCAKE_CF_ACCESS_JWKS_JSON", "").strip()
+        static_json = ceivi_env_str("CF_ACCESS_JWKS_JSON", "").strip()
         if static_json:
             data = json.loads(static_json)
         else:
-            team = os.environ.get("PIXCAKE_CF_ACCESS_TEAM_DOMAIN", "").strip().rstrip("/")
+            team = ceivi_env_str("CF_ACCESS_TEAM_DOMAIN", "").strip().rstrip("/")
             if not team.startswith("https://"):
                 team = f"https://{team}"
             url = f"{team}/cdn-cgi/access/certs"
-            req = urllib.request.Request(url, headers={"User-Agent": "PixCakeWebStudio/2.6.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "CeiviStudio/3.0.0"})
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
 
@@ -136,8 +137,8 @@ class FailClosedAuthGuard:
         return dict(keys)
 
     def _verify_cloudflare_jwt(self, token: str) -> AuthResult:
-        team = os.environ.get("PIXCAKE_CF_ACCESS_TEAM_DOMAIN", "").strip().rstrip("/")
-        aud_expected = os.environ.get("PIXCAKE_CF_ACCESS_AUD", "").strip()
+        team = ceivi_env_str("CF_ACCESS_TEAM_DOMAIN", "").strip().rstrip("/")
+        aud_expected = ceivi_env_str("CF_ACCESS_AUD", "").strip()
         if not team or not aud_expected:
             return AuthResult(
                 authenticated=False,
@@ -210,22 +211,24 @@ class FailClosedAuthGuard:
         return AuthResult(authenticated=True, status_code=200, subject=subject)
 
     def _verify_proxy_header(self, request: Request) -> AuthResult:
-        expected_secret = os.environ.get("PIXCAKE_PROXY_SHARED_SECRET", "").strip()
+        expected_secret = ceivi_env_str("PROXY_SHARED_SECRET", "").strip()
         if len(expected_secret) < 16:
             return AuthResult(
                 authenticated=False,
                 status_code=503,
-                reason="Authentication misconfigured (fail-closed): PIXCAKE_PROXY_SHARED_SECRET not set (>=16 chars).",
+                reason="Authentication misconfigured (fail-closed): CEIVI_PROXY_SHARED_SECRET not set (>=16 chars).",
             )
 
-        secret_hdr = os.environ.get("PIXCAKE_PROXY_SECRET_HEADER", "X-PixCake-Proxy-Secret").strip()
-        user_hdr = os.environ.get("PIXCAKE_AUTH_USER_HEADER", "X-Forwarded-User").strip()
+        secret_hdr = ceivi_env_str("PROXY_SECRET_HEADER", "X-Ceivi-Proxy-Secret").strip()
+        user_hdr = ceivi_env_str("AUTH_USER_HEADER", "X-Forwarded-User").strip()
 
         provided_secret = request.headers.get(secret_hdr, "").strip()
+        if not provided_secret and secret_hdr == "X-Ceivi-Proxy-Secret":
+            provided_secret = request.headers.get("X-PixCake-Proxy-Secret", "").strip()
         if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
             return AuthResult(authenticated=False, status_code=401, reason="Authentication required.")
 
-        require_user = os.environ.get("PIXCAKE_PROXY_REQUIRE_USER_HEADER", "1").strip().lower() not in (
+        require_user = ceivi_env_str("PROXY_REQUIRE_USER_HEADER", "1").strip().lower() not in (
             "0",
             "false",
             "no",
@@ -249,7 +252,7 @@ class FailClosedAuthGuard:
             return AuthResult(
                 authenticated=False,
                 status_code=503,
-                reason="Invalid PIXCAKE_AUTH_MODE configured (fail-closed).",
+                reason="Invalid CEIVI_AUTH_MODE configured (fail-closed).",
             )
         if m == "cloudflare_access":
             token = request.headers.get("Cf-Access-Jwt-Assertion", "").strip()

@@ -556,7 +556,7 @@ describe('Preset Engine: Interpolation, Scope Isolation, Custom Presets & Share 
     expect(JSON.stringify(current)).toBe(snapshotBefore);
   });
 
-  it('creates custom presets from edited recipes and roundtrips PIXCAKE-V1 share codes losslessly', () => {
+  it('creates custom presets from edited recipes and roundtrips CEIVI-V1 share codes losslessly', () => {
     const filmPreset = BUILTIN_PRESETS.find((p) => p.id === 'film_wong_kar_wai') ??
       BUILTIN_PRESETS.find((p) => p.id === 'style_wong_kar_wai')!;
     let edited = applyPresetToRecipe(createDefaultRecipe(), filmPreset, 100);
@@ -576,7 +576,7 @@ describe('Preset Engine: Interpolation, Scope Isolation, Custom Presets & Share 
     expect(custom.recipePatch.portrait?.global?.blemish?.acne).toBe(72);
     expect(custom.recipePatch.bodyBg?.clothing?.dewrinkle).toBe(60);
 
-    // Encode to PIXCAKE-V1 share code
+    // Encode to CEIVI-V1 share code
     const code = encodePresetShareCode(custom);
     expect(code.startsWith(SHARE_CODE_PREFIX)).toBe(true);
     // Compact because built-in LUT is referenced by lutStyleId instead of embedding base64 PNG
@@ -601,7 +601,7 @@ describe('Preset Engine: Interpolation, Scope Isolation, Custom Presets & Share 
 
     // Error handling for bad share codes
     expect(() => decodePresetShareCode('')).toThrow();
-    expect(() => decodePresetShareCode('INVALID-CODE')).toThrow(/PIXCAKE-V1:/);
-    expect(() => decodePresetShareCode('PIXCAKE-V1:!!!not-valid-base64!!!')).toThrow();
+    expect(() => decodePresetShareCode('INVALID-CODE')).toThrow(/CEIVI-V1:/);
+    expect(() => decodePresetShareCode('CEIVI-V1:!!!not-valid-base64!!!')).toThrow();
   });
 });

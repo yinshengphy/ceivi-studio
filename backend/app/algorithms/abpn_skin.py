@@ -3,7 +3,7 @@
 Zero PyTorch / zero ModelScope runtime dependencies — runs on ONNXRuntime
 (CUDAExecutionProvider on RTX 2060 6GB, CPUExecutionProvider on CPU VMs).
 
-Architecture alignment with PixCake L2 non-destructive WebGL2 shaders:
+Architecture alignment with Ceivi Studio L2 non-destructive WebGL2 shaders:
 1. `retouch_generator.onnx` (52 MB, Apache-2.0) predicts a 3-channel 0.5-centered
    Pegtop Soft-Light Neutral-Gray Dodge & Burn map `G`:
        out = (1 - 2*G) * base^2 + 2*G * base
@@ -24,7 +24,7 @@ import numpy as np
 from app.image_utils import fast_guided_filter, feather_mask
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.abpn")
+logger = logging.getLogger("ceivi.abpn")
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:

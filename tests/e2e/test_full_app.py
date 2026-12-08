@@ -1,5 +1,5 @@
 """
-PixCake Web Studio (L2) — Full-Stack End-to-End & Pixel-Level Verification Suite.
+Ceivi Studio (曦微影像) (L2) — Full-Stack End-to-End & Pixel-Level Verification Suite.
 
 Runs against live production server at http://127.0.0.1:8000 in 1440x900 headless
 Chrome with WebGL2 SwiftShader, asserting:
@@ -30,7 +30,7 @@ from pixel_utils import (
     validate_exported_jpeg,
 )
 
-BASE_URL = os.environ.get("PIXCAKE_URL", "http://127.0.0.1:8000")
+BASE_URL = os.environ.get("CEIVI_URL", "http://127.0.0.1:8000")
 E2E_DIR = Path(__file__).resolve().parent
 SCREENSHOT_DIR = E2E_DIR / "screenshots"
 DOWNLOAD_DIR = E2E_DIR / "downloads"
@@ -240,7 +240,7 @@ def record_metric(metrics: Dict[str, Any], name: str, diff: Optional[PixelDiff] 
 # ---------------------------------------------------------------------------
 
 
-def test_pixcake_full_e2e_pipeline() -> None:
+def test_ceivi_full_e2e_pipeline() -> None:
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -523,7 +523,7 @@ def test_pixcake_full_e2e_pipeline() -> None:
             page.get_by_test_id("open-share-code-btn").click()
             page.get_by_test_id("share-code-modal").wait_for(state="visible", timeout=5000)
             share_code = page.get_by_test_id("share-code-output").input_value().strip()
-            assert share_code.startswith("PIXCAKE-V1:"), (
+            assert share_code.startswith("CEIVI-V1:"), (
                 f"Invalid share code format: {share_code[:30]!r}"
             )
             page.get_by_test_id("share-tab-import").click()
@@ -1120,7 +1120,7 @@ def test_pixcake_full_e2e_pipeline() -> None:
             with page.expect_download(timeout=30000) as dl_info:
                 page.get_by_test_id("confirm-export-btn").click()
             download = dl_info.value
-            export_path = DOWNLOAD_DIR / (download.suggested_filename or "pixcake_export.jpg")
+            export_path = DOWNLOAD_DIR / (download.suggested_filename or "ceivi_export.jpg")
             download.save_as(str(export_path))
 
             export_stats = validate_exported_jpeg(export_path)

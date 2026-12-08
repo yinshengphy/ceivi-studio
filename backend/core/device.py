@@ -1,29 +1,30 @@
-"""Strict Hardware-Best Device & Model Policy for PixCake Web Studio (v2.9.0).
+"""Strict Hardware-Best Device & Model Policy for Ceivi Studio / 曦微影像 (v3.0.0).
 
 Zero-fallback policy:
   - Always selects the single best model supported by the detected hardware.
-  - Never silently downgrades CUDA -> CPU if PIXCAKE_DEVICE=cuda is explicitly requested.
+  - Never silently downgrades CUDA -> CPU if CEIVI_DEVICE=cuda is explicitly requested.
   - Never silently falls back to weaker models or classical OpenCV approximations.
 
-Reads:
-  - PIXCAKE_DEVICE=auto|cuda|cpu (default: auto)
-  - PIXCAKE_VRAM_LIMIT_MB=4500   (default: 4500 MB safe budget for 6GB RTX 2060)
-  - PIXCAKE_CPU_RAM_LIMIT_MB=2400
-  - PIXCAKE_MATTING_ENGINE=auto|birefnet_matting|ben2|birefnet_lite|modnet
-  - PIXCAKE_FACE_PARSING_ENGINE=easyportrait
-  - PIXCAKE_POSE_ENGINE=rtmw
-  - PIXCAKE_INPAINT_ENGINE=auto|migan|lama
+Reads (legacy PIXCAKE_* aliases are also accepted):
+  - CEIVI_DEVICE=auto|cuda|cpu (default: auto)
+  - CEIVI_VRAM_LIMIT_MB=4500   (default: 4500 MB safe budget for 6GB RTX 2060)
+  - CEIVI_CPU_RAM_LIMIT_MB=2400
+  - CEIVI_MATTING_ENGINE=auto|birefnet_matting|ben2|birefnet_lite|modnet
+  - CEIVI_FACE_PARSING_ENGINE=easyportrait
+  - CEIVI_POSE_ENGINE=rtmw
+  - CEIVI_INPAINT_ENGINE=auto|migan|lama
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import subprocess
 from dataclasses import dataclass
 from typing import Any, List, Tuple
 
-logger = logging.getLogger("pixcake.device")
+from core.env import ceivi_env_int, ceivi_env_str
+
+logger = logging.getLogger("ceivi.device")
 
 
 @dataclass(frozen=True)
@@ -83,7 +84,7 @@ def _detect_ort_providers() -> Tuple[str, ...]:
 
 
 def _resolve_matting_engine(use_cuda: bool, vram_limit_mb: int, cpu_ram_limit_mb: int) -> str:
-    req = os.environ.get("PIXCAKE_MATTING_ENGINE", "auto").strip().lower()
+    req = ceivi_env_str("MATTING_ENGINE", "auto").strip().lower()
     if req == "birefnet":
         return "birefnet_matting" if use_cuda else "birefnet_lite"
     if req in ("birefnet_matting", "ben2", "birefnet_lite", "modnet"):
@@ -110,14 +111,14 @@ def _resolve_pose_engine() -> str:
 
 
 def _resolve_inpaint_engine() -> str:
-    req = os.environ.get("PIXCAKE_INPAINT_ENGINE", "auto").strip().lower()
+    req = ceivi_env_str("INPAINT_ENGINE", "auto").strip().lower()
     if req in ("auto", "migan", "lama"):
         return req
     return "auto"
 
 
 def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
-    req = os.environ.get("PIXCAKE_UNLOAD_HEAVY_AFTER_USE", "auto").strip().lower()
+    req = ceivi_env_str("UNLOAD_HEAVY_AFTER_USE", "auto").strip().lower()
     if req in ("1", "true", "yes", "on"):
         return True
     if req in ("0", "false", "no", "off"):
@@ -151,12 +152,12 @@ def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
 
 def detect_device() -> DeviceInfo:
     """Detect execution hardware and lock strictly to the best models supported by it."""
-    requested = os.environ.get("PIXCAKE_DEVICE", "auto").strip().lower()
+    requested = ceivi_env_str("DEVICE", "auto").strip().lower()
     if requested not in ("auto", "cuda", "cpu"):
         requested = "auto"
 
-    default_vram_limit = int(os.environ.get("PIXCAKE_VRAM_LIMIT_MB", "4500"))
-    cpu_ram_limit = int(os.environ.get("PIXCAKE_CPU_RAM_LIMIT_MB", "2400"))
+    default_vram_limit = ceivi_env_int("VRAM_LIMIT_MB", 4500)
+    cpu_ram_limit = ceivi_env_int("CPU_RAM_LIMIT_MB", 2400)
     providers = _detect_ort_providers()
     has_ort_cuda = "CUDAExecutionProvider" in providers
     gpu_name, vram_total_mb = _query_nvidia_smi()
@@ -165,7 +166,7 @@ def detect_device() -> DeviceInfo:
     if requested == "cuda":
         if not has_ort_cuda:
             raise RuntimeError(
-                "Strict mode: PIXCAKE_DEVICE=cuda was explicitly requested, but CUDAExecutionProvider "
+                "Strict mode: CEIVI_DEVICE=cuda was explicitly requested, but CUDAExecutionProvider "
                 f"is unavailable (available providers: {providers}). Silent fallback to CPU is disabled."
             )
         use_cuda = True

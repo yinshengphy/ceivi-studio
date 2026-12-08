@@ -21,7 +21,7 @@ function buildAreaPath(bins: number[], width: number, height: number, maxVal: nu
     const avg = sum / Math.max(count, 1);
     const x = ((i + step * 0.5) / 256) * width;
     const norm = Math.min(1, avg / maxVal);
-    // Gentle sqrt lift so mid-level channels stay legible like Lightroom/PixCake
+    // Gentle sqrt lift so mid-level channels stay legible like Lightroom/Ceivi Studio
     const y = height - Math.pow(norm, 0.78) * (height - 4);
     pts.push(`L ${x.toFixed(1)} ${y.toFixed(1)}`);
   }

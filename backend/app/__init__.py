@@ -1,1 +1,1 @@
-"""PixCake Web Studio FastAPI backend application package."""
+"""Ceivi Studio (曦微影像) FastAPI backend application package."""

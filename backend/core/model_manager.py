@@ -1,17 +1,11 @@
-"""VRAM-safe open-source ModelManager for MediaPipe Tasks + ONNX Runtime models.
+"""VRAM-safe strict-mode ModelManager for Ceivi Studio (曦微影像).
 
-Design principles (RTX 2060 6GB VRAM & 2-core 7.8GB RAM CPU VM):
-- Resident lightweight models (< 1.5GB total VRAM / < 600MB RAM):
-  * MediaPipe FaceLandmarker (478 landmarks, multi-face)
-  * MediaPipe PoseLandmarker Lite (33 skeleton points)
-  * MediaPipe SelfieMulticlassSegmenter (6 classes)
-  * MODNet Portrait Matting ONNX (25MB, CUDA/CPU hair alpha matting)
-- On-demand heavy models (e.g. LaMa ONNX ~1.85GB VRAM):
-  * Loaded only when needed & weight file present (or PIXCAKE_ENABLE_LAMA=1)
-  * Automatically evicted when total active VRAM exceeds PIXCAKE_VRAM_LIMIT_MB
-    or after idle timeout so 6GB RTX 2060 never hits CUDA OOM.
-- Every model fails over gracefully to pure OpenCV/SciPy CV algorithms if weights
-  cannot be downloaded or loaded.
+Design principles (CUDA GPUs & CPU VMs):
+- Strictly loads and executes the hardware-best open-source models selected by `core.device`.
+- Automatically evicts heavy on-demand models when total active VRAM exceeds `CEIVI_VRAM_LIMIT_MB`
+  or after `CEIVI_HEAVY_IDLE_SEC` so 6GB GPUs never hit CUDA OOM.
+- Zero silent fallback: missing, corrupt, or unloadable models raise `StrictModelUnavailableError`
+  (mapped to HTTP 503 `model_unavailable`).
 """
 
 from __future__ import annotations
@@ -34,15 +28,16 @@ from core.device import (
     create_ort_session_options,
     get_ort_providers_and_options,
 )
+from core.env import ceivi_env_float, ceivi_env_int, ceivi_env_str
 
-logger = logging.getLogger("pixcake.models")
+logger = logging.getLogger("ceivi.models")
 WEIGHTS_MANIFEST_PATH = BACKEND_DIR / "weights_manifest.json"
 
 
 class StrictModelUnavailableError(RuntimeError):
     """Raised when a required hardware-best model cannot be verified, loaded, or executed.
 
-    Under v2.9.0 strict no-fallback mode, callers MUST NOT silently degrade to weaker models
+    Under strict no-fallback mode, callers MUST NOT silently degrade to weaker models
     or classical CV approximations.
     """
 
@@ -89,10 +84,10 @@ class ModelManager:
         self._load_errors: Dict[str, str] = {}
         self._verified_sha256: Dict[str, str] = {}
         self._manifest: Dict[str, Dict[str, Any]] = _load_weights_manifest()
-        self._idle_unload_sec = float(os.environ.get("PIXCAKE_HEAVY_IDLE_SEC", "120"))
+        self._idle_unload_sec = ceivi_env_float("HEAVY_IDLE_SEC", 120.0)
 
     def verify_sha256_enabled(self) -> bool:
-        return os.environ.get("PIXCAKE_VERIFY_WEIGHT_SHA256", "1").strip().lower() not in (
+        return ceivi_env_str("VERIFY_WEIGHT_SHA256", "1").strip().lower() not in (
             "0",
             "false",
             "no",
@@ -151,7 +146,7 @@ class ModelManager:
         logger.info("Downloading open-source weight %s from %s ...", name, url)
         try:
             WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-            req = urllib.request.Request(url, headers={"User-Agent": "PixCakeWebStudio/2.8.0"})
+            req = urllib.request.Request(url, headers={"User-Agent": "CeiviStudio/3.0.0"})
             with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as fh:
                 while True:
                     chunk = resp.read(256 * 1024)
@@ -224,7 +219,7 @@ class ModelManager:
                 break
 
     def unload_idle_heavy_models(self) -> List[str]:
-        """Evict non-resident heavy models idle longer than PIXCAKE_HEAVY_IDLE_SEC (non-blocking)."""
+        """Evict non-resident heavy models idle longer than CEIVI_HEAVY_IDLE_SEC (non-blocking)."""
         now = time.time()
         evicted: List[str] = []
         for name in list(self._instances.keys()):
@@ -381,7 +376,7 @@ class ModelManager:
         if engine == "onnxruntime":
             import onnxruntime as ort
 
-            cpu_threads = int(os.environ.get("PIXCAKE_ORT_THREADS", str(min(4, os.cpu_count() or 2))))
+            cpu_threads = ceivi_env_int("ORT_THREADS", min(4, os.cpu_count() or 2))
             is_cuda = self.device_info.device == "cuda"
             sess_opts = create_ort_session_options(
                 intra_threads=max(1, cpu_threads),

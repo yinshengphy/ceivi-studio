@@ -1,5 +1,5 @@
 /**
- * PixCake Web Studio — Preset Application, Intensity Interpolation & Share-Code Engine
+ * Ceivi Studio (曦微影像) — Preset Application, Intensity Interpolation & Share-Code Engine
  *
  * Exports (contract aligned with `useEditorStore.ts` & `ui-workspace`):
  *   - BUILTIN_PRESETS
@@ -34,7 +34,7 @@ import { base64ToUint8Array, uint8ArrayToBase64 } from './pngEncode';
 
 export { BUILTIN_PRESETS, PRESET_CATEGORIES, getLutStripForStyle };
 
-export const SHARE_CODE_PREFIX = 'PIXCAKE-V1:';
+export const SHARE_CODE_PREFIX = 'CEIVI-V1:';
 
 const VALID_SCOPES: ReadonlySet<PresetScope> = new Set([
   'all',
@@ -818,7 +818,7 @@ export function createCustomPresetFromRecipe(
 }
 
 // ----------------------------------------------------------------------------
-// Preset Share Code Engine (`PIXCAKE-V1:<base64url>`)
+// Preset Share Code Engine (`CEIVI-V1:<base64url>`, also decodes legacy `PIXCAKE-V1:`)
 // ----------------------------------------------------------------------------
 
 interface ShareCodePayloadV1 {
@@ -855,7 +855,7 @@ function fromBase64Url(b64url: string): string {
 }
 
 /**
- * Encodes a `PresetItem` into a compact PixCake share code (`PIXCAKE-V1:<base64url>`).
+ * Encodes a `PresetItem` into a compact Ceivi Studio share code (`CEIVI-V1:<base64url>`).
  * Built-in 3D LUT styles are referenced by `lutStyleId` to keep codes compact and crisp.
  */
 export function encodePresetShareCode(preset: PresetItem): string {
@@ -894,7 +894,7 @@ export function encodePresetShareCode(preset: PresetItem): string {
 }
 
 /**
- * Decodes a PixCake share code (`PIXCAKE-V1:<base64url>`) back into an importable `PresetItem`.
+ * Decodes a Ceivi Studio share code (`CEIVI-V1:<base64url>`) back into an importable `PresetItem`.
  */
 export function decodePresetShareCode(code: string): PresetItem {
   if (!code || typeof code !== 'string') {
@@ -903,9 +903,9 @@ export function decodePresetShareCode(code: string): PresetItem {
 
   const trimmed = code.trim();
   // Allow pasting from chat messages that wrap the code with text
-  const match = /PIXCAKE-V1:([A-Za-z0-9_-]+)/.exec(trimmed);
+  const match = /(?:CEIVI-V1|PIXCAKE-V1):([A-Za-z0-9_-]+)/.exec(trimmed);
   if (!match) {
-    throw new Error('口令格式错误：必须以 PIXCAKE-V1: 开头');
+    throw new Error('口令格式错误：必须以 CEIVI-V1: 开头');
   }
 
   let parsed: unknown;

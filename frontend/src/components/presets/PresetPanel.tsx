@@ -321,7 +321,7 @@ export const PresetPanel: React.FC<PresetPanelProps> = ({
             type="button"
             data-testid="open-share-code-btn"
             onClick={onOpenShareCode}
-            title="生成或导入 PIXCAKE-V1 预设口令"
+            title="生成或导入 CEIVI-V1 预设口令"
             className="inline-flex items-center justify-center gap-1 h-[28px] px-1.5 rounded-md bg-[#22252B] hover:bg-[#2C3039] border border-white/[0.07] text-[10.5px] font-medium text-[#D4D8E1] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
           >
             <KeyRound className="w-3 h-3 text-[#9BA1AE] shrink-0" />

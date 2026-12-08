@@ -56,12 +56,12 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
   const handleImport = () => {
     const trimmed = inputCode.trim();
     if (!trimmed) {
-      setErrorMsg('请先粘贴 PIXCAKE-V1:... 格式的预设口令');
+      setErrorMsg('请先粘贴 CEIVI-V1:... 格式的预设口令');
       return;
     }
     const preset = onImportShareCode(trimmed);
     if (!preset) {
-      setErrorMsg('口令格式无效或已损坏，请检查是否完整复制了 PIXCAKE-V1: 开头的内容');
+      setErrorMsg('口令格式无效或已损坏，请检查是否完整复制了 CEIVI-V1: 开头的内容');
       return;
     }
     setInputCode('');
@@ -170,7 +170,7 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
           ) : (
             <>
               <div className="text-[11.5px] text-[#9BA1AE]">
-                粘贴好友分享的 <code className="text-[#FFB84D] font-mono">PIXCAKE-V1:...</code> 口令，将自动保存至「我的预设」并立即应用到当前照片。
+                粘贴好友分享的 <code className="text-[#FFB84D] font-mono">CEIVI-V1:...</code> 口令，将自动保存至「我的预设」并立即应用到当前照片。
               </div>
               <textarea
                 data-testid="share-code-input"
@@ -179,7 +179,7 @@ export const ShareCodeModal: React.FC<ShareCodeModalProps> = ({
                   setInputCode(e.target.value);
                   if (errorMsg) setErrorMsg(null);
                 }}
-                placeholder="在此粘贴 PIXCAKE-V1:... 预设口令"
+                placeholder="在此粘贴 CEIVI-V1:... 预设口令"
                 rows={4}
                 className="w-full p-2.5 rounded-lg bg-[#111214] border border-white/10 text-[11.5px] font-mono text-[#ECEEF2] placeholder:text-[#555C69] resize-none outline-none focus:border-[#F5A623] select-text"
               />

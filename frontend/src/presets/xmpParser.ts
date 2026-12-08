@@ -5,7 +5,7 @@
  * child-element form (`<crs:Exposure2012>+0.45</crs:Exposure2012>`), plus
  * `<rdf:Seq><rdf:li>x, y</rdf:li></rdf:Seq>` tone curves.
  *
- * Maps extracted Camera Raw settings cleanly into PixCake's `ColorSettings` patch
+ * Maps extracted Camera Raw settings cleanly into Ceivi Studio's `ColorSettings` patch
  * and produces a ready-to-apply `PresetItem`.
  */
 

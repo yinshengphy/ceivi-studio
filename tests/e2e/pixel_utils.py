@@ -1,4 +1,4 @@
-"""Canvas & image pixel-level verification utilities for PixCake Web Studio E2E tests."""
+"""Canvas & image pixel-level verification utilities for Ceivi Studio (曦微影像) E2E tests."""
 
 from __future__ import annotations
 

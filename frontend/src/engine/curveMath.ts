@@ -55,7 +55,7 @@ export function normalizeCurvePoints(points: CurvePoint[]): CurvePoint[] {
 /**
  * Fritsch-Carlson Monotone Cubic Hermite Spline evaluator.
  * Guarantees smooth C1 curves with zero overshoot between control points,
- * matching Lightroom / Photoshop / PixCake tone curves.
+ * matching Lightroom / Photoshop / Ceivi Studio tone curves.
  */
 export function createMonotoneCubicSpline(rawPoints: CurvePoint[]): (x: number) => number {
   const pts = normalizeCurvePoints(rawPoints);

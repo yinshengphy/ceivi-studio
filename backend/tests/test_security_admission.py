@@ -113,8 +113,8 @@ def _restore_admission_and_auth_state():
     orig_up = admission_controller.max_upload_bytes
     orig_inflight = admission_controller.max_inflight_upload_bytes
     try:
-        os.environ["PIXCAKE_AUTH_MODE"] = "off"
-        os.environ["PIXCAKE_AUTH_PROTECT_FRONTEND"] = "0"
+        os.environ["CEIVI_AUTH_MODE"] = "off"
+        os.environ["CEIVI_AUTH_PROTECT_FRONTEND"] = "0"
         auth_guard.clear_jwks_cache()
         yield
     finally:
@@ -293,22 +293,22 @@ def test_gate2_fail_closed_misconfigured_auth_modes():
     """Missing config or invalid auth mode MUST fail closed (503) — never fail open!"""
     img = _make_jpeg_bytes(seed=301)
 
-    # 1. Invalid PIXCAKE_AUTH_MODE -> 503 fail-closed
-    os.environ["PIXCAKE_AUTH_MODE"] = "typo_mode"
+    # 1. Invalid CEIVI_AUTH_MODE -> 503 fail-closed
+    os.environ["CEIVI_AUTH_MODE"] = "typo_mode"
     r = client.post("/api/auto-color", files={"image": ("a.jpg", img, "image/jpeg")})
     assert r.status_code == 503
     assert r.json()["code"] == "auth_misconfigured"
 
     # 2. proxy_header without secret -> 503 fail-closed
-    os.environ["PIXCAKE_AUTH_MODE"] = "proxy_header"
-    os.environ.pop("PIXCAKE_PROXY_SHARED_SECRET", None)
+    os.environ["CEIVI_AUTH_MODE"] = "proxy_header"
+    os.environ.pop("CEIVI_PROXY_SHARED_SECRET", None)
     r2 = client.post("/api/auto-color", files={"image": ("a.jpg", img, "image/jpeg")})
     assert r2.status_code == 503
 
     # 3. cloudflare_access with valid-looking header but missing AUD/team domain -> 503 fail-closed
-    os.environ["PIXCAKE_AUTH_MODE"] = "cloudflare_access"
-    os.environ.pop("PIXCAKE_CF_ACCESS_TEAM_DOMAIN", None)
-    os.environ.pop("PIXCAKE_CF_ACCESS_AUD", None)
+    os.environ["CEIVI_AUTH_MODE"] = "cloudflare_access"
+    os.environ.pop("CEIVI_CF_ACCESS_TEAM_DOMAIN", None)
+    os.environ.pop("CEIVI_CF_ACCESS_AUD", None)
     r3 = client.post(
         "/api/auto-color",
         headers={"Cf-Access-Jwt-Assertion": "a.b.c"},
@@ -329,11 +329,11 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     expected_iss = f"https://{team_domain}"
     expected_aud = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-    os.environ["PIXCAKE_AUTH_MODE"] = "cloudflare_access"
-    os.environ["PIXCAKE_AUTH_PROTECT_FRONTEND"] = "1"
-    os.environ["PIXCAKE_CF_ACCESS_TEAM_DOMAIN"] = team_domain
-    os.environ["PIXCAKE_CF_ACCESS_AUD"] = expected_aud
-    os.environ["PIXCAKE_CF_ACCESS_JWKS_JSON"] = jwks_json
+    os.environ["CEIVI_AUTH_MODE"] = "cloudflare_access"
+    os.environ["CEIVI_AUTH_PROTECT_FRONTEND"] = "1"
+    os.environ["CEIVI_CF_ACCESS_TEAM_DOMAIN"] = team_domain
+    os.environ["CEIVI_CF_ACCESS_AUD"] = expected_aud
+    os.environ["CEIVI_CF_ACCESS_JWKS_JSON"] = jwks_json
     auth_guard.clear_jwks_cache()
 
     valid_jwt = _sign_cf_jwt(priv, kid, iss=expected_iss, aud=expected_aud)
@@ -423,10 +423,10 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
 def test_gate2_proxy_header_mode_fail_closed_and_success():
     """In `proxy_header` mode, constant-time shared secret + user header are strictly required."""
     ephemeral_secret = "ephemeral-unit-test-shared-secret-32chars"
-    os.environ["PIXCAKE_AUTH_MODE"] = "proxy_header"
-    os.environ["PIXCAKE_PROXY_SHARED_SECRET"] = ephemeral_secret
-    os.environ["PIXCAKE_PROXY_SECRET_HEADER"] = "X-PixCake-Proxy-Secret"
-    os.environ["PIXCAKE_AUTH_USER_HEADER"] = "X-Forwarded-User"
+    os.environ["CEIVI_AUTH_MODE"] = "proxy_header"
+    os.environ["CEIVI_PROXY_SHARED_SECRET"] = ephemeral_secret
+    os.environ["CEIVI_PROXY_SECRET_HEADER"] = "X-Ceivi-Proxy-Secret"
+    os.environ["CEIVI_AUTH_USER_HEADER"] = "X-Forwarded-User"
 
     img = _make_jpeg_bytes(seed=303, w=128, h=128)
 
@@ -436,7 +436,7 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
     assert (
         client.post(
             "/api/enhance",
-            headers={"X-PixCake-Proxy-Secret": "wrong-secret-value-1234", "X-Forwarded-User": "alice"},
+            headers={"X-Ceivi-Proxy-Secret": "wrong-secret-value-1234", "X-Forwarded-User": "alice"},
             files={"image": ("a.jpg", img, "image/jpeg")},
         ).status_code
         == 401
@@ -445,14 +445,14 @@ def test_gate2_proxy_header_mode_fail_closed_and_success():
     assert (
         client.post(
             "/api/enhance",
-            headers={"X-PixCake-Proxy-Secret": ephemeral_secret},
+            headers={"X-Ceivi-Proxy-Secret": ephemeral_secret},
             files={"image": ("a.jpg", img, "image/jpeg")},
         ).status_code
         == 401
     )
 
     # Valid secret + user header -> 200 + private cache
-    ok_headers = {"X-PixCake-Proxy-Secret": ephemeral_secret, "X-Forwarded-User": "alice@trial.invalid"}
+    ok_headers = {"X-Ceivi-Proxy-Secret": ephemeral_secret, "X-Forwarded-User": "alice@trial.invalid"}
     r_ok = client.post("/api/enhance", headers=ok_headers, files={"image": ("a.jpg", img, "image/jpeg")})
     assert r_ok.status_code == 200, r_ok.text
     cache_url = r_ok.json()["resultUrl"]
@@ -483,7 +483,7 @@ def test_weights_manifest_sha256_verify_and_tamper_rejection():
         tf.write(b"tampered-corrupted-weight-payload" * 500)
         tampered_path = Path(tf.name)
     try:
-        os.environ["PIXCAKE_VERIFY_WEIGHT_SHA256"] = "1"
+        os.environ["CEIVI_VERIFY_WEIGHT_SHA256"] = "1"
         assert model_manager.verify_weight_integrity("modnet_portrait_matting", tampered_path) is False
         assert model_manager.verify_weight_integrity("unpinned_unknown_model", tampered_path) is False
     finally:

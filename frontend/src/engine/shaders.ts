@@ -1,5 +1,5 @@
 // ============================================================================
-// PixCake Web Studio — WebGL2 GLSL ES 3.00 Shader Suite
+// Ceivi Studio (曦微影像) — WebGL2 GLSL ES 3.00 Shader Suite
 // Coordinate convention:
 //   - All textures uploaded with UNPACK_FLIP_Y_WEBGL = false (v=0 is TOP, v=1 is BOTTOM).
 //   - All intermediate FBO passes preserve v=0 -> FBO row 0 (NDC y=-1).
@@ -1074,7 +1074,7 @@ void main() {
     col = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
   }
 
-  // PixCake Brightness (midtone-centered lift without crushing shadows)
+  // Ceivi Studio Brightness (midtone-centered lift without crushing shadows)
   if (abs(brightness) > 1e-4) {
     float gammaExp = pow(2.0, -brightness * 0.65);
     col = pow(clamp(col, 0.0, 1.0), vec3(gammaExp));
@@ -1294,7 +1294,7 @@ void main() {
     col = mix(col, localCol, w);
   }
 
-  // Optional Red Mask Overlay Visualization (PixCake / Lightroom style)
+  // Optional Red Mask Overlay Visualization (Ceivi Studio / Lightroom style)
   if (uOverlayMode == 2) {
     overlayHighlight = uHasMasks > 0.5 ? maskA.r : 0.0;
   } else if (uOverlayMode == 3) {

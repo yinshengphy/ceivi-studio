@@ -1,4 +1,4 @@
-# PixCake Web Studio — Linux NVIDIA CUDA 12.x (RTX 2060 6GB/12GB+) Open-Source Requirements
+# Ceivi Studio (曦微影像) — Linux NVIDIA CUDA 12.x (RTX 2060 6GB/12GB+) Open-Source Requirements
 # Install on Linux + NVIDIA Driver >= 525 (CUDA 12 runtime & cuDNN 9 libraries bundled via pip wheels):
 #   pip install -r backend/requirements-cuda.txt
 # Note: Do NOT install both `onnxruntime` and `onnxruntime-gpu` in the same Python environment.

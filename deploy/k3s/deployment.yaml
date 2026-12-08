@@ -1,12 +1,12 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: pixcake-web
-  namespace: pixcake
+  name: ceivi-studio
+  namespace: ceivi
   labels:
-    app: pixcake-web
-    app.kubernetes.io/name: pixcake-web
-    app.kubernetes.io/version: "2.9.0"
+    app: ceivi-studio
+    app.kubernetes.io/name: ceivi-studio
+    app.kubernetes.io/version: "3.0.0"
 spec:
   replicas: 1
   # Single-node RWO local-path PVC + local /api/cache affinity -> Recreate prevents multi-attach & RAM double-spike
@@ -14,13 +14,13 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app: pixcake-web
+      app: ceivi-studio
   template:
     metadata:
       labels:
-        app: pixcake-web
-        app.kubernetes.io/name: pixcake-web
-        app.kubernetes.io/version: "2.9.0"
+        app: ceivi-studio
+        app.kubernetes.io/name: ceivi-studio
+        app.kubernetes.io/version: "3.0.0"
     spec:
       automountServiceAccountToken: false
       hostNetwork: false
@@ -38,12 +38,12 @@ spec:
       # after rollout; if absent, backend uses OpenCV guided-filter neutral-gray fallback automatically.
       initContainers:
         - name: weights-bootstrap
-          image: pixcake-web:2.9.0-cpu-amd64
+          image: ceivi-studio:3.0.0-cpu-amd64
           imagePullPolicy: IfNotPresent
           command: ["python3", "/app/backend/download_weights.py", "--with-lama", "--with-modnet"]
           envFrom:
             - configMapRef:
-                name: pixcake-config
+                name: ceivi-config
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
@@ -63,8 +63,8 @@ spec:
               cpu: "1000m"
               memory: "512Mi"
       containers:
-        - name: pixcake-web
-          image: pixcake-web:2.9.0-cpu-amd64
+        - name: ceivi-studio
+          image: ceivi-studio:3.0.0-cpu-amd64
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -72,7 +72,7 @@ spec:
               protocol: TCP
           envFrom:
             - configMapRef:
-                name: pixcake-config
+                name: ceivi-config
           securityContext:
             privileged: false
             allowPrivilegeEscalation: false
@@ -120,7 +120,7 @@ spec:
       volumes:
         - name: weights
           persistentVolumeClaim:
-            claimName: pixcake-weights-pvc
+            claimName: ceivi-weights-pvc
         - name: cache
           emptyDir:
             sizeLimit: 1Gi

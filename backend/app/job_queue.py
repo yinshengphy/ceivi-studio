@@ -18,8 +18,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from app.admission import AdmissionRejected, admission_controller
+from core.env import ceivi_env_int
 
-logger = logging.getLogger("pixcake.jobs")
+logger = logging.getLogger("ceivi.jobs")
 
 ProgressCallback = Callable[[str, str, int], None]
 
@@ -61,8 +62,8 @@ class JobRecord:
 class JobManager:
     def __init__(self, max_workers: Optional[int] = None, max_jobs: int = 64, ttl_sec: float = 600.0) -> None:
         # Single worker by default on CPU pods prevents concurrent ONNX RAM spikes / OOM
-        workers = max_workers or int(os.environ.get("PIXCAKE_JOB_WORKERS", "1"))
-        self._executor = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="pixcake-job")
+        workers = max_workers or ceivi_env_int("JOB_WORKERS", 1)
+        self._executor = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="ceivi-job")
         self._lock = threading.Lock()
         self._jobs: Dict[str, JobRecord] = {}
         self._active_by_key: Dict[str, str] = {}

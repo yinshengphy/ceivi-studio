@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-download and SHA-256 verify 100% open-source AI weights for PixCake Web Studio.
+"""Pre-download and SHA-256 verify 100% open-source AI weights for Ceivi Studio (曦微影像).
 
 All downloaded and pre-mounted weights are verified against `backend/weights_manifest.json`.
 
@@ -22,7 +22,7 @@ from core.model_manager import model_manager  # noqa: E402
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download & SHA-256 verify PixCake open-source weights")
+    parser = argparse.ArgumentParser(description="Download & SHA-256 verify Ceivi Studio open-source weights")
     parser.add_argument(
         "--with-lama",
         action="store_true",

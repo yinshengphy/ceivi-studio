@@ -358,7 +358,7 @@ export function App() {
   return (
     <div
       className="h-screen w-screen overflow-hidden flex flex-col bg-[#111214] text-[#ECEEF2] select-none"
-      data-testid="pixcake-app"
+      data-testid="ceivi-app"
     >
       {/* 48px Studio TopBar */}
       <TopBar

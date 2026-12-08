@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-BASE_URL = os.environ.get("PIXCAKE_URL", "http://127.0.0.1:8000").rstrip("/")
+BASE_URL = os.environ.get("CEIVI_URL", "http://127.0.0.1:8000").rstrip("/")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TMP_DIR = Path(__file__).resolve().parent / "downloads"
 TMP_DIR.mkdir(parents=True, exist_ok=True)

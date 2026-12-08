@@ -43,7 +43,8 @@ import {
   type ViewMode,
 } from '../types/recipe';
 
-const CUSTOM_PRESETS_STORAGE_KEY = 'pixcake_web_custom_presets_v1';
+const CUSTOM_PRESETS_STORAGE_KEY = 'ceivi_studio_custom_presets_v1';
+const LEGACY_CUSTOM_PRESETS_STORAGE_KEY = 'pixcake_web_custom_presets_v1';
 const MAX_HISTORY_STEPS = 50;
 const RAW_EXTENSIONS = new Set([
   'dng',
@@ -72,7 +73,7 @@ interface TransactionSnapshot {
 function loadCustomPresetsFromStorage(): PresetItem[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
-    const raw = window.localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(CUSTOM_PRESETS_STORAGE_KEY) ?? window.localStorage.getItem(LEGACY_CUSTOM_PRESETS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as PresetItem[]) : [];

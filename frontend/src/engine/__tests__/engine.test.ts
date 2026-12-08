@@ -30,7 +30,7 @@ import {
   hasActiveLiquify,
 } from '../liquifyMesh';
 import { computeMakeupSignature } from '../makeupLayer';
-import { PixCakeEngine, computeWhiteBalanceFromRgb } from '../PixCakeEngine';
+import { CeiviEngine, computeWhiteBalanceFromRgb } from '../CeiviEngine';
 
 function makeMockFace(id: string, cx: number, cy: number, w = 0.24, h = 0.30): DetectedFace {
   return {
@@ -480,13 +480,13 @@ describe('histogram, white balance & exporter helpers', () => {
   });
 
   it('formats commercial export filenames cleanly', () => {
-    expect(buildExportFilename('影棚肖像 · 质感特写.jpg', 'jpeg')).toBe('影棚肖像 · 质感特写_pixcake.jpg');
-    expect(buildExportFilename('portrait.CR3', 'png')).toBe('portrait_pixcake.png');
-    expect(buildExportFilename('shot.webp', 'webp')).toBe('shot_pixcake.webp');
+    expect(buildExportFilename('影棚肖像 · 质感特写.jpg', 'jpeg')).toBe('影棚肖像 · 质感特写_ceivi.jpg');
+    expect(buildExportFilename('portrait.CR3', 'png')).toBe('portrait_ceivi.png');
+    expect(buildExportFilename('shot.webp', 'webp')).toBe('shot_ceivi.webp');
   });
 });
 
-describe('PixCakeEngine — Async Photo Switch & Semantic Mask Race Safety', () => {
+describe('CeiviEngine — Async Photo Switch & Semantic Mask Race Safety', () => {
   interface DeferredImage {
     src: string;
     resolve: () => void;
@@ -709,7 +709,7 @@ describe('PixCakeEngine — Async Photo Switch & Semantic Mask Race Safety', () 
       } as unknown as typeof HTMLCanvasElement.prototype.getContext;
 
       const canvas = document.createElement('canvas');
-      const engine = new PixCakeEngine(canvas);
+      const engine = new CeiviEngine(canvas);
       const maskPackATexId = (engine as unknown as { maskPackATex: { id: number } }).maskPackATex.id;
       const maskPackBTexId = (engine as unknown as { maskPackBTex: { id: number } }).maskPackBTex.id;
 

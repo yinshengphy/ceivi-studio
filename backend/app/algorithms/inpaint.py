@@ -1,9 +1,9 @@
 """Strict Neural Seamless Object Removal / Inpainting (v2.9.0).
 
 Zero-fallback policy:
-  - Small/medium local brush strokes (`mask_span <= 420` or `PIXCAKE_INPAINT_ENGINE=migan`):
+  - Small/medium local brush strokes (`mask_span <= 420` or `CEIVI_INPAINT_ENGINE=migan`):
     Strictly runs Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT, 27MB ONNX).
-  - Wide structural holes (`mask_span > 420` or `PIXCAKE_INPAINT_ENGINE=lama` or cleanBgPlate):
+  - Wide structural holes (`mask_span > 420` or `CEIVI_INPAINT_ENGINE=lama` or cleanBgPlate):
     Strictly runs LaMa Fourier Convolution ONNX (WACV 2022, Apache-2.0).
   - Never falls back to OpenCV Telea / Navier-Stokes or cross-degrades on error.
 """
@@ -19,7 +19,7 @@ from app.image_utils import feather_mask
 from core.device import DEVICE_INFO
 from core.model_manager import StrictModelUnavailableError, model_manager
 
-logger = logging.getLogger("pixcake.inpaint")
+logger = logging.getLogger("ceivi.inpaint")
 
 
 def _try_migan_inpaint(rgb: np.ndarray, mask_bin: np.ndarray) -> np.ndarray:

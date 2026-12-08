@@ -32,7 +32,7 @@ const FORMAT_EXT: Record<ExportFormat, string> = {
 
 function sanitizeBaseName(name: string): string {
   const withoutExt = name.replace(/\.[^.]+$/, '');
-  return withoutExt.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'pixcake_photo';
+  return withoutExt.replace(/[\\/:*?"<>|]+/g, '_').trim() || 'ceivi_photo';
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -63,7 +63,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [maxEdge, setMaxEdge] = useState<number>(0);
   const [scope, setScope] = useState<'active' | 'selected' | 'all'>('active');
   const [watermarkEnabled, setWatermarkEnabled] = useState<boolean>(false);
-  const [watermarkText, setWatermarkText] = useState<string>('PixCake Web Studio');
+  const [watermarkText, setWatermarkText] = useState<string>('Ceivi Studio · 曦微影像');
   const [watermarkOpacity, setWatermarkOpacity] = useState<number>(45);
   const [watermarkPosition, setWatermarkPosition] = useState<
     'bottom-right' | 'bottom-left' | 'center'
@@ -107,7 +107,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       maxEdge,
       scope,
       watermarkEnabled,
-      watermarkText: watermarkText.trim() || 'PixCake Studio',
+      watermarkText: watermarkText.trim() || 'Ceivi Studio',
       watermarkOpacity,
       watermarkPosition,
     };
@@ -125,7 +125,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       if (!willZip) {
         const photo = effectiveTargets[0];
         const blob = await onRenderPhotoBlob(photo, options);
-        const filename = `${sanitizeBaseName(photo.name)}_pixcake.${ext}`;
+        const filename = `${sanitizeBaseName(photo.name)}_ceivi.${ext}`;
         setProgress({ done: 1, total: 1, currentName: photo.name });
         triggerBrowserDownload(blob, filename);
         onNotify(`导出成功：${filename} (${(blob.size / 1024).toFixed(0)} KB)`, 'success');
@@ -145,10 +145,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         });
         const blob = await onRenderPhotoBlob(photo, options);
         let base = sanitizeBaseName(photo.name);
-        let candidate = `${base}_pixcake.${ext}`;
+        let candidate = `${base}_ceivi.${ext}`;
         let suffix = 2;
         while (usedNames.has(candidate)) {
-          candidate = `${base}_${suffix}_pixcake.${ext}`;
+          candidate = `${base}_${suffix}_ceivi.${ext}`;
           suffix++;
         }
         usedNames.add(candidate);
@@ -162,7 +162,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       });
       const zipBlob = await zip.generateAsync({ type: 'blob' });
       const ts = new Date().toISOString().slice(0, 10);
-      const zipName = `pixcake_batch_${ts}_${effectiveTargets.length}张.zip`;
+      const zipName = `ceivi_batch_${ts}_${effectiveTargets.length}张.zip`;
       triggerBrowserDownload(zipBlob, zipName);
       onNotify(
         `批量导出完成：共 ${effectiveTargets.length} 张成片 (${(zipBlob.size / 1024 / 1024).toFixed(2)} MB)`,
@@ -313,7 +313,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     data-testid="export-watermark-input"
                     value={watermarkText}
                     onChange={(e) => setWatermarkText(e.target.value)}
-                    placeholder="输入水印文字，如 © PixCake Studio"
+                    placeholder="输入水印文字，如 © Ceivi Studio"
                     className="flex-1 h-[28px] px-2.5 rounded-md bg-[#111214] border border-white/10 focus:border-[#F5A623] text-[11.5px] text-[#ECEEF2] outline-none select-text"
                   />
                 </div>

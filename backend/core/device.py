@@ -1,11 +1,17 @@
-"""Unified hardware & device detection for Linux RTX 2060 (6GB VRAM) and CPU VMs.
+"""Strict Hardware-Best Device & Model Policy for PixCake Web Studio (v2.9.0).
+
+Zero-fallback policy:
+  - Always selects the single best model supported by the detected hardware.
+  - Never silently downgrades CUDA -> CPU if PIXCAKE_DEVICE=cuda is explicitly requested.
+  - Never silently falls back to weaker models or classical OpenCV approximations.
 
 Reads:
   - PIXCAKE_DEVICE=auto|cuda|cpu (default: auto)
   - PIXCAKE_VRAM_LIMIT_MB=4500   (default: 4500 MB safe budget for 6GB RTX 2060)
-  - PIXCAKE_MATTING_ENGINE=auto|ben2|birefnet_matting|birefnet_lite|birefnet|modnet
-  - PIXCAKE_FACE_PARSING_ENGINE=auto|easyportrait|mediapipe
-  - PIXCAKE_POSE_ENGINE=auto|rtmw|mediapipe
+  - PIXCAKE_CPU_RAM_LIMIT_MB=2400
+  - PIXCAKE_MATTING_ENGINE=auto|birefnet_matting|ben2|birefnet_lite|modnet
+  - PIXCAKE_FACE_PARSING_ENGINE=easyportrait
+  - PIXCAKE_POSE_ENGINE=rtmw
   - PIXCAKE_INPAINT_ENGINE=auto|migan|lama
 """
 
@@ -28,10 +34,11 @@ class DeviceInfo:
     vram_total_mb: int
     vram_limit_mb: int
     cpu_ram_limit_mb: int
-    matting_engine: str  # "ben2" | "birefnet_matting" | "birefnet_lite" | "modnet"
-    face_parsing_engine: str  # "easyportrait" | "mediapipe"
-    pose_engine: str  # "rtmw" | "mediapipe"
+    matting_engine: str  # "birefnet_matting" | "ben2" | "birefnet_lite" | "modnet"
+    face_parsing_engine: str  # "easyportrait"
+    pose_engine: str  # "rtmw"
     inpaint_engine: str  # "auto" | "migan" | "lama"
+    strict_no_fallback: bool
     unload_heavy_after_use: bool
     fp16_capable: bool
     ort_available_providers: Tuple[str, ...]
@@ -75,32 +82,31 @@ def _detect_ort_providers() -> Tuple[str, ...]:
         return ("CPUExecutionProvider",)
 
 
-def _resolve_matting_engine(use_cuda: bool) -> str:
+def _resolve_matting_engine(use_cuda: bool, vram_limit_mb: int, cpu_ram_limit_mb: int) -> str:
     req = os.environ.get("PIXCAKE_MATTING_ENGINE", "auto").strip().lower()
     if req == "birefnet":
-        return "birefnet_lite"
-    if req in ("ben2", "birefnet_matting", "birefnet_lite", "modnet"):
+        return "birefnet_matting" if use_cuda else "birefnet_lite"
+    if req in ("birefnet_matting", "ben2", "birefnet_lite", "modnet"):
         return req
-    # On RTX 2060 CUDA: BEN2 Base 1024px FP16 (2025, MIT) runs on Tensor Cores (~50ms, ~720MB VRAM).
-    # On CPU-first K3s pods: ear-guarded MODNet runs in ~0.35-2s (~143MB RSS).
-    return "ben2" if use_cuda else "modnet"
+    if use_cuda:
+        # Strict hardware-best on CUDA GPU:
+        # - >= 2000 MB VRAM (RTX 2060 6GB+): BiRefNet-Matting Swin-L 1024px (2025, MIT, ~1.65GB VRAM)
+        # - < 2000 MB VRAM: BEN2 Base 1024px FP16 (2025, MIT, ~720MB VRAM)
+        return "birefnet_matting" if vram_limit_mb >= 2000 else "ben2"
+    # Strict hardware-best on CPU-only host:
+    # - >= 4096 MB CPU RAM budget: BiRefNet-Lite 1024px (MIT)
+    # - < 4096 MB CPU RAM budget (4GiB K3s pod): MODNet Portrait Matting (Apache-2.0, avoids OOM)
+    return "birefnet_lite" if cpu_ram_limit_mb >= 4096 else "modnet"
 
 
 def _resolve_face_parsing_engine() -> str:
-    req = os.environ.get("PIXCAKE_FACE_PARSING_ENGINE", "auto").strip().lower()
-    if req in ("easyportrait", "mediapipe"):
-        return req
-    # EasyPortrait FPN-ResNet50 512px (WACV 2024, Apache-2.0) runs cleanly on both CUDA (~15ms) and CPU (~1.2s).
+    # Always EasyPortrait FPN-ResNet50 512x512 (WACV 2024, Apache-2.0) on both CUDA and CPU.
     return "easyportrait"
 
 
-def _resolve_pose_engine(use_cuda: bool) -> str:
-    req = os.environ.get("PIXCAKE_POSE_ENGINE", "auto").strip().lower()
-    if req in ("rtmw", "mediapipe"):
-        return req
-    # On CUDA GPU: YOLOX-m + RTMW-x 133-keypoint multi-person whole-body pose (~22ms total).
-    # On CPU-first pods: lightweight MediaPipe Pose Lite keeps cold analysis snappy.
-    return "rtmw" if use_cuda else "mediapipe"
+def _resolve_pose_engine() -> str:
+    # Always OpenMMLab YOLOX-m + RTMW-x 133-keypoint multi-person pose (2024, Apache-2.0) on both CUDA and CPU.
+    return "rtmw"
 
 
 def _resolve_inpaint_engine() -> str:
@@ -116,12 +122,35 @@ def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
         return True
     if req in ("0", "false", "no", "off"):
         return False
-    # On CPU, release heavy on-demand ONNX sessions right after use so pod RSS stays compact.
     return not use_cuda
 
 
+def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
+    """Return the exact set of hardware-best models strictly required for this device."""
+    matting_map = {
+        "birefnet_matting": "birefnet_matting",
+        "ben2": "ben2_matting",
+        "birefnet_lite": "birefnet_lite_matting",
+        "modnet": "modnet_portrait_matting",
+    }
+    matting_model = matting_map[info.matting_engine]
+    return (
+        "mediapipe_face_landmarker",
+        "mediapipe_selfie_multiclass",
+        matting_model,
+        "easyportrait_face_parsing",
+        "yolox_person_det",
+        "rtmw_wholebody_pose",
+        "abpn_retouch_generator",
+        "abpn_local_detection",
+        "abpn_local_inpainting",
+        "migan_inpaint",
+        "lama_inpaint",
+    )
+
+
 def detect_device() -> DeviceInfo:
-    """Detect best execution device respecting PIXCAKE_DEVICE and RTX 2060 6GB / CPU budgets."""
+    """Detect execution hardware and lock strictly to the best models supported by it."""
     requested = os.environ.get("PIXCAKE_DEVICE", "auto").strip().lower()
     if requested not in ("auto", "cuda", "cpu"):
         requested = "auto"
@@ -134,63 +163,48 @@ def detect_device() -> DeviceInfo:
 
     use_cuda = False
     if requested == "cuda":
-        if has_ort_cuda:
-            use_cuda = True
-        else:
-            logger.warning(
-                "PIXCAKE_DEVICE=cuda requested, but CUDAExecutionProvider is unavailable "
-                "(available: %s). Falling back safely to CPUExecutionProvider.",
-                providers,
+        if not has_ort_cuda:
+            raise RuntimeError(
+                "Strict mode: PIXCAKE_DEVICE=cuda was explicitly requested, but CUDAExecutionProvider "
+                f"is unavailable (available providers: {providers}). Silent fallback to CPU is disabled."
             )
+        use_cuda = True
     elif requested == "auto":
         use_cuda = has_ort_cuda and (bool(gpu_name) or has_ort_cuda)
 
-    matting_engine = _resolve_matting_engine(use_cuda)
-    face_parsing_engine = _resolve_face_parsing_engine()
-    pose_engine = _resolve_pose_engine(use_cuda)
-    inpaint_engine = _resolve_inpaint_engine()
-    unload_heavy = _resolve_unload_heavy_after_use(use_cuda)
-
     if use_cuda:
         effective_name = gpu_name or "NVIDIA CUDA GPU"
-        # Respect physical VRAM with safety margin for display/CUDA context (~1.2GB)
         if vram_total_mb > 0:
             safe_cap = max(1500, vram_total_mb - 1200)
             vram_limit_mb = min(default_vram_limit, safe_cap)
         else:
             vram_limit_mb = default_vram_limit
-        return DeviceInfo(
-            device="cuda",
-            requested_device=requested,
-            gpu_name=effective_name,
-            vram_total_mb=vram_total_mb,
-            vram_limit_mb=vram_limit_mb,
-            cpu_ram_limit_mb=cpu_ram_limit,
-            matting_engine=matting_engine,
-            face_parsing_engine=face_parsing_engine,
-            pose_engine=pose_engine,
-            inpaint_engine=inpaint_engine,
-            unload_heavy_after_use=unload_heavy,
-            fp16_capable=True,  # RTX 2060 Turing & newer support FP16 Tensor Cores
-            ort_available_providers=providers,
-            active_ort_provider="CUDAExecutionProvider",
-        )
+    else:
+        effective_name = "CPU (No CUDA GPU detected)"
+        vram_limit_mb = default_vram_limit
+
+    matting_engine = _resolve_matting_engine(use_cuda, vram_limit_mb, cpu_ram_limit)
+    face_parsing_engine = _resolve_face_parsing_engine()
+    pose_engine = _resolve_pose_engine()
+    inpaint_engine = _resolve_inpaint_engine()
+    unload_heavy = _resolve_unload_heavy_after_use(use_cuda)
 
     return DeviceInfo(
-        device="cpu",
+        device="cuda" if use_cuda else "cpu",
         requested_device=requested,
-        gpu_name="CPU (No CUDA GPU detected)",
-        vram_total_mb=0,
-        vram_limit_mb=default_vram_limit,
+        gpu_name=effective_name,
+        vram_total_mb=vram_total_mb if use_cuda else 0,
+        vram_limit_mb=vram_limit_mb,
         cpu_ram_limit_mb=cpu_ram_limit,
         matting_engine=matting_engine,
         face_parsing_engine=face_parsing_engine,
         pose_engine=pose_engine,
         inpaint_engine=inpaint_engine,
+        strict_no_fallback=True,
         unload_heavy_after_use=unload_heavy,
-        fp16_capable=False,
+        fp16_capable=use_cuda,
         ort_available_providers=providers,
-        active_ort_provider="CPUExecutionProvider",
+        active_ort_provider="CUDAExecutionProvider" if use_cuda else "CPUExecutionProvider",
     )
 
 
@@ -198,8 +212,10 @@ def get_ort_providers_and_options(
     device_info: DeviceInfo,
     model_vram_limit_mb: int | None = None,
 ) -> List[Any]:
-    """Return ONNX Runtime provider list with VRAM cap for CUDAExecutionProvider."""
-    if device_info.device == "cuda" and "CUDAExecutionProvider" in device_info.ort_available_providers:
+    """Return strict ONNX Runtime provider list (no silent CUDA -> CPU downgrade)."""
+    if device_info.device == "cuda":
+        if "CUDAExecutionProvider" not in device_info.ort_available_providers:
+            raise RuntimeError("Strict mode: CUDAExecutionProvider unavailable on CUDA device.")
         cap_mb = min(
             device_info.vram_limit_mb,
             model_vram_limit_mb or device_info.vram_limit_mb,
@@ -211,10 +227,7 @@ def get_ort_providers_and_options(
             "cudnn_conv_algo_search": "HEURISTIC",
             "do_copy_in_default_stream": True,
         }
-        return [
-            ("CUDAExecutionProvider", cuda_opts),
-            "CPUExecutionProvider",
-        ]
+        return [("CUDAExecutionProvider", cuda_opts)]
     return ["CPUExecutionProvider"]
 
 
@@ -223,12 +236,7 @@ def create_ort_session_options(
     inter_threads: int = 1,
     is_cuda: bool = False,
 ):
-    """Build CPU/GPU-friendly ONNX Runtime SessionOptions.
-
-    Crucially disables ORT CPU memory arena & mem pattern on CPU-only pods so large
-    intermediate tensors (e.g. BiRefNet/LaMa) are immediately returned to OS instead
-    of accumulating multi-GB RSS arenas and triggering Linux OOM Killer (Exit 137).
-    """
+    """Build CPU/GPU-friendly ONNX Runtime SessionOptions."""
     import onnxruntime as ort
 
     opts = ort.SessionOptions()

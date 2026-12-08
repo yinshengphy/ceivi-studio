@@ -118,9 +118,7 @@ def test_v28_yolox_and_rtmw_133_pose_live():
     assert boxes is not None
     assert len(boxes) >= 1
 
-    forced_rtmw_info = DeviceInfo(**{**DEVICE_INFO.__dict__, "pose_engine": "rtmw"})
-    with mock.patch("app.algorithms.pose_rtmw.DEVICE_INFO", forced_rtmw_info):
-        primary, all_poses = estimate_wholebody_poses_rtmw(rgb)
+    primary, all_poses = estimate_wholebody_poses_rtmw(rgb)
 
     assert primary is not None
     assert len(all_poses) >= 1
@@ -158,15 +156,17 @@ def test_v28_migan_inpaint_live():
 
 
 def test_v28_health_and_portrait_api_contract():
-    """/api/health exposes v2.8.0 engines and /api/analyze/portrait returns `poses` + 15 masks."""
+    """/api/health exposes v2.9.0 strict hardware-best engines and /api/analyze/portrait returns `poses` + 15 masks."""
     h_resp = client.get("/api/health")
     assert h_resp.status_code == 200
     h_data = h_resp.json()
-    assert h_data["version"] == APP_VERSION == "2.8.0"
+    assert h_data["version"] == APP_VERSION == "2.9.0"
+    assert h_data["strict_no_fallback"] is True
     assert h_data["matting_engine"] in ("ben2", "birefnet_matting", "birefnet_lite", "modnet")
-    assert h_data["face_parsing_engine"] in ("easyportrait", "mediapipe")
-    assert h_data["pose_engine"] in ("rtmw", "mediapipe")
+    assert h_data["face_parsing_engine"] == "easyportrait"
+    assert h_data["pose_engine"] == "rtmw"
     assert h_data["inpaint_engine"] in ("auto", "migan", "lama")
+    assert isinstance(h_data["required_models"], list) and len(h_data["required_models"]) >= 11
 
     rgb = cv2.resize(_load_sample_portrait(), (480, 640))
     ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
@@ -182,3 +182,44 @@ def test_v28_health_and_portrait_api_contract():
     assert len(data["masks"]) == 15
     for k in ("person", "skin", "faceSkin", "eyes", "eyebrows", "lips", "teeth"):
         assert k in data["masks"]
+
+
+def test_v29_strict_no_fallback_hardware_best_policy():
+    """Verify strict hardware-best selection matrix and zero silent fallback on missing/failed models."""
+    import os
+    from core.device import _resolve_matting_engine, detect_device
+    from core.model_manager import StrictModelUnavailableError
+
+    # 1. Hardware-best matting selection matrix
+    with mock.patch.dict(os.environ, {"PIXCAKE_MATTING_ENGINE": "auto"}):
+        assert _resolve_matting_engine(use_cuda=True, vram_limit_mb=4500, cpu_ram_limit_mb=2400) == "birefnet_matting"
+        assert _resolve_matting_engine(use_cuda=True, vram_limit_mb=1500, cpu_ram_limit_mb=2400) == "ben2"
+        assert _resolve_matting_engine(use_cuda=False, vram_limit_mb=0, cpu_ram_limit_mb=4096) == "birefnet_lite"
+        assert _resolve_matting_engine(use_cuda=False, vram_limit_mb=0, cpu_ram_limit_mb=2400) == "modnet"
+
+    # 2. Explicit PIXCAKE_DEVICE=cuda without CUDAExecutionProvider MUST fail loudly (zero CPU fallback)
+    with mock.patch.dict(os.environ, {"PIXCAKE_DEVICE": "cuda"}), mock.patch(
+        "core.device._detect_ort_providers", return_value=("CPUExecutionProvider",)
+    ):
+        with pytest.raises(RuntimeError, match="Silent fallback to CPU is disabled"):
+            detect_device()
+
+    # 3. Missing required model MUST return HTTP 503 model_unavailable (zero CV/weaker-model fallback)
+    rgb = cv2.resize(_load_sample_portrait(), (256, 256))
+    ok, enc = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    assert ok
+
+    with mock.patch.object(
+        model_manager,
+        "require_model",
+        side_effect=StrictModelUnavailableError("birefnet_matting", "simulated missing weight"),
+    ):
+        r = client.post(
+            "/api/matting",
+            files={"image": ("strict_fail.jpg", enc.tobytes(), "image/jpeg")},
+        )
+        assert r.status_code == 503
+        body = r.json()
+        assert body["code"] == "model_unavailable"
+        assert body["model"] == "birefnet_matting"
+        assert body["retryable"] is False

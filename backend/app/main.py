@@ -49,8 +49,8 @@ from app.config import (
 )
 from app.image_utils import decode_image_bytes, decode_mask_bytes, resize_long_edge
 from app.job_queue import ProgressCallback, job_manager
-from core.device import DEVICE_INFO
-from core.model_manager import model_manager
+from core.device import DEVICE_INFO, required_model_names_for_device
+from core.model_manager import StrictModelUnavailableError, model_manager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,14 +58,15 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pixcake.api")
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
-        "Starting PixCake Web Studio backend (%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, face_parsing=%s, pose=%s, inpaint=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
+        "Starting PixCake Web Studio backend (%s, strict_no_fallback=%s) on device=%s (%s, VRAM cap=%dMB, CPU RAM cap=%dMB, matting=%s, face_parsing=%s, pose=%s, inpaint=%s, auth=%s, max_heavy=%d, max_jobs=%d, max_inflight_mb=%0.1f)",
         APP_VERSION,
+        DEVICE_INFO.strict_no_fallback,
         DEVICE_INFO.device,
         DEVICE_INFO.gpu_name,
         DEVICE_INFO.vram_limit_mb,
@@ -91,6 +92,22 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(StrictModelUnavailableError)
+async def strict_model_unavailable_handler(
+    _request: Request, exc: StrictModelUnavailableError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": str(exc),
+            "code": "model_unavailable",
+            "model": exc.model_name,
+            "retryable": False,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.exception_handler(AdmissionRejected)
@@ -164,8 +181,13 @@ app.mount("/api/cache", StaticFiles(directory=str(CACHE_DIR)), name="api_cache")
 async def health_check(request: Request) -> Dict[str, Any]:
     model_manager.unload_idle_heavy_models()
     os_models = model_manager.open_source_models_report()
+    models_by_name = {m["name"]: m for m in os_models}
+    required_models = list(required_model_names_for_device(DEVICE_INFO))
+    missing_required = [
+        name for name in required_models if not models_by_name.get(name, {}).get("weightPresent", False)
+    ]
     resident_loaded = any(m["loaded"] and m["resident"] for m in os_models)
-    status_str = "ok" if resident_loaded else "degraded"
+    status_str = "ok" if (resident_loaded and not missing_required) else "degraded"
 
     if auth_guard.is_enabled():
         auth_res = auth_guard.authenticate_request(request)
@@ -187,11 +209,14 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "authConfigured": auth_guard.is_configured(),
         "models": models_summary,
         "cacheStats": cache_store.stats(),
-        # Hardware & K3s CPU/GPU deployment telemetry
+        # Hardware & strict no-fallback telemetry
         "device": DEVICE_INFO.device,
         "gpu_name": DEVICE_INFO.gpu_name,
         "vram_limit_mb": DEVICE_INFO.vram_limit_mb,
         "cpu_ram_limit_mb": DEVICE_INFO.cpu_ram_limit_mb,
+        "strict_no_fallback": DEVICE_INFO.strict_no_fallback,
+        "required_models": required_models,
+        "missing_required_models": missing_required,
         "matting_engine": DEVICE_INFO.matting_engine,
         "face_parsing_engine": DEVICE_INFO.face_parsing_engine,
         "pose_engine": DEVICE_INFO.pose_engine,
@@ -207,7 +232,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
 
 def _portrait_hash(raw_bytes: bytes) -> str:
     prefix = (
-        f"analyze_v5_{DEVICE_INFO.matting_engine}_{DEVICE_INFO.face_parsing_engine}_{DEVICE_INFO.pose_engine}:"
+        f"analyze_v6_strict_{DEVICE_INFO.matting_engine}_{DEVICE_INFO.face_parsing_engine}_{DEVICE_INFO.pose_engine}:"
     ).encode("utf-8")
     return sha256_bytes(prefix, raw_bytes)
 

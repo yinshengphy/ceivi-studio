@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from app.image_utils import fast_guided_filter, feather_mask
-from core.model_manager import model_manager
+from core.model_manager import StrictModelUnavailableError, model_manager
 
 logger = logging.getLogger("pixcake.abpn")
 
@@ -98,18 +98,17 @@ def run_abpn_neutral_gray(
     rgb: np.ndarray,
     faces: List[Dict[str, Any]],
     masks: Dict[str, np.ndarray],
-) -> Optional[np.ndarray]:
-    """Predict full-image 128-centered 3-channel Pegtop Soft-Light Neutral-Gray map via ABPN ONNX.
+) -> np.ndarray:
+    """Strictly predict 128-centered 3-channel Pegtop Soft-Light Neutral-Gray map via ABPN ONNX.
 
-    Returns uint8 (H, W, 3) where 128 = identity, >128 brightens blotches/freckles/shadows,
-    <128 tames specular hotspots — preserving 100% of real high-frequency skin pores.
+    If `faces` is empty, returns identity 128 neutral gray. Never falls back to guided-filter approximation.
     """
-    sess = model_manager.get_model("abpn_retouch_generator")
-    if sess is None or not faces:
-        return None
-
     h, w = rgb.shape[:2]
-    # Start with exact neutral 0.5 across the entire image
+    if not faces:
+        return np.full((h, w, 3), 128, dtype=np.uint8)
+
+    sess = model_manager.require_model("abpn_retouch_generator")
+
     mg_full = np.full((h, w, 3), 0.5, dtype=np.float32)
     weight_acc = np.zeros((h, w, 1), dtype=np.float32)
 
@@ -130,8 +129,9 @@ def run_abpn_neutral_gray(
             with model_manager.lock_for("abpn_retouch_generator"):
                 pred = sess.run(None, {input_name: inp})[0]
         except Exception as exc:
-            logger.warning("ABPN retouch_generator inference failed: %s", exc)
-            return None
+            raise StrictModelUnavailableError(
+                "abpn_retouch_generator", f"ONNX inference failed: {exc}"
+            ) from exc
 
         pred_hwc = np.clip(np.transpose(pred[0], (1, 2, 0)), 0.0, 1.0).astype(np.float32)
         if pred_hwc.shape[2] == 1:
@@ -151,7 +151,7 @@ def run_abpn_neutral_gray(
         any_face = True
 
     if not any_face:
-        return None
+        return np.full((h, w, 3), 128, dtype=np.uint8)
 
     # Subtle guided-filter neutral-gray smoothing for exposed neck/body skin outside face ROIs
     body_skin = masks.get("bodySkin", np.zeros((h, w), dtype=np.float32))
@@ -163,13 +163,11 @@ def run_abpn_neutral_gray(
         l_fine = fast_guided_filter(luma, luma, radius=3, eps=0.002, subsample=1)
         l_coarse = fast_guided_filter(luma, luma, radius=24, eps=0.02, subsample=2)
         blotch = l_fine - l_coarse
-        # Pegtop soft-light slope around G=0.5 is 2 * B * (1 - B)
         slope = np.maximum(0.14, 2.0 * np.clip(luma, 0.05, 0.95) * (1.0 - np.clip(luma, 0.05, 0.95)))
         g_body = np.clip(0.5 + (-0.65 * blotch) / slope, 0.22, 0.78)
         bz3 = body_zone[:, :, None]
         mg_full = mg_full * (1.0 - bz3) + g_body[:, :, None] * bz3
 
-    # Strictly protect eyes, eyebrows, lips, teeth, and hair so sharpness never degrades
     protect = np.clip(
         masks.get("eyes", 0.0) * 1.25
         + masks.get("eyebrows", 0.0) * 1.1
@@ -183,7 +181,6 @@ def run_abpn_neutral_gray(
         masks.get("faceSkin", np.zeros((h, w), dtype=np.float32)),
         masks.get("bodySkin", np.zeros((h, w), dtype=np.float32)) * 0.85,
     )
-    # Soft feather skin gate so transition at jawline/neck is completely invisible
     skin_gate = feather_mask(np.clip(skin_gate * 1.15, 0.0, 1.0), 4)
     effective = np.clip(skin_gate * (1.0 - protect), 0.0, 1.0)[:, :, None]
 
@@ -196,16 +193,16 @@ def run_abpn_local_blemish(
     faces: List[Dict[str, Any]],
     masks: Dict[str, np.ndarray],
     neutral_gray_u8: Optional[np.ndarray] = None,
-) -> Optional[np.ndarray]:
-    """Surgical neural acne/mole/blemish removal via ABPN local_detection + local_inpainting ONNX,
-    enhanced with localized ABPN Pegtop spot-clearing so dense freckles clear cleanly while pores remain crisp.
+) -> np.ndarray:
+    """Strictly run surgical neural acne/mole/blemish removal via ABPN local_detection + local_inpainting ONNX.
 
-    Returns full-strength RGB uint8 image.
+    If `faces` is empty, returns rgb.copy(). Never falls back to Lab DoG + OpenCV Telea.
     """
-    s_det = model_manager.get_model("abpn_local_detection")
-    s_inp = model_manager.get_model("abpn_local_inpainting")
-    if s_det is None or s_inp is None or not faces:
-        return None
+    if not faces:
+        return rgb.copy()
+
+    s_det = model_manager.require_model("abpn_local_detection")
+    s_inp = model_manager.require_model("abpn_local_inpainting")
 
     h, w = rgb.shape[:2]
     out_rgb = rgb.copy()
@@ -213,7 +210,6 @@ def run_abpn_local_blemish(
     det_in = s_det.get_inputs()[0].name
     inp_inputs = s_inp.get_inputs()
     inp_names = [x.name for x in inp_inputs]
-    # Detect exact fixed input patch size from ONNX model (ABPN local_inpainting expects 576x576!)
     patch_size = 576
     try:
         shape_h = inp_inputs[0].shape[2]
@@ -222,7 +218,6 @@ def run_abpn_local_blemish(
     except Exception:
         patch_size = 576
 
-    # Protect eyes, brows, lips, nostrils, teeth, hair strictly
     protect = feather_mask(
         np.clip(
             masks.get("eyes", 0.0) * 1.4
@@ -254,7 +249,6 @@ def run_abpn_local_blemish(
                 mask_pred = _sigmoid(logits)
                 mask_pred = _resize_nchw(mask_pred, (roi_w, roi_h), cv2.INTER_LINEAR)
 
-                # Threshold discrete blemishes (pimples, moles, acne marks)
                 hard_low = (mask_pred >= 0.32).astype(np.float32)
                 hard_high = (mask_pred >= 0.50).astype(np.float32)
                 blemish_m = mask_pred * (1.0 - hard_high) + hard_high
@@ -273,7 +267,6 @@ def run_abpn_local_blemish(
                             y0, y1 = r_i * patch_size, (r_i + 1) * patch_size
                             x0, x1 = c_i * patch_size, (c_i + 1) * patch_size
                             mp = msk_pad[:, :, y0:y1, x0:x1].astype(np.float32)
-                            # Skip empty patches with zero blemishes to save CPU/GPU time!
                             if float((1.0 - mp).max()) < 0.1:
                                 continue
                             ip = img_pad[:, :, y0:y1, x0:x1].astype(np.float32)
@@ -283,7 +276,6 @@ def run_abpn_local_blemish(
                             composed[:, :, y0:y1, x0:x1] = masked_ip + (1.0 - mp) * inpainted
 
                     roi_repaired = np.clip(_nchw_neg1_1_to_rgb01(composed[:, :, :roi_h, :roi_w]) * 255.0, 0, 255)
-                    # Blend only inside skin_safe with smooth diffuse border
                     roi_skin = skin_safe[top:bottom, left:right, None]
                     border_w = cv2.resize(_DIFFUSE_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)[:, :, None]
                     alpha = np.clip(roi_skin * border_w, 0.0, 1.0)
@@ -292,20 +284,20 @@ def run_abpn_local_blemish(
                         0,
                         255,
                     ).astype(np.uint8)
+            except StrictModelUnavailableError:
+                raise
             except Exception as exc:
-                logger.warning("ABPN local blemish failed on face ROI (%s); continuing.", exc)
+                raise StrictModelUnavailableError(
+                    "abpn_local_inpainting", f"ABPN local blemish ONNX inference failed: {exc}"
+                ) from exc
     finally:
         model_manager.maybe_release_heavy("abpn_local_detection")
         model_manager.maybe_release_heavy("abpn_local_inpainting")
 
-    # Also apply ABPN neutral-gray Pegtop pass strictly on localized freckle/spot deviations
-    # so moving ONLY the "祛斑祛痘" slider clears dense cheek freckles cleanly while preserving 100% pores!
     if neutral_gray_u8 is not None:
         base_f = out_rgb.astype(np.float32) / 255.0
         ng_f = neutral_gray_u8.astype(np.float32) / 255.0
-        # Pegtop soft-light
         abpn_clean = np.clip((1.0 - 2.0 * ng_f) * base_f * base_f + 2.0 * ng_f * base_f, 0.0, 1.0)
-        # Focus on positive brightening deviations (freckles, dark spots, redness blotches)
         spot_signal = np.clip(np.max(ng_f - 0.5, axis=2) * 5.2, 0.0, 1.0)
         spot_signal = feather_mask(spot_signal, 2) * skin_safe
         s3 = np.clip(spot_signal * 0.92, 0.0, 1.0)[:, :, None]

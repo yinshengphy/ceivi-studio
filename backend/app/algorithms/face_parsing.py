@@ -1,31 +1,20 @@
-"""EasyPortrait FPN-ResNet50 512x512 Neural Face Parsing (WACV 2024, Apache-2.0).
+"""Strict EasyPortrait FPN-ResNet50 512x512 Neural Face Parsing (WACV 2024, Apache-2.0).
 
-Upgrades coarse 256x256 MediaPipe face-skin segmentation with pixel-exact 512x512
-soft-probability masks across 8 portrait retouching classes:
-  0: background
-  1: skin
-  2: left brow
-  3: right brow
-  4: left eye
-  5: right eye
-  6: lips
-  7: teeth
-
-For multi-person and full-body photos, runs on generously padded square ROIs around
-each detected face (capped at 6 faces) so even distant faces receive full 512x512
-parsing resolution with smooth feathered stitching.
+Zero-fallback policy:
+  - Always runs EasyPortrait 512x512 (8 portrait classes: background, skin, left brow,
+    right brow, left eye, right eye, lips, teeth) via require_model().
+  - Raises StrictModelUnavailableError if weights are absent or inference fails.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import cv2
 import numpy as np
 
-from core.device import DEVICE_INFO
-from core.model_manager import model_manager
+from core.model_manager import StrictModelUnavailableError, model_manager
 
 logger = logging.getLogger("pixcake.face_parsing")
 
@@ -41,12 +30,9 @@ def _softmax_probs(logits: np.ndarray) -> np.ndarray:
     return exps / (np.sum(exps, axis=0, keepdims=True) + 1e-8)
 
 
-def _run_easyportrait_crop(sess: Any, crop_rgb: np.ndarray) -> Optional[Dict[str, np.ndarray]]:
+def _run_easyportrait_crop(sess: Any, crop_rgb: np.ndarray) -> Dict[str, np.ndarray]:
     """Run EasyPortrait 512x512 on an RGB crop -> dict of float32 [0,1] probability maps at crop size."""
     ch, cw = crop_rgb.shape[:2]
-    if ch < 16 or cw < 16:
-        return None
-
     bgr = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2BGR)
     bgr_512 = cv2.resize(bgr, (512, 512), interpolation=cv2.INTER_AREA).astype(np.float32)
     inp = np.transpose((bgr_512 - _EP_MEAN_BGR) / _EP_STD_BGR, (2, 0, 1))[None, :, :, :].astype(
@@ -58,9 +44,12 @@ def _run_easyportrait_crop(sess: Any, crop_rgb: np.ndarray) -> Optional[Dict[str
         logits = sess.run(None, {input_name: inp})[0][0]  # (8, 512, 512)
 
     if logits.ndim != 3 or logits.shape[0] < 8:
-        return None
+        raise StrictModelUnavailableError(
+            "easyportrait_face_parsing",
+            f"Unexpected output logits shape {logits.shape}",
+        )
 
-    probs = _softmax_probs(logits.astype(np.float32))  # (8, 512, 512)
+    probs = _softmax_probs(logits.astype(np.float32))
     skin_512 = probs[1]
     brows_512 = np.clip(probs[2] + probs[3], 0.0, 1.0)
     eyes_512 = np.clip(probs[4] + probs[5], 0.0, 1.0)
@@ -104,17 +93,9 @@ def run_easyportrait_face_parsing(
     rgb: np.ndarray,
     faces: List[Dict[str, Any]],
     max_faces: int = 6,
-) -> Optional[Dict[str, np.ndarray]]:
-    """Run EasyPortrait 512x512 face parsing across all detected faces (or full image if 0 faces).
-
-    Returns float32 [0, 1] masks at (H, W): skin, eyebrows, eyes, lips, teeth; or None if unavailable.
-    """
-    if DEVICE_INFO.face_parsing_engine != "easyportrait":
-        return None
-
-    sess = model_manager.get_model("easyportrait_face_parsing")
-    if sess is None:
-        return None
+) -> Dict[str, np.ndarray]:
+    """Strictly run EasyPortrait 512x512 face parsing across all detected faces (zero fallback)."""
+    sess = model_manager.require_model("easyportrait_face_parsing")
 
     h, w = rgb.shape[:2]
     out_skin = np.zeros((h, w), dtype=np.float32)
@@ -124,16 +105,8 @@ def run_easyportrait_face_parsing(
     out_teeth = np.zeros((h, w), dtype=np.float32)
 
     try:
-        if not faces:
-            parsed = _run_easyportrait_crop(sess, rgb)
-            return parsed
-
-        # If there is a single large close-up face (>42% of frame height), run full-frame directly
-        # so neck/shoulders/forehead never get clipped by a tight crop.
-        if len(faces) == 1 and faces[0]["bbox"][3] >= 0.42:
-            parsed = _run_easyportrait_crop(sess, rgb)
-            if parsed is not None:
-                return parsed
+        if not faces or (len(faces) == 1 and faces[0]["bbox"][3] >= 0.42):
+            return _run_easyportrait_crop(sess, rgb)
 
         any_ok = False
         for face in faces[:max_faces]:
@@ -151,14 +124,9 @@ def run_easyportrait_face_parsing(
             if (x2 - x1) < 24 or (y2 - y1) < 24:
                 continue
 
-            crop = rgb[y1:y2, x1:x2]
-            parsed = _run_easyportrait_crop(sess, crop)
-            if parsed is None:
-                continue
-
+            parsed = _run_easyportrait_crop(sess, rgb[y1:y2, x1:x2])
             any_ok = True
             rh, rw = y2 - y1, x2 - x1
-            # Keep full weight on edges that touch the image border
             weight = _make_roi_feather_weight(rh, rw, margin_ratio=0.07)
             if x1 == 0:
                 weight[:, : max(2, int(round(rw * 0.07)))] = 1.0
@@ -176,7 +144,7 @@ def run_easyportrait_face_parsing(
             out_teeth[y1:y2, x1:x2] = np.maximum(out_teeth[y1:y2, x1:x2], parsed["teeth"] * weight)
 
         if not any_ok:
-            return None
+            return _run_easyportrait_crop(sess, rgb)
 
         return {
             "skin": np.clip(out_skin, 0.0, 1.0),
@@ -185,8 +153,9 @@ def run_easyportrait_face_parsing(
             "lips": np.clip(out_lips, 0.0, 1.0),
             "teeth": np.clip(out_teeth, 0.0, 1.0),
         }
+    except StrictModelUnavailableError:
+        raise
     except Exception as exc:
-        logger.warning("EasyPortrait 512px face parsing failed (%s); falling back to MediaPipe.", exc)
-        return None
+        raise StrictModelUnavailableError("easyportrait_face_parsing", f"ONNX inference failed: {exc}") from exc
     finally:
         model_manager.maybe_release_heavy("easyportrait_face_parsing")

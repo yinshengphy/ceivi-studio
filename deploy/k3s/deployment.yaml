@@ -6,7 +6,7 @@ metadata:
   labels:
     app: pixcake-web
     app.kubernetes.io/name: pixcake-web
-    app.kubernetes.io/version: "2.8.0"
+    app.kubernetes.io/version: "2.9.0"
 spec:
   replicas: 1
   # Single-node RWO local-path PVC + local /api/cache affinity -> Recreate prevents multi-attach & RAM double-spike
@@ -20,7 +20,7 @@ spec:
       labels:
         app: pixcake-web
         app.kubernetes.io/name: pixcake-web
-        app.kubernetes.io/version: "2.8.0"
+        app.kubernetes.io/version: "2.9.0"
     spec:
       automountServiceAccountToken: false
       hostNetwork: false
@@ -38,7 +38,7 @@ spec:
       # after rollout; if absent, backend uses OpenCV guided-filter neutral-gray fallback automatically.
       initContainers:
         - name: weights-bootstrap
-          image: pixcake-web:2.8.0-cpu-amd64
+          image: pixcake-web:2.9.0-cpu-amd64
           imagePullPolicy: IfNotPresent
           command: ["python3", "/app/backend/download_weights.py", "--with-lama", "--with-modnet"]
           envFrom:
@@ -64,7 +64,7 @@ spec:
               memory: "512Mi"
       containers:
         - name: pixcake-web
-          image: pixcake-web:2.8.0-cpu-amd64
+          image: pixcake-web:2.9.0-cpu-amd64
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

@@ -1,7 +1,7 @@
-"""Multi-face 478-landmark detection, 33-point pose estimation, and 15-class semantic masks.
+"""Multi-face 478-landmark detection, 133-point multi-person pose estimation, and 15-class semantic masks.
 
-Powered 100% by open-source MediaPipe Tasks (Apache 2.0) + MODNet ONNX (Apache 2.0)
-+ Fast Guided Filter + OpenCV CV fallbacks so results are always accurate and crash-free.
+Strictly powered by hardware-best open-source neural models (MediaPipe FaceLandmarker +
+YOLOX-m/RTMW-x 133-pt + EasyPortrait 512px + BiRefNet/BEN2/MODNet) with zero silent fallbacks.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from app.image_utils import (
     fast_guided_filter,
     feather_mask,
 )
-from core.model_manager import model_manager
+from core.model_manager import StrictModelUnavailableError, model_manager
 
 logger = logging.getLogger("pixcake.portrait")
 
@@ -267,165 +267,66 @@ def _deduplicate_face_landmarks(
     return [t[2] for t in kept]
 
 
-def _synthesize_fallback_landmarks(
-    bbox: Tuple[float, float, float, float],
-) -> List[Tuple[float, float]]:
-    """Generate 468 plausible canonical landmarks inside a Haar face bbox as last resort."""
-    bx, by, bw, bh = bbox
-    cx = bx + bw * 0.5
-    cy = by + bh * 0.5
-    pts: List[Tuple[float, float]] = [(cx, cy)] * 478
-
-    # Place key oval points around ellipse
-    for k, idx in enumerate(FACE_OVAL_IDX):
-        ang = -np.pi / 2 + (2.0 * np.pi * k / len(FACE_OVAL_IDX))
-        pts[idx] = (
-            float(np.clip(cx + np.cos(ang) * bw * 0.44, 0.0, 1.0)),
-            float(np.clip(cy + np.sin(ang) * bh * 0.50, 0.0, 1.0)),
-        )
-
-    def _fill_ellipse(indices: List[int], ecx: float, ecy: float, rx: float, ry: float):
-        for k, idx in enumerate(indices):
-            ang = 2.0 * np.pi * k / max(1, len(indices))
-            pts[idx] = (
-                float(np.clip(ecx + np.cos(ang) * rx, 0.0, 1.0)),
-                float(np.clip(ecy + np.sin(ang) * ry, 0.0, 1.0)),
-            )
-
-    _fill_ellipse(LEFT_EYE_IDX, cx - bw * 0.18, cy - bh * 0.08, bw * 0.09, bh * 0.035)
-    _fill_ellipse(RIGHT_EYE_IDX, cx + bw * 0.18, cy - bh * 0.08, bw * 0.09, bh * 0.035)
-    _fill_ellipse(LEFT_EYEBROW_IDX, cx - bw * 0.18, cy - bh * 0.18, bw * 0.11, bh * 0.025)
-    _fill_ellipse(RIGHT_EYEBROW_IDX, cx + bw * 0.18, cy - bh * 0.18, bw * 0.11, bh * 0.025)
-    _fill_ellipse(OUTER_LIPS_IDX, cx, cy + bh * 0.22, bw * 0.16, bh * 0.055)
-    _fill_ellipse(INNER_LIPS_IDX, cx, cy + bh * 0.22, bw * 0.12, bh * 0.025)
-
-    # Named anchors
-    anchor_map = {
-        468: (cx - bw * 0.18, cy - bh * 0.08),
-        473: (cx + bw * 0.18, cy - bh * 0.08),
-        33: (cx - bw * 0.27, cy - bh * 0.08),
-        133: (cx - bw * 0.09, cy - bh * 0.08),
-        362: (cx + bw * 0.09, cy - bh * 0.08),
-        263: (cx + bw * 0.27, cy - bh * 0.08),
-        105: (cx - bw * 0.18, cy - bh * 0.19),
-        334: (cx + bw * 0.18, cy - bh * 0.19),
-        1: (cx, cy + bh * 0.06),
-        2: (cx, cy + bh * 0.10),
-        6: (cx, cy - bh * 0.05),
-        168: (cx, cy - bh * 0.10),
-        129: (cx - bw * 0.09, cy + bh * 0.07),
-        358: (cx + bw * 0.09, cy + bh * 0.07),
-        61: (cx - bw * 0.16, cy + bh * 0.22),
-        291: (cx + bw * 0.16, cy + bh * 0.22),
-        0: (cx, cy + bh * 0.17),
-        13: (cx, cy + bh * 0.21),
-        14: (cx, cy + bh * 0.23),
-        17: (cx, cy + bh * 0.27),
-        152: (cx, cy + bh * 0.48),
-        10: (cx, cy - bh * 0.46),
-        116: (cx - bw * 0.24, cy + bh * 0.04),
-        345: (cx + bw * 0.24, cy + bh * 0.04),
-        50: (cx - bw * 0.20, cy + bh * 0.08),
-        280: (cx + bw * 0.20, cy + bh * 0.08),
-        234: (cx - bw * 0.43, cy),
-        454: (cx + bw * 0.43, cy),
-        172: (cx - bw * 0.34, cy + bh * 0.26),
-        397: (cx + bw * 0.34, cy + bh * 0.26),
-        54: (cx - bw * 0.35, cy - bh * 0.28),
-        284: (cx + bw * 0.35, cy - bh * 0.28),
-        203: (cx - bw * 0.13, cy + bh * 0.14),
-        206: (cx - bw * 0.17, cy + bh * 0.19),
-        216: (cx - bw * 0.19, cy + bh * 0.24),
-        212: (cx - bw * 0.20, cy + bh * 0.29),
-        423: (cx + bw * 0.13, cy + bh * 0.14),
-        426: (cx + bw * 0.17, cy + bh * 0.19),
-        436: (cx + bw * 0.19, cy + bh * 0.24),
-        432: (cx + bw * 0.20, cy + bh * 0.29),
-    }
-    for idx, val in anchor_map.items():
-        pts[idx] = (float(np.clip(val[0], 0.0, 1.0)), float(np.clip(val[1], 0.0, 1.0)))
-    return pts
-
-
-def _detect_faces_haar(rgb: np.ndarray) -> List[Tuple[float, float, float, float]]:
-    """Fallback OpenCV Haar cascade face detector returning normalized [x, y, w, h]."""
-    h, w = rgb.shape[:2]
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    cascade = cv2.CascadeClassifier(cascade_path)
-    if cascade.empty():
-        return []
-    rects = cascade.detectMultiScale(
-        gray, scaleFactor=1.1, minNeighbors=4, minSize=(max(24, w // 18), max(24, h // 18))
-    )
-    boxes = []
-    for (x, y, bw, bh) in rects:
-        boxes.append((x / w, y / h, bw / w, bh / h))
-    return boxes
-
-
 def detect_faces_and_poses(
     rgb: np.ndarray,
     hair_mask: Optional[np.ndarray] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Run MediaPipe FaceLandmarker (multi-face 478 pts) + RTMW-x 133-pt / MediaPipe multi-person pose."""
+    """Strictly run MediaPipe FaceLandmarker (478 pts) + YOLOX-m/RTMW-x 133-pt multi-person pose (zero fallback)."""
     import mediapipe as mp
+    from app.algorithms.pose_rtmw import estimate_wholebody_poses_rtmw
 
     h, w = rgb.shape[:2]
     mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
 
+    # Strict multi-person 133-keypoint whole-body pose via YOLOX-m + RTMW-x (NO MediaPipe Pose Lite fallback)
+    pose_dict, all_poses = estimate_wholebody_poses_rtmw(rgb)
+
     raw_face_landmarks: List[List[Tuple[float, float]]] = []
+    face_model = model_manager.require_model("mediapipe_face_landmarker")
+    try:
+        with model_manager.lock_for("mediapipe_face_landmarker"):
+            res = face_model.detect(mp_img)
+        for fl in res.face_landmarks:
+            pts = [
+                (float(np.clip(p.x, 0.0, 1.0)), float(np.clip(p.y, 0.0, 1.0)))
+                for p in fl
+            ]
+            raw_face_landmarks.append(pts)
+    except Exception as exc:
+        raise StrictModelUnavailableError(
+            "mediapipe_face_landmarker", f"FaceLandmarker inference failed: {exc}"
+        ) from exc
 
-    face_model = model_manager.get_model("mediapipe_face_landmarker")
-    if face_model is not None:
-        try:
-            with model_manager.lock_for("mediapipe_face_landmarker"):
-                res = face_model.detect(mp_img)
-            for fl in res.face_landmarks:
-                pts = [
-                    (float(np.clip(p.x, 0.0, 1.0)), float(np.clip(p.y, 0.0, 1.0)))
-                    for p in fl
-                ]
-                raw_face_landmarks.append(pts)
-        except Exception as exc:
-            logger.warning("MediaPipe FaceLandmarker error: %s", exc)
-
-    # Secondary rescue: if full-frame found 0 faces (e.g. small full-body face), try Haar crop
-    if not raw_face_landmarks:
-        haar_boxes = _detect_faces_haar(rgb)
-        for bx, by, bw, bh in haar_boxes:
-            if face_model is not None:
-                pad_x = bw * 0.45
-                pad_y = bh * 0.45
-                x1 = max(0, int((bx - pad_x) * w))
-                y1 = max(0, int((by - pad_y) * h))
-                x2 = min(w, int((bx + bw + pad_x) * w))
-                y2 = min(h, int((by + bh + pad_y) * h))
+    # Neural head-crop assist for distant full-body portraits using RTMW-x head anchor (zero Haar/synthetic fallback)
+    if not raw_face_landmarks and all_poses:
+        for p in all_poses:
+            lm = p.get("landmarks", [])
+            if len(lm) > 12 and lm[0][2] > 0.2:
+                nx, ny = lm[0][0] * w, lm[0][1] * h
+                pb = p.get("bbox", [0.0, 0.0, 1.0, 1.0])
+                span = max(80.0, pb[2] * w * 0.55)
+                x1 = max(0, int(round(nx - span * 0.75)))
+                y1 = max(0, int(round(ny - span * 0.75)))
+                x2 = min(w, int(round(nx + span * 0.75)))
+                y2 = min(h, int(round(ny + span * 0.85)))
                 crop = np.ascontiguousarray(rgb[y1:y2, x1:x2])
                 if crop.shape[0] >= 32 and crop.shape[1] >= 32:
-                    try:
-                        crop_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=crop)
-                        with model_manager.lock_for("mediapipe_face_landmarker"):
-                            cres = face_model.detect(crop_mp)
-                        if cres.face_landmarks:
-                            ch, cw = crop.shape[:2]
-                            pts = [
-                                (
-                                    float(np.clip((x1 + p.x * cw) / w, 0.0, 1.0)),
-                                    float(np.clip((y1 + p.y * ch) / h, 0.0, 1.0)),
-                                )
-                                for p in cres.face_landmarks[0]
-                            ]
-                            raw_face_landmarks.append(pts)
-                            continue
-                    except Exception:
-                        pass
-            raw_face_landmarks.append(_synthesize_fallback_landmarks((bx, by, bw, bh)))
+                    crop_mp = mp.Image(image_format=mp.ImageFormat.SRGB, data=crop)
+                    with model_manager.lock_for("mediapipe_face_landmarker"):
+                        cres = face_model.detect(crop_mp)
+                    if cres.face_landmarks:
+                        ch, cw = crop.shape[:2]
+                        pts = [
+                            (
+                                float(np.clip((x1 + pt.x * cw) / w, 0.0, 1.0)),
+                                float(np.clip((y1 + pt.y * ch) / h, 0.0, 1.0)),
+                            )
+                            for pt in cres.face_landmarks[0]
+                        ]
+                        raw_face_landmarks.append(pts)
 
-    # Deduplicate overlapping / nested false-positive sub-face boxes
     raw_face_landmarks = _deduplicate_face_landmarks(raw_face_landmarks)
 
-    # Sort faces left-to-right for stable indexing
     def _face_center_x(pts: List[Tuple[float, float]]) -> float:
         xs = [p[0] for p in pts]
         return float(sum(xs) / max(1, len(xs)))
@@ -462,38 +363,6 @@ def detect_faces_and_poses(
             }
         )
 
-    # Pose detection: try OpenMMLab YOLOX-m + RTMW-x 133-pt multi-person pose first (CUDA default / opt-in CPU)
-    from app.algorithms.pose_rtmw import estimate_wholebody_poses_rtmw
-
-    pose_dict, all_poses = estimate_wholebody_poses_rtmw(rgb)
-
-    # Fallback: MediaPipe PoseLandmarker Lite (33 body landmarks, up to 2 persons)
-    if pose_dict is None:
-        pose_model = model_manager.get_model("mediapipe_pose_landmarker")
-        if pose_model is not None:
-            try:
-                with model_manager.lock_for("mediapipe_pose_landmarker"):
-                    pres = pose_model.detect(mp_img)
-                if pres.pose_landmarks:
-                    all_poses = []
-                    for plm in pres.pose_landmarks:
-                        all_poses.append(
-                            {
-                                "landmarks": [
-                                    [
-                                        round(float(np.clip(p.x, 0.0, 1.0)), 5),
-                                        round(float(np.clip(p.y, 0.0, 1.0)), 5),
-                                        round(float(np.clip(getattr(p, "visibility", 0.8), 0.0, 1.0)), 4),
-                                    ]
-                                    for p in plm
-                                ],
-                                "engine": "mediapipe_pose_lite",
-                            }
-                        )
-                    pose_dict = all_poses[0]
-            except Exception as exc:
-                logger.warning("MediaPipe PoseLandmarker error: %s", exc)
-
     return faces, pose_dict, all_poses
 
 
@@ -518,11 +387,10 @@ def _poly_pts(
 
 
 def _ycbcr_skin_prior(rgb: np.ndarray) -> np.ndarray:
-    """Smooth skin color probability prior in YCrCb space as fallback/refinement."""
+    """Smooth skin color probability prior in YCrCb space for neck region refinement."""
     ycrcb = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb).astype(np.float32)
     cr = ycrcb[:, :, 1]
     cb = ycrcb[:, :, 2]
-    # Smooth Gaussian skin likelihood centered around typical human skin Cr~148, Cb~108
     d_cr = (cr - 148.0) / 20.0
     d_cb = (cb - 108.0) / 18.0
     prob = np.exp(-0.5 * (d_cr * d_cr + d_cb * d_cb))
@@ -530,51 +398,34 @@ def _ycbcr_skin_prior(rgb: np.ndarray) -> np.ndarray:
 
 
 def segment_selfie_multiclass(rgb: np.ndarray) -> Dict[str, np.ndarray]:
-    """Run MediaPipe SelfieMulticlassSegmenter + Fast Guided Filter edge refinement.
-
-    Returns float32 [0, 1] masks: background, hair, bodySkin, faceSkin, clothes, accessories, person.
-    """
+    """Strictly run MediaPipe SelfieMulticlassSegmenter + Fast Guided Filter edge snapping (zero fallback)."""
     import mediapipe as mp
 
     h, w = rgb.shape[:2]
-    seg_model = model_manager.get_model("mediapipe_selfie_multiclass")
+    seg_model = model_manager.require_model("mediapipe_selfie_multiclass")
 
-    confs: Optional[List[np.ndarray]] = None
-    if seg_model is not None:
-        try:
-            mp_img = mp.Image(
-                image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)
+    try:
+        mp_img = mp.Image(
+            image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)
+        )
+        with model_manager.lock_for("mediapipe_selfie_multiclass"):
+            res = seg_model.segment(mp_img)
+        if not res.confidence_masks or len(res.confidence_masks) < 5:
+            raise StrictModelUnavailableError(
+                "mediapipe_selfie_multiclass", "Segmentation returned fewer than 5 confidence masks"
             )
-            with model_manager.lock_for("mediapipe_selfie_multiclass"):
-                res = seg_model.segment(mp_img)
-            if res.confidence_masks and len(res.confidence_masks) >= 5:
-                confs = []
-                for cm in res.confidence_masks:
-                    arr = np.squeeze(cm.numpy_view()).astype(np.float32)
-                    if arr.shape[:2] != (h, w):
-                        arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_LINEAR)
-                    confs.append(np.clip(arr, 0.0, 1.0))
-        except Exception as exc:
-            logger.warning("MediaPipe SelfieMulticlass error: %s", exc)
-
-    if confs is None:
-        # Pure OpenCV fallback: center-weighted foreground + YCrCb skin
-        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        cx, cy = w * 0.5, h * 0.52
-        dist = ((xx - cx) / (w * 0.42)) ** 2 + ((yy - cy) / (h * 0.48)) ** 2
-        person_fb = np.clip(1.0 - np.clip(dist - 0.5, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
-        skin_fb = _ycbcr_skin_prior(rgb) * person_fb
-        hair_fb = np.clip(person_fb * (yy < h * 0.38).astype(np.float32) * (1.0 - skin_fb), 0.0, 1.0)
-        clothes_fb = np.clip(person_fb * (yy > h * 0.48).astype(np.float32) * (1.0 - skin_fb), 0.0, 1.0)
-        return {
-            "background": np.clip(1.0 - person_fb, 0.0, 1.0),
-            "hair": hair_fb,
-            "bodySkin": skin_fb * (yy > h * 0.45).astype(np.float32),
-            "faceSkin": skin_fb * (yy <= h * 0.55).astype(np.float32),
-            "clothes": clothes_fb,
-            "accessories": np.zeros((h, w), dtype=np.float32),
-            "person": person_fb,
-        }
+        confs: List[np.ndarray] = []
+        for cm in res.confidence_masks:
+            arr = np.squeeze(cm.numpy_view()).astype(np.float32)
+            if arr.shape[:2] != (h, w):
+                arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_LINEAR)
+            confs.append(np.clip(arr, 0.0, 1.0))
+    except StrictModelUnavailableError:
+        raise
+    except Exception as exc:
+        raise StrictModelUnavailableError(
+            "mediapipe_selfie_multiclass", f"SelfieMulticlass inference failed: {exc}"
+        ) from exc
 
     # MediaPipe selfie_multiclass classes:
     # 0=background, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=others

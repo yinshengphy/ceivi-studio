@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile.cuda
       args:
         PIXCAKE_INCLUDE_DEMO_ASSETS: "${PIXCAKE_INCLUDE_DEMO_ASSETS:-0}"
-    image: pixcake-web:2.8.0-cuda-amd64
+    image: pixcake-web:2.9.0-cuda-amd64
     container_name: pixcake-web-gpu
     restart: unless-stopped
     ports:

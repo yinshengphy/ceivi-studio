@@ -1,13 +1,12 @@
 # syntax=docker/dockerfile:1.7
 # PixCake Web Studio — Reproducible NVIDIA CUDA 12 GPU Production Image (linux/amd64)
-# Designed for Linux RTX 2060 6GB+ VRAM (auto-evicts heavy models under PIXCAKE_VRAM_LIMIT_MB=4500,
-# runs BEN2 1024px FP16 matting + EasyPortrait 512px face parsing + YOLOX-m/RTMW-x 133-pt multi-person pose
-# + MI-GAN / LaMa inpainting on CUDAExecutionProvider, falling back safely to CPUExecutionProvider if no GPU).
+# Designed for Linux RTX 2060 6GB+ VRAM (strict zero-fallback hardware-best mode under PIXCAKE_VRAM_LIMIT_MB=4500:
+# BiRefNet-Matting Swin-L 1024px + EasyPortrait 512px + YOLOX-m/RTMW-x 133-pt + ABPN + MI-GAN/LaMa on CUDA).
 #
 # Build (sanitized no-demo default):
-#   docker build -f Dockerfile.cuda --platform linux/amd64 -t pixcake-web:2.8.0-cuda-amd64 .
+#   docker build -f Dockerfile.cuda --platform linux/amd64 -t pixcake-web:2.9.0-cuda-amd64 .
 # Build (demo-enabled):
-#   docker build -f Dockerfile.cuda --build-arg PIXCAKE_INCLUDE_DEMO_ASSETS=1 -t pixcake-web:2.8.0-cuda-amd64 .
+#   docker build -f Dockerfile.cuda --build-arg PIXCAKE_INCLUDE_DEMO_ASSETS=1 -t pixcake-web:2.9.0-cuda-amd64 .
 
 FROM --platform=linux/amd64 node:22-bookworm-slim AS frontend-builder
 ARG PIXCAKE_INCLUDE_DEMO_ASSETS=0

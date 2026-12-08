@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         PIXCAKE_INCLUDE_DEMO_ASSETS: "${PIXCAKE_INCLUDE_DEMO_ASSETS:-0}"
-    image: pixcake-web:2.8.0-cpu-amd64
+    image: pixcake-web:2.9.0-cpu-amd64
     container_name: pixcake-web-cpu
     restart: unless-stopped
     ports:

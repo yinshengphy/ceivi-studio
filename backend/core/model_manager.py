@@ -39,6 +39,20 @@ logger = logging.getLogger("pixcake.models")
 WEIGHTS_MANIFEST_PATH = BACKEND_DIR / "weights_manifest.json"
 
 
+class StrictModelUnavailableError(RuntimeError):
+    """Raised when a required hardware-best model cannot be verified, loaded, or executed.
+
+    Under v2.9.0 strict no-fallback mode, callers MUST NOT silently degrade to weaker models
+    or classical CV approximations.
+    """
+
+    def __init__(self, model_name: str, reason: str, status_code: int = 503) -> None:
+        self.model_name = model_name
+        self.reason = reason
+        self.status_code = status_code
+        super().__init__(f"Required model '{model_name}' unavailable (strict no-fallback): {reason}")
+
+
 def _load_weights_manifest() -> Dict[str, Dict[str, Any]]:
     try:
         if WEIGHTS_MANIFEST_PATH.exists():
@@ -160,7 +174,11 @@ class ModelManager:
         except Exception as exc:
             tmp_path.unlink(missing_ok=True)
             self._load_errors[name] = f"download_failed: {exc}"
-            logger.warning("Failed to download/verify %s (%s); CV fallback will be used.", name, exc)
+            logger.warning(
+                "Failed to download/verify %s (%s); strict no-fallback mode will raise HTTP 503 if required.",
+                name,
+                exc,
+            )
             return None
 
     def is_resident(self, name: str) -> bool:
@@ -309,6 +327,20 @@ class ModelManager:
                 logger.warning("Failed to load model %s: %s", name, exc)
                 return None
 
+    def require_model(self, name: str) -> Any:
+        """Strictly return loaded model instance or raise StrictModelUnavailableError (no fallback)."""
+        inst = self.get_model(name)
+        if inst is not None:
+            return inst
+        wpath = self.weight_path(name) if name in MODEL_SPECS else None
+        err = self._load_errors.get(name)
+        if not err:
+            if wpath is not None and not wpath.exists():
+                err = f"weight file missing at {wpath}"
+            else:
+                err = "model unavailable or failed integrity verification"
+        raise StrictModelUnavailableError(name, err)
+
     def _load_instance(self, name: str, path: Path):
         spec = MODEL_SPECS[name]
         engine = spec["engine"]
@@ -362,6 +394,10 @@ class ModelManager:
             )
             sess = ort.InferenceSession(str(path), sess_options=sess_opts, providers=providers)
             active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
+            if is_cuda and active != "CUDAExecutionProvider":
+                raise RuntimeError(
+                    f"Strict CUDA mode: model '{name}' initialized with {active} instead of CUDAExecutionProvider."
+                )
             return sess, active
 
         raise ValueError(f"Unsupported model engine: {engine}")

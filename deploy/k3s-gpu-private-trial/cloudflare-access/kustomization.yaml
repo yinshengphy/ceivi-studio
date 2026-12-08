@@ -1,7 +1,7 @@
 # K3s NVIDIA CUDA GPU + Fail-Closed Cloudflare Access Private Trial Overlay
 #
 # Requires out-of-band Secret `pixcake-cf-access-config` (PIXCAKE_CF_ACCESS_TEAM_DOMAIN & PIXCAKE_CF_ACCESS_AUD)
-# and GPU image `pixcake-web:2.8.0-cuda-amd64` imported into K3s containerd.
+# and GPU image `pixcake-web:2.9.0-cuda-amd64` imported into K3s containerd.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

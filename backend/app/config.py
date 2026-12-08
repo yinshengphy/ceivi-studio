@@ -25,7 +25,7 @@ MEMORY_CACHE_MAX_ITEMS = int(os.environ.get("PIXCAKE_MEM_CACHE_ITEMS", "64"))
 DISK_CACHE_MAX_DIRS = int(os.environ.get("PIXCAKE_DISK_CACHE_DIRS", "128"))
 
 # 100% Open-Source Commercial-Safe Model Registry (MIT / Apache-2.0, zero paid APIs)
-# Designed for Linux RTX 2060 (6GB VRAM safe budget <= 4500MB) with transparent CPU fallback.
+# Designed for Linux CUDA GPUs (e.g. RTX 2060 6GB+) and CPU hosts in strict zero-fallback hardware-best mode.
 MODEL_SPECS = {
     "mediapipe_face_landmarker": {
         "filename": "face_landmarker.task",
@@ -42,10 +42,10 @@ MODEL_SPECS = {
         "url": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
         "license": "Apache-2.0",
         "engine": "mediapipe",
-        "resident": True,
+        "resident": False,
         "estimated_vram_mb": 160,
-        "auto_download": True,
-        "description": "MediaPipe Pose Landmarker Lite (33 body skeleton landmarks; CPU-first & RTMW fallback)",
+        "auto_download": False,
+        "description": "Legacy MediaPipe Pose Landmarker Lite (unused under v2.9.0 strict RTMW-x policy)",
     },
     "mediapipe_selfie_multiclass": {
         "filename": "selfie_multiclass_256x256.tflite",
@@ -55,7 +55,7 @@ MODEL_SPECS = {
         "resident": True,
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "MediaPipe Selfie Multiclass Segmenter (full-body hair/body-skin/clothes prior)",
+        "description": "MediaPipe Selfie Multiclass Segmenter (full-body hair/body-skin/clothes segmentation)",
     },
     "ben2_matting": {
         "filename": "ben2_base.onnx",
@@ -63,10 +63,10 @@ MODEL_SPECS = {
         "license": "MIT",
         "engine": "onnxruntime",
         "resident": False,
-        "resident_on_cuda": True,
+        "resident_on_cuda": False,
         "estimated_vram_mb": 720,
-        "auto_download": True,
-        "description": "BEN2 Base 1024px FP16 (2025, MIT) Confidence-Guided Refiner Matting (auto-primary on CUDA GPU)",
+        "auto_download": os.environ.get("PIXCAKE_MATTING_ENGINE", "").strip().lower() == "ben2",
+        "description": "BEN2 Base 1024px FP16 (2025, MIT) Confidence-Guided Refiner Matting (low-VRAM CUDA primary)",
     },
     "birefnet_matting": {
         "filename": "birefnet_matting.onnx",
@@ -74,10 +74,13 @@ MODEL_SPECS = {
         "license": "MIT",
         "engine": "onnxruntime",
         "resident": False,
-        "resident_on_cuda": False,
+        "resident_on_cuda": True,
         "estimated_vram_mb": 1650,
-        "auto_download": os.environ.get("PIXCAKE_MATTING_ENGINE", "").strip().lower() == "birefnet_matting",
-        "description": "BiRefNet-Matting Swin-L 1024px (2025, MIT) Ultra Hair-Strand Alpha Matting (optional CUDA upgrade)",
+        "auto_download": (
+            os.environ.get("PIXCAKE_MATTING_ENGINE", "auto").strip().lower() in ("birefnet_matting", "birefnet")
+            or os.environ.get("PIXCAKE_DEVICE", "auto").strip().lower() == "cuda"
+        ),
+        "description": "BiRefNet-Matting Swin-L 1024px (2025, MIT) Ultra Hair-Strand Alpha Matting (strict CUDA primary)",
     },
     "birefnet_lite_matting": {
         "filename": "birefnet_lite.onnx",
@@ -88,7 +91,7 @@ MODEL_SPECS = {
         "resident_on_cuda": False,
         "estimated_vram_mb": 650,
         "auto_download": True,
-        "description": "BiRefNet-Lite 1024px (2024, MIT) Dichotomous Portrait Matting (CUDA fallback / lightweight option)",
+        "description": "BiRefNet-Lite 1024px (2024, MIT) Dichotomous Portrait Matting (high-RAM CPU primary)",
     },
     "easyportrait_face_parsing": {
         "filename": "easyportrait_fpn_r50_512.onnx",
@@ -99,7 +102,7 @@ MODEL_SPECS = {
         "resident_on_cuda": True,
         "estimated_vram_mb": 380,
         "auto_download": True,
-        "description": "EasyPortrait FPN-ResNet50 512px (WACV 2024, Apache-2.0) 8-Class Pixel-Exact Face Parsing (skin/brows/eyes/lips/teeth)",
+        "description": "EasyPortrait FPN-ResNet50 512px (WACV 2024, Apache-2.0) 8-Class Pixel-Exact Face Parsing (strict primary)",
     },
     "yolox_person_det": {
         "filename": "yolox_m_humanart.onnx",
@@ -110,7 +113,7 @@ MODEL_SPECS = {
         "resident_on_cuda": False,
         "estimated_vram_mb": 320,
         "auto_download": True,
-        "description": "OpenMMLab YOLOX-m HumanArt (Apache-2.0) Multi-Person Detector for RTMW-x Whole-Body Pose",
+        "description": "OpenMMLab YOLOX-m HumanArt (Apache-2.0) Multi-Person Detector for RTMW-x Whole-Body Pose (strict primary)",
     },
     "rtmw_wholebody_pose": {
         "filename": "rtmw_x_wholebody_384x288.onnx",
@@ -121,7 +124,7 @@ MODEL_SPECS = {
         "resident_on_cuda": False,
         "estimated_vram_mb": 520,
         "auto_download": True,
-        "description": "OpenMMLab RTMW-x Cocktail14 384x288 (2024, Apache-2.0) Multi-Person 133-Keypoint Whole-Body Pose (auto-primary on CUDA GPU)",
+        "description": "OpenMMLab RTMW-x Cocktail14 384x288 (2024, Apache-2.0) Multi-Person 133-Keypoint Whole-Body Pose (strict primary)",
     },
     "migan_inpaint": {
         "filename": "migan_pipeline_v2.onnx",
@@ -132,7 +135,7 @@ MODEL_SPECS = {
         "resident_on_cuda": True,
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT) Ultra-Fast Local Object/Blemish Neural Inpainting (27MB)",
+        "description": "Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT) Local Object/Blemish Neural Inpainting (strict local primary)",
     },
     "abpn_retouch_generator": {
         "filename": "retouch_generator.onnx",
@@ -183,6 +186,6 @@ MODEL_SPECS = {
         "resident_on_cuda": False,
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "MODNet Lightweight Portrait Matting (CPU-first primary with MediaPipe ear-guard fusion; fallback on CUDA)",
+        "description": "MODNet Portrait Matting (selected strictly on constrained <4GB RAM CPU)",
     },
 }

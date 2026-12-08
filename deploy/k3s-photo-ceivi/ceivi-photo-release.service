@@ -1,0 +1,15 @@
+[Unit]
+Description=Reconcile the tested Ceivi Studio production image
+After=network-online.target k3s.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/ceivi-photo-release.py
+TimeoutStartSec=16min
+StateDirectory=ceivi-photo-release
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

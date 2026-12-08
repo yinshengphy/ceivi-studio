@@ -13,6 +13,7 @@ Nginx serves the UI on `photo.ceivi.com`. Traefik routes `/api` to FastAPI. Brow
 
 - Review a build with `sudo journalctl -u ceivi-local-release.service` and the signed receiver with `sudo journalctl -u ceivi-github-hook.service`.
 - The host runs `ceivi-github-hook.service`, `ceivi-local-release.path`, `ceivi-local-release.timer` and `ceivi-local-registry.service`. The production K3s namespace is `photo-ceivi`. Host installation includes Node 22, rootless Buildah and the local registry binary with the settings in this directory. Keep the GitHub webhook secret in the host systemd credential file.
+- The builder uses a repository-specific read-only SSH deploy key on `ssh.github.com:443` and checks GitHub's pinned host key. HTTPS is the fallback. The official Python base is warmed locally so a dependency rebuild can reuse it.
 - Stop the path and timer and wait for any active release before editing manifests or performing a manual rollout. Preserve the live backend digest when applying the production overlay. The image entry in the overlay supports an explicit manual release.
 - The existing model files must match `backend/weights_manifest.json`. Plan any model-weight update together with its matching application release.
 - The GitHub Actions workflow can still build the bundled CPU image and export it for offline recovery through manual dispatch.

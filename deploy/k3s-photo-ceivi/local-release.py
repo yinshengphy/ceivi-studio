@@ -16,6 +16,7 @@ from pathlib import Path
 
 K3S = "/usr/local/bin/k3s"
 REPO = "https://github.com/yinshengphy/ceivi-studio.git"
+SSH_REPO = "ssh://git@ssh.github.com:443/yinshengphy/ceivi-studio.git"
 ORIGIN = "https://photo.ceivi.com"
 WORKLOAD = "deployment/ceivi-studio"
 STATE = Path("/var/lib/ceivi-local-release")
@@ -26,8 +27,14 @@ LIVE = WEB / "current"
 APPLIED = STATE / "applied.json"
 PENDING = STATE / "pending.json"
 FAILED = STATE / "failed.json"
-BUILD_ENV = ("PATH=/usr/local/bin:/usr/bin:/bin", "VITE_DISABLE_DEMO_ASSETS=1")
+BUILD_ENV = ("PATH=/usr/local/bin:/usr/bin:/bin", "VITE_DISABLE_DEMO_ASSETS=1", "GIT_TERMINAL_PROMPT=0")
 REGISTRY = "127.0.0.1:18463"
+GIT = ("git", "-c", "http.version=HTTP/1.1", "-c", "http.lowSpeedLimit=512",
+       "-c", "http.lowSpeedTime=5")
+SSH_KEY = BUILDER / ".ssh/ceivi-source"
+SOURCE_SSH = (f"GIT_SSH_COMMAND=ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 "
+              f"-o StrictHostKeyChecking=yes -o UserKnownHostsFile={BUILDER}/.ssh/github_known_hosts "
+              f"-o ServerAliveInterval=4 -o ServerAliveCountMax=2 -i {SSH_KEY}")
 
 
 def run(*args, timeout=35, capture=True):
@@ -37,8 +44,8 @@ def run(*args, timeout=35, capture=True):
 
 def build(*args, cwd=SOURCE, timeout=600, capture=True):
     return run("/usr/sbin/runuser", "-u", "ceivi-build", "--", "/usr/bin/env", "-i",
-               f"HOME={BUILDER}", "USER=ceivi-build", *BUILD_ENV, "/bin/sh", "-c",
-               'cd "$1"; shift; exec "$@"', "ceivi-build", str(cwd), *args,
+               f"HOME={BUILDER}", "USER=ceivi-build", *BUILD_ENV, SOURCE_SSH, "/bin/sh", "-c",
+               'cd "$1" || exit; shift; exec "$@"', "ceivi-build", str(cwd), *args,
                timeout=timeout, capture=capture)
 
 
@@ -186,7 +193,7 @@ def build_backend(revision):
     image = f"{REGISTRY}/ceivi-backend:sha-{revision}"
     base = f"localhost/ceivi-runtime:{runtime_key(revision)}"
     if base not in build("buildah", "images", "--format", "{{.Name}}:{{.Tag}}", base).splitlines():
-        build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
+        build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker", "--pull=missing",
               "--target", "runtime-base", "--tag", base, ".", timeout=1500, capture=False)
     build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
           "--pull=never", "--target", "backend-runtime", "--build-arg", f"CEIVI_RUNTIME_BASE={base}",
@@ -212,9 +219,22 @@ def rollback():
     print(f"Restored the previous release after {old['failed']}", flush=True)
 
 
-def latest():
-    build("git", "fetch", "--no-tags", REPO, "refs/heads/main", timeout=80)
-    commit = build("git", "rev-parse", "FETCH_HEAD").strip()
+def latest(fetch=True):
+    remotes = (SSH_REPO, REPO, SSH_REPO) if SSH_KEY.exists() else (REPO, REPO)
+    for attempt, remote in enumerate(remotes, start=1):
+        try:
+            if fetch:
+                build(*GIT, "fetch", "--no-tags", remote,
+                      "+refs/heads/main:refs/remotes/origin/main", timeout=16)
+                commit = build("git", "rev-parse", "refs/remotes/origin/main").strip()
+            else:
+                refs = build(*GIT, "ls-remote", "--exit-code", remote, "refs/heads/main", timeout=12)
+                commit = refs.split()[0]
+            break
+        except subprocess.SubprocessError as error:
+            if attempt == len(remotes):
+                raise
+            print(f"Retrying GitHub main lookup: {error.__class__.__name__}", flush=True)
     if not re.fullmatch("[a-f0-9]{40}", commit):
         raise ValueError("Invalid main revision")
     return commit
@@ -259,7 +279,12 @@ def reconcile():
         image = build_backend(commit) if backend else None
         if image is not None:
             smoke_backend(image, commit)
-        if latest() != commit:
+        try:
+            head = latest(fetch=False)
+        except subprocess.SubprocessError:
+            print("Cannot confirm current main; deferring publication", flush=True)
+            return
+        if head != commit:
             print("A newer main revision arrived during build", flush=True)
             return
         old_target = os.readlink(LIVE)

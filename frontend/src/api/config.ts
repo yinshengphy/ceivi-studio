@@ -1,12 +1,13 @@
 import { platform } from '../platform';
 
 // Browser deployments use the site's API. Native packages can embed a build-time origin.
-const nativeApiBase = (import.meta.env.VITE_API_BASE ?? '').trim().replace(/\/+$/, '');
+const apiBase = platform.name === 'capacitor'
+  ? (import.meta.env.VITE_API_BASE ?? '').trim().replace(/\/+$/, '')
+  : '';
 
 export function apiUrl(path: string): string {
-  const base = platform.name === 'capacitor' ? nativeApiBase : '';
   if (/^https?:\/\//i.test(path)) return path;
-  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+  return `${apiBase}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
 /**

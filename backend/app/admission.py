@@ -83,6 +83,7 @@ class AdmissionController:
         from core.env import ceivi_env_int
 
         self._lock = threading.Lock()
+        self._slots = threading.Condition(self._lock)
         self.max_concurrent_heavy = ceivi_env_int("MAX_CONCURRENT_HEAVY", 2)
         self.max_queued_jobs = ceivi_env_int("MAX_QUEUED_JOBS", 4)
         self.max_upload_bytes = ceivi_env_int("MAX_UPLOAD_BYTES", 32 * 1024 * 1024)
@@ -101,6 +102,7 @@ class AdmissionController:
         with self._lock:
             if max_concurrent_heavy is not None:
                 self.max_concurrent_heavy = max(1, int(max_concurrent_heavy))
+                self._slots.notify_all()
             if max_queued_jobs is not None:
                 self.max_queued_jobs = max(1, int(max_queued_jobs))
             if max_upload_bytes is not None:
@@ -128,15 +130,16 @@ class AdmissionController:
         with self._lock:
             self._inflight_upload_bytes = max(0, self._inflight_upload_bytes - n)
 
-    def acquire_heavy_slot(self, *, extra_active: int = 0) -> None:
-        with self._lock:
-            total_active = self._active_heavy + max(0, int(extra_active))
-            if total_active >= self.max_concurrent_heavy:
+    def acquire_heavy_slot(self, *, wait: bool = False) -> None:
+        with self._slots:
+            if wait:
+                self._slots.wait_for(lambda: self._active_heavy < self.max_concurrent_heavy)
+            elif self._active_heavy >= self.max_concurrent_heavy:
                 raise AdmissionRejected(
                     status_code=503,
                     code="heavy_concurrency_saturated",
                     detail=(
-                        f"Server busy ({total_active}/{self.max_concurrent_heavy} heavy tasks running); "
+                        f"Server busy ({self._active_heavy}/{self.max_concurrent_heavy} heavy tasks running); "
                         "please retry shortly."
                     ),
                     retry_after_sec=5,
@@ -144,12 +147,13 @@ class AdmissionController:
             self._active_heavy += 1
 
     def release_heavy_slot(self) -> None:
-        with self._lock:
+        with self._slots:
             self._active_heavy = max(0, self._active_heavy - 1)
+            self._slots.notify()
 
     @contextmanager
-    def heavy_slot(self, *, extra_active: int = 0) -> Iterator[None]:
-        self.acquire_heavy_slot(extra_active=extra_active)
+    def heavy_slot(self, *, wait: bool = False) -> Iterator[None]:
+        self.acquire_heavy_slot(wait=wait)
         try:
             yield
         finally:

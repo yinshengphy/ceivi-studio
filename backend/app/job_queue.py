@@ -84,10 +84,6 @@ class JobManager:
         with self._lock:
             return sum(1 for j in self._jobs.values() if j.status in ("queued", "running"))
 
-    def running_count(self) -> int:
-        with self._lock:
-            return sum(1 for j in self._jobs.values() if j.status == "running")
-
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
         self._prune()
         with self._lock:
@@ -180,20 +176,18 @@ class JobManager:
                     r.progress = max(0, min(99, int(progress)))
 
         def _runner() -> None:
-            with self._lock:
-                r = self._jobs.get(job_id)
-                if r is None:
-                    if reserved_bytes > 0:
-                        admission_controller.release_bytes(reserved_bytes)
-                    return
-                r.status = "running"
-                r.started_at = time.perf_counter()
-                r.stage = "starting"
-                r.stage_label = "启动 AI 神经视觉引擎…"
-                r.progress = 8
-
             try:
-                res = fn(_update_progress)
+                with admission_controller.heavy_slot(wait=True):
+                    with self._lock:
+                        r = self._jobs.get(job_id)
+                        if r is None:
+                            return
+                        r.status = "running"
+                        r.started_at = time.perf_counter()
+                        r.stage = "starting"
+                        r.stage_label = "启动 AI 神经视觉引擎…"
+                        r.progress = 8
+                    res = fn(_update_progress)
                 with self._lock:
                     r = self._jobs.get(job_id)
                     if r is not None:

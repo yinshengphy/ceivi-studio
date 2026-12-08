@@ -46,7 +46,7 @@ from app.config import (
 )
 from app.image_utils import decode_image_bytes, decode_mask_bytes, resize_long_edge
 from app.job_queue import ProgressCallback, job_manager
-from core.device import DEVICE_INFO, required_model_names_for_device
+from core.device import DEVICE_INFO, cuda_free_memory_mib, required_model_names_for_device
 from core.model_manager import StrictModelUnavailableError, model_manager
 
 logging.basicConfig(
@@ -248,6 +248,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 DEEP_RETOUCH_MODEL = "retouchformer"
 DEEP_RETOUCH_DEFAULT_STRENGTH = 0.6
+DEEP_RETOUCH_MIN_FREE_MIB = 3000
 _TRUTHY = ("1", "true", "yes", "on")
 
 
@@ -357,6 +358,10 @@ def _run_portrait_analysis_pipeline(
     if deep_strength is not None:
         _step("deep_retouch", "RetouchFormer 深度祛瑕融合…", 82)
         try:
+            if DEVICE_INFO.device == "cuda":
+                free_mib = cuda_free_memory_mib()
+                if free_mib is None or free_mib < DEEP_RETOUCH_MIN_FREE_MIB:
+                    raise RuntimeError("当前 GPU 可用显存不足，已保留标准祛瑕结果，请稍后重试深度祛瑕")
             # Base = ABPN-cleaned image (local repair + neutral-gray spot blend), so the deep result is a
             # drop-in alternative to blemishDelta with all original high frequencies preserved.
             deep_result = generate_deep_retouch_delta(blemish_rgb, masks_f, faces, strength=deep_strength)
@@ -455,7 +460,7 @@ def analyze_portrait(
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return _attach_deep_status(cached, deep_status)
 
-        with admission_controller.heavy_slot(extra_active=job_manager.running_count()):
+        with admission_controller.heavy_slot():
             try:
                 payload = _run_portrait_analysis_pipeline(raw_bytes, photo_hash, deep_strength=run_strength)
                 return _attach_deep_status(payload, deep_status)
@@ -551,7 +556,7 @@ def matting_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return cached
 
-        with admission_controller.heavy_slot(extra_active=job_manager.running_count()):
+        with admission_controller.heavy_slot():
             try:
                 rgb_orig, _, _ = decode_image_bytes(raw_bytes)
             except Exception as exc:
@@ -596,7 +601,7 @@ def inpaint_endpoint(
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return cached
 
-        with admission_controller.heavy_slot(extra_active=job_manager.running_count()):
+        with admission_controller.heavy_slot():
             try:
                 rgb_orig, _, _ = decode_image_bytes(img_bytes)
             except Exception as exc:
@@ -640,7 +645,7 @@ def auto_color_endpoint(image: UploadFile = File(...)) -> Dict[str, Any]:
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return cached
 
-        with admission_controller.heavy_slot(extra_active=job_manager.running_count()):
+        with admission_controller.heavy_slot():
             try:
                 rgb_orig, _, _ = decode_image_bytes(raw_bytes)
             except Exception as exc:

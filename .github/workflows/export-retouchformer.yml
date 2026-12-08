@@ -20,8 +20,9 @@ jobs:
           python-version: '3.12'
       - name: Install the offline exporter
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchvision==0.30.0
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchvision==0.29.2
           python -m pip install -r backend/tools/retouchformer/requirements.txt
+          python -c 'import torch, torchvision; print(torch.__version__, torchvision.__version__)'
       - name: Export and verify the ONNX model
         shell: bash
         run: |
@@ -36,6 +37,20 @@ jobs:
           import onnx
           onnx.checker.check_model(sys.argv[1])
           PY
+          actual="$(sha256sum "$export_dir/retouchformer_fp16.onnx" | cut -d' ' -f1)"
+          pinned="$(jq -r '.models.retouchformer.variants.fp16.sha256' backend/weights_manifest.json)"
+          if [ "$actual" != "$pinned" ]; then
+            python backend/tools/retouchformer/export_onnx.py \
+              --cache-dir "$RUNNER_TEMP/retouchformer-source" --out-dir "$export_dir" \
+              --attn-chunks 4 --skip-export --verify --threads 3 --save-dir "$RUNNER_TEMP/retouchformer-parity"
+            jq -e 'def below($n): type == "number" and . >= 0 and . < $n;
+              ."000.png:retouchformer_fp16.onnx" as $fp16 |
+              ($fp16.retouched_mean_abs | below(0.002)) and
+              ($fp16.imperfection_mask_mean_abs | below(0.01)) and
+              ($fp16.blemish_map_mean_abs | below(0.01)) and
+              (."000.png:torch_vs_official".retouched_max_abs | below(0.01))' \
+              "$RUNNER_TEMP/retouchformer-parity/parity_report.json"
+          fi
           cp "$export_dir/retouchformer_fp16.onnx" "$payload/"
           cd "$payload"
           sha256sum retouchformer_fp16.onnx > SHA256SUMS

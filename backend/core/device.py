@@ -48,19 +48,31 @@ class DeviceInfo:
     active_ort_provider: str
 
 
+def _nvidia_smi(fields: str) -> str:
+    return subprocess.check_output(
+        [
+            "nvidia-smi",
+            f"--query-gpu={fields}",
+            "--format=csv,noheader,nounits",
+        ],
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+        text=True,
+    ).strip()
+
+
+def cuda_free_memory_mib() -> int | None:
+    """Read free VRAM on the first visible CUDA device, or report unavailable."""
+    try:
+        return int(_nvidia_smi("memory.free").splitlines()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
 def _query_nvidia_smi() -> Tuple[str, int]:
     """Query GPU name and total VRAM (MB) via nvidia-smi without requiring PyTorch."""
     try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            text=True,
-        ).strip()
+        out = _nvidia_smi("name,memory.total")
         if out:
             first_line = out.splitlines()[0]
             parts = [p.strip() for p in first_line.split(",")]

@@ -20,7 +20,7 @@ jobs:
           python-version: '3.12'
       - name: Install the offline exporter
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 torchvision==0.30.0
           python -m pip install -r backend/tools/retouchformer/requirements.txt
       - name: Export and verify the ONNX model
         shell: bash

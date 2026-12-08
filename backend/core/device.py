@@ -176,6 +176,16 @@ def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
     )
 
 
+def retouchformer_cuda_limit_mib(info: DeviceInfo) -> int:
+    requested = ceivi_env_int("RETOUCHFORMER_CUDA_LIMIT_MB", info.vram_limit_mb)
+    hardware_cap = (
+        max(info.vram_limit_mb, info.vram_total_mb - 1200)
+        if info.vram_total_mb > 1200
+        else info.vram_limit_mb
+    )
+    return max(1, min(requested, hardware_cap))
+
+
 def detect_device() -> DeviceInfo:
     """Detect execution hardware and lock strictly to the best models supported by it."""
     requested = ceivi_env_str("DEVICE", "auto").strip().lower()
@@ -238,12 +248,13 @@ def get_ort_providers_and_options(
     model_vram_limit_mb: int | None = None,
     *,
     fixed_shape: bool = True,
+    arena_limit_mb: int | None = None,
 ) -> List[Any]:
     """Return strict ONNX Runtime provider list (no silent CUDA -> CPU downgrade)."""
     if device_info.device == "cuda":
         if "CUDAExecutionProvider" not in device_info.ort_available_providers:
             raise RuntimeError("Strict mode: CUDAExecutionProvider unavailable on CUDA device.")
-        cap_mb = min(
+        cap_mb = arena_limit_mb if arena_limit_mb is not None else min(
             device_info.vram_limit_mb,
             model_vram_limit_mb or device_info.vram_limit_mb,
         )

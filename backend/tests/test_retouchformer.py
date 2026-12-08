@@ -474,6 +474,84 @@ def test_cudnn_conv_algo_search_config_and_cuda_provider(monkeypatch):
     assert provs2[0][1]["cudnn_conv_algo_search"] == "EXHAUSTIVE"
 
 
+def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stubbed_pipeline):
+    from core import model_manager as mm_mod
+    from core.device import DeviceInfo, get_ort_providers_and_options, retouchformer_cuda_limit_mib
+
+    cuda_info = DeviceInfo(
+        device="cuda",
+        requested_device="cuda",
+        gpu_name="RTX 2060",
+        vram_total_mb=6144,
+        vram_limit_mb=2400,
+        cpu_ram_limit_mb=2400,
+        matting_engine="modnet",
+        face_parsing_engine="easyportrait",
+        inpaint_engine="auto",
+        strict_no_fallback=True,
+        unload_heavy_after_use=True,
+        fp16_capable=True,
+        ort_available_providers=("CUDAExecutionProvider", "CPUExecutionProvider"),
+        active_ort_provider="CUDAExecutionProvider",
+    )
+
+    monkeypatch.delenv("CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB", raising=False)
+    monkeypatch.delenv("PIXCAKE_RETOUCHFORMER_CUDA_LIMIT_MB", raising=False)
+    assert retouchformer_cuda_limit_mib(cuda_info) == 2400
+
+    monkeypatch.setenv("CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB", "3600")
+    assert retouchformer_cuda_limit_mib(cuda_info) == 3600
+    rf_provs = get_ort_providers_and_options(
+        cuda_info,
+        model_vram_limit_mb=3112,
+        fixed_shape=True,
+        arena_limit_mb=retouchformer_cuda_limit_mib(cuda_info),
+    )
+    assert rf_provs[0][1]["gpu_mem_limit"] == 3600 * 1024 * 1024
+    # Other models remain strictly bounded by CEIVI_VRAM_LIMIT_MB (2400 MiB)
+    other_provs = get_ort_providers_and_options(cuda_info, model_vram_limit_mb=3112, fixed_shape=True)
+    assert other_provs[0][1]["gpu_mem_limit"] == 2400 * 1024 * 1024
+
+    # Excessive requests are capped at hardware headroom (vram_total_mb - 1200)
+    monkeypatch.setenv("CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB", "9000")
+    assert retouchformer_cuda_limit_mib(cuda_info) == 4944
+
+    # Exclusive CUDA eviction unloads CUDA residents while keeping CPU MediaPipe residents intact
+    mgr = mm_mod.ModelManager(device_info=cuda_info)
+    mgr._instances = {
+        "mediapipe_face_landmarker": object(),
+        "easyportrait_face_parsing": object(),
+        "abpn_retouch_generator": object(),
+        "retouchformer": object(),
+    }
+    mgr._providers_used = {
+        "mediapipe_face_landmarker": "MediaPipe-XNNPACK-CPU",
+        "easyportrait_face_parsing": "CUDAExecutionProvider",
+        "abpn_retouch_generator": "CUDAExecutionProvider",
+        "retouchformer": "CUDAExecutionProvider",
+    }
+    evicted = mgr.unload_cuda_models(exclude=("retouchformer",))
+    assert set(evicted) == {"easyportrait_face_parsing", "abpn_retouch_generator"}
+    assert set(mgr._instances.keys()) == {"mediapipe_face_landmarker", "retouchformer"}
+
+    # Pipeline pre-flight unloads other CUDA models BEFORE reading free VRAM
+    order: List[str] = []
+    monkeypatch.setattr(main_mod, "DEVICE_INFO", cuda_info)
+    monkeypatch.setattr(
+        main_mod.model_manager,
+        "unload_cuda_models",
+        lambda exclude=(): order.append("unload") or ["easyportrait_face_parsing"],
+    )
+    monkeypatch.setattr(main_mod, "cuda_free_memory_mib", lambda: order.append("free") or 2000)
+    monkeypatch.delenv("CEIVI_RETOUCHFORMER_MIN_FREE_MB", raising=False)
+    raw = _png_bytes(80, 64)
+    ph = main_mod._portrait_hash(raw, 0.6) + "_low_vram"
+    payload = main_mod._run_portrait_analysis_pipeline(raw, ph, deep_strength=0.6)
+    assert order == ["unload", "free"]
+    assert payload["deepRetouch"]["applied"] is False
+    assert "显存不足" in payload["deepRetouch"]["reason"]
+
+
 def test_cuda_fp16_sibling_selection_and_sha_verification(monkeypatch, tmp_path):
     from core import model_manager as mm_mod
     from core.device import DeviceInfo

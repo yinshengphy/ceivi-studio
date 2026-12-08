@@ -19,6 +19,8 @@ spec:
               value: modnet
             - name: CEIVI_VRAM_LIMIT_MB
               value: "2400"
+            - name: CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB
+              value: "3600"
             - name: CEIVI_MAX_CONCURRENT_HEAVY
               value: "1"
             - name: CEIVI_HEAVY_IDLE_SEC

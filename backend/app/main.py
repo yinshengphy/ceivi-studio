@@ -47,6 +47,7 @@ from app.config import (
 from app.image_utils import decode_image_bytes, decode_mask_bytes, resize_long_edge
 from app.job_queue import ProgressCallback, job_manager
 from core.device import DEVICE_INFO, cuda_free_memory_mib, required_model_names_for_device
+from core.env import ceivi_env_int
 from core.model_manager import StrictModelUnavailableError, model_manager
 
 logging.basicConfig(
@@ -252,6 +253,10 @@ DEEP_RETOUCH_MIN_FREE_MIB = 3000
 _TRUTHY = ("1", "true", "yes", "on")
 
 
+def _deep_retouch_min_free_mib() -> int:
+    return max(0, ceivi_env_int("RETOUCHFORMER_MIN_FREE_MB", DEEP_RETOUCH_MIN_FREE_MIB))
+
+
 def _parse_deep_options(
     request: Optional[Request],
     deep_retouch: Optional[str],
@@ -359,8 +364,16 @@ def _run_portrait_analysis_pipeline(
         _step("deep_retouch", "RetouchFormer 深度祛瑕融合…", 82)
         try:
             if DEVICE_INFO.device == "cuda":
+                evicted = model_manager.unload_cuda_models(exclude=(DEEP_RETOUCH_MODEL,))
                 free_mib = cuda_free_memory_mib()
-                if free_mib is None or free_mib < DEEP_RETOUCH_MIN_FREE_MIB:
+                min_free_mib = _deep_retouch_min_free_mib()
+                if free_mib is None or free_mib < min_free_mib:
+                    logger.warning(
+                        "Skipping RetouchFormer due to low free VRAM (free=%s MiB, min=%d MiB, evicted=%s)",
+                        free_mib,
+                        min_free_mib,
+                        evicted,
+                    )
                     raise RuntimeError("当前 GPU 可用显存不足，已保留标准祛瑕结果，请稍后重试深度祛瑕")
             # Base = ABPN-cleaned image (local repair + neutral-gray spot blend), so the deep result is a
             # drop-in alternative to blemishDelta with all original high frequencies preserved.

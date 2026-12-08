@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from app.config import BACKEND_DIR, MODEL_SPECS, WEIGHTS_DIR
 from core.device import (
@@ -27,6 +27,7 @@ from core.device import (
     DeviceInfo,
     create_ort_session_options,
     get_ort_providers_and_options,
+    retouchformer_cuda_limit_mib,
 )
 from core.env import ceivi_env_float, ceivi_env_int, ceivi_env_str
 
@@ -314,6 +315,25 @@ class ModelManager:
             if self.current_estimated_vram_mb() + incoming_vram_mb <= budget:
                 break
 
+    def _evict_cuda_models_locked(self, exclude: Sequence[str] = ()) -> List[str]:
+        """Evict loaded CUDA sessions (including CUDA residents) while keeping CPU models loaded."""
+        excluded = set(exclude)
+        evicted: List[str] = []
+        for name in list(self._instances.keys()):
+            if name in excluded:
+                continue
+            if self._providers_used.get(name) == "CUDAExecutionProvider":
+                if self.unload_model(name):
+                    evicted.append(name)
+        return evicted
+
+    def unload_cuda_models(self, exclude: Sequence[str] = ()) -> List[str]:
+        """Release loaded CUDA sessions before running an exclusive high-VRAM model."""
+        if self.device_info.device != "cuda":
+            return []
+        with self._global_lock:
+            return self._evict_cuda_models_locked(exclude=exclude)
+
     def unload_idle_heavy_models(self) -> List[str]:
         """Evict non-resident heavy models idle longer than CEIVI_HEAVY_IDLE_SEC (non-blocking)."""
         now = time.time()
@@ -407,8 +427,11 @@ class ModelManager:
             if path is None:
                 return None
 
-            incoming_mb = int(spec.get("estimated_vram_mb", 0))
-            self._evict_non_resident_if_needed(incoming_mb)
+            if self.device_info.device == "cuda" and spec.get("exclusive_cuda", False):
+                self._evict_cuda_models_locked(exclude=(name,))
+            else:
+                incoming_mb = int(spec.get("estimated_vram_mb", 0))
+                self._evict_non_resident_if_needed(incoming_mb)
 
             try:
                 instance, provider = self._load_instance(name, path)
@@ -481,10 +504,16 @@ class ModelManager:
                 inter_threads=1,
                 is_cuda=is_cuda,
             )
+            arena_limit_mb = (
+                retouchformer_cuda_limit_mib(self.device_info)
+                if is_cuda and name == "retouchformer"
+                else None
+            )
             providers = get_ort_providers_and_options(
                 self.device_info,
                 model_vram_limit_mb=int(spec.get("estimated_vram_mb", 1024)) + 512,
                 fixed_shape=bool(spec.get("fixed_shape", True)),
+                arena_limit_mb=arena_limit_mb,
             )
             sess = ort.InferenceSession(str(path), sess_options=sess_opts, providers=providers)
             active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"

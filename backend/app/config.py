@@ -223,6 +223,7 @@ MODEL_SPECS = {
         "resident": False,
         "resident_on_cuda": False,
         "release_after_use": True,
+        "exclusive_cuda": True,
         "fixed_shape": True,
         "fp16_safe": True,
         "optional": True,

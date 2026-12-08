@@ -13,6 +13,8 @@ export function App(): React.ReactElement {
   const loadLibrary = useEditorStore((s) => s.loadLibrary);
 
   useEffect(() => {
+    // Clear the legacy address setting after upgrading to the built-in API.
+    platform.setSetting('ceivi.apiBase', null);
     void loadLibrary();
     void checkBackendHealth();
     const unsubBack = platform.onBackButton(() => useEditorStore.getState().handleBack());

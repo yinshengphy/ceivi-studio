@@ -20,6 +20,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      production: ${{ steps.publish.outputs.production }}
     permissions:
       contents: read
       packages: write
@@ -91,6 +93,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the tested image
+        id: publish
         if: github.ref == 'refs/heads/main'
         shell: bash
         run: |
@@ -103,4 +106,34 @@ jobs:
           if [ "$head" = "$GITHUB_SHA" ]; then
             docker tag "$image" "$IMAGE:production"
             docker push "$IMAGE:production"
+            echo "production=true" >> "$GITHUB_OUTPUT"
           fi
+
+  verify-production:
+    name: Verify the public deployment
+    needs: build
+    if: needs.build.outputs.production == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment:
+      name: production
+      url: https://photo.ceivi.com/
+    steps:
+      - name: Wait for the pushed revision at photo.ceivi.com
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 270))
+          while (( SECONDS < deadline )); do
+            if curl -fsS --max-time 8 \
+              "https://photo.ceivi.com/api/health?verify=$GITHUB_RUN_ID-$SECONDS" -o health.json \
+              && jq -e --arg revision "$GITHUB_SHA" \
+                '.revision == $revision and .status == "ok" and .device == "cpu"
+                 and .authMode == "off" and .missing_required_models == []' health.json >/dev/null; then
+              echo "Production is serving $GITHUB_SHA"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Production did not serve the healthy revision $GITHUB_SHA before the deadline"
+          exit 1

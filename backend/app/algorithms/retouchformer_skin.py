@@ -336,6 +336,38 @@ class DeepRetouchResult:
     info: Dict[str, Any] = field(default_factory=dict)
 
 
+def _collect_aligned_matrices(h: int, w: int, faces: List[Dict[str, Any]]) -> Tuple[List[np.ndarray], int]:
+    """Return (aligned_matrices, skipped_too_small) using pure CPU landmark math (zero GPU/VRAM)."""
+    aligned_matrices: List[np.ndarray] = []
+    skipped_too_small = 0
+    for face in faces:
+        pts = face_five_points(face, w, h)
+        if pts is None:
+            continue
+        m = alignment_matrix(pts, ALIGN_SIZE)
+        # skip faces that are far too small to benefit (< ~21px inter-ocular => upscale > 6x)
+        if matrix_scale(m) > 6.0:
+            skipped_too_small += 1
+            continue
+        aligned_matrices.append(m)
+    return aligned_matrices, skipped_too_small
+
+
+def has_eligible_deep_retouch_faces(
+    base_rgb: np.ndarray,
+    faces: List[Dict[str, Any]],
+    strength: float = 0.6,
+    params: Optional[FusionParams] = None,
+) -> bool:
+    """Fast pure-CPU check: returns True only if RetouchFormer actually has >=1 eligible face to process."""
+    p = params or FusionParams(strength=float(np.clip(strength, 0.0, 1.0)))
+    if p.alpha() <= 0.0 or not faces:
+        return False
+    h, w = base_rgb.shape[:2]
+    aligned_matrices, _ = _collect_aligned_matrices(h, w, faces)
+    return len(aligned_matrices) > 0
+
+
 def run_retouchformer_fusion(
     base_rgb: np.ndarray,
     faces: List[Dict[str, Any]],
@@ -374,18 +406,7 @@ def run_retouchformer_fusion(
 
     # Pre-validate face alignment & scale BEFORE loading the heavy GPU model so tiny or
     # unaligned faces skip in <1ms without triggering GPU eviction/reload of RetouchFormer.
-    aligned_matrices: List[np.ndarray] = []
-    skipped_too_small = 0
-    for face in faces:
-        pts = face_five_points(face, w, h)
-        if pts is None:
-            continue
-        m = alignment_matrix(pts, ALIGN_SIZE)
-        # skip faces that are far too small to benefit (< ~21px inter-ocular => upscale > 6x)
-        if matrix_scale(m) > 6.0:
-            skipped_too_small += 1
-            continue
-        aligned_matrices.append(m)
+    aligned_matrices, skipped_too_small = _collect_aligned_matrices(h, w, faces)
 
     if not aligned_matrices:
         skip_reason = "face_too_small" if skipped_too_small > 0 else "no_aligned_faces"

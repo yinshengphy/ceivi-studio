@@ -592,25 +592,42 @@ def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stub
     assert set(evicted) == {"easyportrait_face_parsing", "abpn_retouch_generator"}
     assert set(mgr._instances.keys()) == {"mediapipe_face_landmarker", "retouchformer"}
 
-    # Pipeline pre-flight checks free VRAM first and ONLY evicts other CUDA models when free VRAM is tight
+    # 1. When there are NO eligible faces (stubbed detect_faces returns []), CUDA models are NEVER evicted!
     order: List[str] = []
+    rewarm_calls: List[List[str]] = []
     monkeypatch.setattr(main_mod, "DEVICE_INFO", cuda_info)
     monkeypatch.setattr(
         main_mod.model_manager,
         "unload_cuda_models",
         lambda exclude=(): order.append("unload") or ["easyportrait_face_parsing"],
     )
+    monkeypatch.setattr(
+        main_mod.model_manager,
+        "schedule_rewarm_residents",
+        lambda names: rewarm_calls.append(list(names)) or True,
+    )
     monkeypatch.setattr(main_mod, "cuda_free_memory_mib", lambda: order.append("free") or 2000)
     monkeypatch.delenv("CEIVI_RETOUCHFORMER_MIN_FREE_MB", raising=False)
     raw = _png_bytes(80, 64)
+    ph_nofaces = main_mod._portrait_hash(raw, 0.6) + "_no_faces"
+    payload_nf = main_mod._run_portrait_analysis_pipeline(raw, ph_nofaces, deep_strength=0.6)
+    assert order == []
+    assert rewarm_calls == []
+    assert payload_nf["deepRetouch"]["applied"] is False
+
+    # 2. When an eligible face IS present and free VRAM is tight, evict other CUDA models,
+    #    and schedule background re-warm of evicted residents once RetouchFormer finishes/skips.
+    monkeypatch.setattr(main_mod, "has_eligible_deep_retouch_faces", lambda *a, **kw: True)
     ph = main_mod._portrait_hash(raw, 0.6) + "_low_vram"
     payload = main_mod._run_portrait_analysis_pipeline(raw, ph, deep_strength=0.6)
     assert order == ["free", "unload", "free"]
+    assert rewarm_calls == [["easyportrait_face_parsing"]]
     assert payload["deepRetouch"]["applied"] is False
     assert "显存不足" in payload["deepRetouch"]["reason"]
 
-    # When free VRAM is already ample (>= min_free_mib), core CUDA models are NOT evicted
+    # 3. When free VRAM is already ample (>= min_free_mib), core CUDA models are NOT evicted
     order.clear()
+    rewarm_calls.clear()
     monkeypatch.setattr(main_mod, "cuda_free_memory_mib", lambda: order.append("free") or 3400)
     monkeypatch.setattr(
         main_mod,
@@ -626,6 +643,7 @@ def test_retouchformer_cuda_arena_limit_and_exclusive_eviction(monkeypatch, stub
     ph2 = main_mod._portrait_hash(raw, 0.6) + "_ample_vram"
     payload2 = main_mod._run_portrait_analysis_pipeline(raw, ph2, deep_strength=0.6)
     assert order == ["free"]
+    assert rewarm_calls == []
     assert payload2["deepRetouch"]["applied"] is True
 
     # Core-6 CUDA residency: active matting engine (modnet) is resident, unused birefnet is NOT;

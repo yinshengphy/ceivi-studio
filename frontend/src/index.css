@@ -99,7 +99,7 @@ textarea {
 }
 
 .ceivi-effect-sweep {
-  animation: ceivi-effect-sweep 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: ceivi-effect-sweep 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .ceivi-shimmer {

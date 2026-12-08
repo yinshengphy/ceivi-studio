@@ -87,7 +87,9 @@ class ModelManager:
         self._load_errors: Dict[str, str] = {}
         self._verified_sha256: Dict[str, str] = {}
         self._manifest: Dict[str, Dict[str, Any]] = _load_weights_manifest()
-        self._idle_unload_sec = ceivi_env_float("HEAVY_IDLE_SEC", 120.0)
+        self._idle_unload_sec = ceivi_env_float("HEAVY_IDLE_SEC", 0.0)
+        self._rewarm_lock = threading.Lock()
+        self._rewarm_active = False
 
     def verify_sha256_enabled(self) -> bool:
         return ceivi_env_str("VERIFY_WEIGHT_SHA256", "1").strip().lower() not in (
@@ -482,6 +484,36 @@ class ModelManager:
             for name in warm_names:
                 if MODEL_SPECS[name]["engine"] == "onnxruntime" and name in self._instances:
                     self._warmup_onnx_session(name, self._instances[name])
+
+    def schedule_rewarm_residents(self, names: Sequence[str]) -> bool:
+        """Asynchronously re-load evicted resident CUDA models so subsequent calls stay 0-latency."""
+        targets = [n for n in names if n in MODEL_SPECS and self.is_resident(n) and not self.is_loaded(n)]
+        if not targets or self.device_info.device != "cuda":
+            return False
+        with self._rewarm_lock:
+            if self._rewarm_active:
+                return False
+            self._rewarm_active = True
+
+        def _worker() -> None:
+            try:
+                for name in targets:
+                    # Stop re-warming if an exclusive heavy model was loaded again concurrently
+                    if self.is_loaded("retouchformer") and not self.resident_all_enabled():
+                        break
+                    if not self.is_loaded(name):
+                        sess = self.get_model(name)
+                        if sess is not None and MODEL_SPECS[name]["engine"] == "onnxruntime":
+                            self._warmup_onnx_session(name, sess)
+            except Exception as exc:
+                logger.debug("Background resident re-warm skipped: %s", exc)
+            finally:
+                with self._rewarm_lock:
+                    self._rewarm_active = False
+
+        t = threading.Thread(target=_worker, name="ceivi-rewarm-residents", daemon=True)
+        t.start()
+        return True
 
     def get_model(self, name: str) -> Optional[Any]:
         """Return loaded model instance or None if unavailable."""

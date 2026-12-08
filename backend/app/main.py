@@ -36,6 +36,7 @@ from app.algorithms.portrait import (
     detect_faces,
     segment_selfie_multiclass,
 )
+from app.algorithms.retouchformer_skin import has_eligible_deep_retouch_faces
 from app.auth import AuthResult, auth_guard
 from app.cache_store import cache_store, sha256_bytes
 from app.config import (
@@ -439,20 +440,25 @@ def _run_portrait_analysis_pipeline(
     cacheable = True
     if deep_strength is not None:
         _step("deep_retouch", "RetouchFormer 深度祛瑕融合…", 82)
+        evicted_for_deep: List[str] = []
         try:
-            if DEVICE_INFO.device == "cuda" and not model_manager.is_loaded(DEEP_RETOUCH_MODEL):
+            needs_gpu_load = (
+                DEVICE_INFO.device == "cuda"
+                and not model_manager.is_loaded(DEEP_RETOUCH_MODEL)
+                and has_eligible_deep_retouch_faces(blemish_rgb, faces, strength=deep_strength)
+            )
+            if needs_gpu_load:
                 min_free_mib = _deep_retouch_min_free_mib()
                 free_mib = cuda_free_memory_mib()
-                evicted: List[str] = []
                 if free_mib is None or free_mib < min_free_mib:
-                    evicted = model_manager.unload_cuda_models(exclude=(DEEP_RETOUCH_MODEL,))
+                    evicted_for_deep = model_manager.unload_cuda_models(exclude=(DEEP_RETOUCH_MODEL,))
                     free_mib = cuda_free_memory_mib()
                 if free_mib is None or free_mib < min_free_mib:
                     logger.warning(
                         "Skipping RetouchFormer due to low free VRAM (free=%s MiB, min=%d MiB, evicted=%s)",
                         free_mib,
                         min_free_mib,
-                        evicted,
+                        evicted_for_deep,
                     )
                     raise RuntimeError("当前 GPU 可用显存不足，已保留标准祛瑕结果，请稍后重试深度祛瑕")
             # Base = ABPN-cleaned image (local repair + neutral-gray spot blend), so the deep result is a
@@ -481,6 +487,9 @@ def _run_portrait_analysis_pipeline(
                 "strength": deep_strength,
                 "reason": f"deep retouch failed: {exc}",
             }
+        finally:
+            if evicted_for_deep and not model_manager.is_loaded(DEEP_RETOUCH_MODEL):
+                model_manager.schedule_rewarm_residents(evicted_for_deep)
 
     _step("saving", "写入缓存与纹理打包…", 95)
     mask_urls: Dict[str, str] = {}

@@ -233,12 +233,14 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     store.setBeautyToolValue({ id: 'whiten', label: '美白', field: 'skin.whiten' }, baseWhiten + 15);
     store.setColorField('exposure', Math.round((baseExp + 0.4) * 100) / 100, true);
 
-    // Switching to another preset (日系清新) preserves manual +15 whiten and +0.4 exposure
-    store.selectPreset('portrait-japanese');
+    // Switching to another preset (日系清新) preserves manual +15 whiten and +0.4 exposure WITHOUT stacking 奶油肌
+    store.selectPreset('portrait-jfresh');
     const jpRecipe = useEditorStore.getState().history.present;
+    expect(jpRecipe.preset.id).toBe('portrait-jfresh');
     const jpAppliedWhiten = jpRecipe.preset.appliedBeauty?.['skin.whiten'] ?? 0;
     const jpAppliedExp = jpRecipe.preset.appliedColor?.exposure ?? 0;
     expect(jpRecipe.portrait.global.skin.whiten).toBe(15 + jpAppliedWhiten);
+    expect(jpRecipe.portrait.global.skin.neutralGray).toBe(Math.round(34 * 0.8));
     expect(jpRecipe.color.exposure).toBeCloseTo(0.4 + jpAppliedExp, 2);
 
     // Reverting to 原图 removes ONLY preset offsets, keeping user's manual +15 whiten and +0.4 exposure!
@@ -251,7 +253,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     expect(origRecipe.portrait.global.skin.neutralGray).toBe(0);
   });
 
-  it('AI 一键调色 with resetPreset clears preset color/LUT, writes 10 sliders + sceneLabel, and keeps beauty', async () => {
+  it('AI 一键调色 with resetPreset clears preset color/LUT, writes 10 sliders + sceneLabel, and avoids double-stacking beauty on later preset switches', async () => {
     const autoColorSpy = vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
       photoHash: 'h_ai_tone',
       temp: -6,
@@ -313,11 +315,14 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     });
 
     try {
-      // First select a preset so both color+LUT and beauty are active
+      // First select a preset so both color+LUT and beauty are active, plus a manual whiten bump
       useEditorStore.getState().selectPreset('portrait-cream');
       const creamWhiten = useEditorStore.getState().history.present.portrait.global.skin.whiten;
       expect(creamWhiten).toBeGreaterThan(0);
       expect(useEditorStore.getState().history.present.color.lutId).toBe('cream');
+      useEditorStore
+        .getState()
+        .setBeautyToolValue({ id: 'whiten', label: '美白', field: 'skin.whiten' }, creamWhiten + 20);
 
       // Run AI 一键调色 from PresetsTab (resetPreset: true)
       await useEditorStore.getState().runAutoColor({ resetPreset: true });
@@ -330,10 +335,23 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(next.color.exposure).toBe(0.35);
       expect(next.color.vibrance).toBe(14);
       expect(next.color.clarity).toBe(8);
-      // Beauty settings remain preserved
-      expect(next.portrait.global.skin.whiten).toBe(creamWhiten);
+      // Beauty settings remain visible while still remembering appliedBeauty
+      expect(next.portrait.global.skin.whiten).toBe(creamWhiten + 20);
       expect(useEditorStore.getState().effectFeedback?.label).toContain('逆光人像补光');
       expect(useEditorStore.getState().toasts.some((t) => t.message.includes('逆光人像补光'))).toBe(true);
+
+      // Switching to 日系清新 afterwards MUST NOT double-stack 奶油肌's smooth=42 on top of 日系清新's 27!
+      useEditorStore.getState().selectPreset('portrait-jfresh');
+      const afterSwitch = useEditorStore.getState().history.present;
+      expect(afterSwitch.portrait.global.skin.neutralGray).toBe(Math.round(34 * 0.8));
+      expect(afterSwitch.portrait.global.blemish.acne).toBe(Math.round(40 * 0.8));
+
+      // Reverting to 原图 removes ALL preset beauty, preserving ONLY the user's manual +20 whiten!
+      useEditorStore.getState().selectPreset(null);
+      const afterOrig = useEditorStore.getState().history.present;
+      expect(afterOrig.portrait.global.skin.neutralGray).toBe(0);
+      expect(afterOrig.portrait.global.blemish.acne).toBe(0);
+      expect(afterOrig.portrait.global.skin.whiten).toBe(20);
     } finally {
       globalThis.createImageBitmap = origBmp;
       await photoStore.delete(rec.id);

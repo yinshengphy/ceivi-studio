@@ -27,6 +27,8 @@ spec:
               value: "1"
             - name: CEIVI_HEAVY_IDLE_SEC
               value: "0"
+            - name: CEIVI_UNLOAD_HEAVY_AFTER_USE
+              value: "0"
             - name: CEIVI_CUDNN_CONV_ALGO_SEARCH
               value: HEURISTIC
             - name: CEIVI_VERIFY_CUDA_STARTUP

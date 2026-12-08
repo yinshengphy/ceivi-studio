@@ -68,13 +68,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     [recipe, activePhoto?.stats]
   );
 
-  // Trigger a crisp 360ms luminous micro-sweep whenever a discrete effect is applied
+  // Trigger a crisp luminous micro-sweep & feedback pill whenever a discrete effect is applied
   useEffect(() => {
     if (!effectFeedback) return;
     setActiveSweep(effectFeedback);
     const t = window.setTimeout(() => {
       setActiveSweep((cur) => (cur?.seq === effectFeedback.seq ? null : cur));
-    }, 420);
+    }, 900);
     return () => window.clearTimeout(t);
   }, [effectFeedback]);
 

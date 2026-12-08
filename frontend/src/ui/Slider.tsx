@@ -128,6 +128,31 @@ export const Slider: React.FC<SliderProps> = ({
     onChangeEnd?.();
   };
 
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    let next: number | null = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      next = quantize(value + step, min, max, step);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      next = quantize(value - step, min, max, step);
+    } else if (e.key === 'PageUp') {
+      next = quantize(value + step * 5, min, max, step);
+    } else if (e.key === 'PageDown') {
+      next = quantize(value - step * 5, min, max, step);
+    } else if (e.key === 'Home') {
+      next = quantize(min, min, max, step);
+    } else if (e.key === 'End') {
+      next = quantize(max, min, max, step);
+    }
+    if (next === null) return;
+    e.preventDefault();
+    if (next !== value) {
+      onChangeStart?.();
+      onChange(next);
+      onChangeEnd?.();
+    }
+  };
+
   const showBubble = dragging || alwaysShowBubble;
 
   return (
@@ -178,6 +203,7 @@ export const Slider: React.FC<SliderProps> = ({
           aria-valuemin={min}
           aria-valuemax={max}
           aria-valuenow={value}
+          onKeyDown={handleKeyDown}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishDrag}

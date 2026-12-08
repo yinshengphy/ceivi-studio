@@ -1539,12 +1539,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         ];
         get().mutateRecipe((draft) => {
           if (opts.resetPreset) {
+            const preservedBeauty = draft.preset.appliedBeauty
+              ? { ...draft.preset.appliedBeauty }
+              : undefined;
             stripPresetColorFromRecipe(draft);
             draft.preset = {
               id: null,
               name: null,
               intensity: 0,
               scope: 'all',
+              appliedBeauty: preservedBeauty,
             };
           } else if (draft.preset.appliedColor) {
             for (const k of autoKeys) {

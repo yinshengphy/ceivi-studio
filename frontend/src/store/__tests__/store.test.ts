@@ -10,10 +10,13 @@ import {
   canUndo,
   commitTransaction,
   createHistory,
+  getHistoryTimeline,
+  jumpToIndex,
   redo,
   setPresent,
   undo,
 } from '../history';
+import { diffRecipes, inferRecipeStepLabel } from '../historyDiff';
 import { resetStoreInternals, useEditorStore } from '../useEditorStore';
 
 describe('store/history — pure undo/redo transactions', () => {
@@ -497,5 +500,77 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       URL.createObjectURL = origCreateUrl;
       URL.revokeObjectURL = origRevokeUrl;
     }
+  });
+
+  it('supports arbitrary step jump without discarding future steps, recipe diffing, and safe two-step compare tracking', () => {
+    // 1. Pure history jumpToIndex preserves future entries and metadata labels
+    let h = createHistory(0, '原图');
+    h = setPresent(h, 1, true, 50, '第一步');
+    h = setPresent(h, 2, true, 50, '第二步');
+    h = setPresent(h, 3, true, 50, '第三步');
+
+    const jumpedBack = jumpToIndex(h, 1);
+    expect(jumpedBack.present).toBe(1);
+    expect(jumpedBack.past).toEqual([0]);
+    expect(jumpedBack.future).toEqual([2, 3]);
+    const tl = getHistoryTimeline(jumpedBack);
+    expect(tl.currentIndex).toBe(1);
+    expect(tl.entries.map((e) => e.meta.label)).toEqual(['原图', '第一步', '第二步', '第三步']);
+    expect(tl.entries[2].isFuture).toBe(true);
+    expect(tl.entries[3].isFuture).toBe(true);
+
+    const jumpedForward = jumpToIndex(jumpedBack, 3);
+    expect(jumpedForward.present).toBe(3);
+    expect(jumpedForward.past).toEqual([0, 1, 2]);
+    expect(jumpedForward.future).toEqual([]);
+
+    // 2. diffRecipes & inferRecipeStepLabel
+    const r0 = createDefaultRecipe();
+    const r1 = createDefaultRecipe();
+    r1.color.exposure = 0.45;
+    r1.portrait.global.skin.whiten = 35;
+    const diffs = diffRecipes(r0, r1);
+    expect(diffs.some((d) => d.label === '曝光' && d.to === '+0.45')).toBe(true);
+    expect(diffs.some((d) => d.label === '美白' && d.to === '35')).toBe(true);
+    expect(inferRecipeStepLabel(r0, r1)).toContain('曝光');
+
+    // 3. Store-level history jump + A/B compare pin + split toggle + branch reconciliation
+    const store = useEditorStore.getState();
+    store.setHistoryCompareIndex(null);
+    store.selectPreset('portrait-cream'); // step 1
+    store.setColorField('contrast', 18, true); // step 2
+    store.rotate90(); // step 3
+
+    let s = useEditorStore.getState();
+    const timeline3 = getHistoryTimeline(s.history);
+    expect(timeline3.entries.length).toBe(4);
+    expect(timeline3.entries[1].meta.label).toContain('奶油肌');
+    expect(timeline3.entries[2].meta.label).toContain('对比度');
+    expect(timeline3.entries[3].meta.label).toBe('旋转 90°');
+
+    // Jump back to step 0 (原图) without losing steps 1..3
+    store.jumpToHistory(0);
+    s = useEditorStore.getState();
+    expect(s.history.past.length).toBe(0);
+    expect(s.history.future.length).toBe(3);
+    expect(s.history.present.preset.id).toBeNull();
+
+    // Pin step 0 as Benchmark A and jump to step 2 as B, then enable split-screen
+    store.setHistoryCompareIndex(0);
+    store.jumpToHistory(2);
+    store.setCompareSplitMode(true);
+    s = useEditorStore.getState();
+    expect(s.historyCompareIndex).toBe(0);
+    expect(s.compareSplitMode).toBe(true);
+    expect(s.history.present.color.contrast).toBe(18);
+    expect(s.history.future.length).toBe(1);
+
+    // Pin future step 3, then make a new edit from step 2 -> future truncated, stale compare pin clears safely!
+    store.setHistoryCompareIndex(3);
+    store.setColorField('temp', 12, true);
+    s = useEditorStore.getState();
+    expect(s.historyCompareIndex).toBeNull();
+    expect(s.compareSplitMode).toBe(false);
+    expect(s.history.present.color.temp).toBe(12);
   });
 });

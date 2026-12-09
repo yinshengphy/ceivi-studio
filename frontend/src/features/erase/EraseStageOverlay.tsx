@@ -17,6 +17,8 @@ export interface EraseStageOverlayProps {
 
 export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
   overlayRef,
+  displayWidth,
+  displayHeight,
 }) => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const geometry = useEditorStore((s) => s.history.present.geometry);
@@ -30,8 +32,22 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const hasInkRef = useRef(false);
+  const prevBrushSizeRef = useRef(eraseBrushSize);
 
-  const [cursor, setCursor] = useState<{ x: number; y: number; r: number } | null>(null);
+  const [cursor, setCursor] = useState<{ x: number; y: number; r: number; isTouch: boolean } | null>(null);
+  const [sizePreviewVisible, setSizePreviewVisible] = useState(false);
+
+  const baseDisplayRadius = Math.max(6, eraseBrushSize * 0.55);
+
+  // Show a live centered true-size brush preview whenever the user adjusts the brush size slider
+  useEffect(() => {
+    if (prevBrushSizeRef.current === eraseBrushSize) return;
+    prevBrushSizeRef.current = eraseBrushSize;
+    setSizePreviewVisible(true);
+    setCursor((prev) => (prev ? { ...prev, r: Math.max(6, eraseBrushSize * 0.55) } : prev));
+    const t = window.setTimeout(() => setSizePreviewVisible(false), 850);
+    return () => window.clearTimeout(t);
+  }, [eraseBrushSize]);
 
   // Derive backing size from photo output dimensions (immune to viewport height/layout shifts!)
   const backing = useMemo(() => {
@@ -194,23 +210,40 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
 
   const toLocalPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const cssX = e.clientX - rect.left;
-    const cssY = e.clientY - rect.top;
-    const scaleX = backing.width / Math.max(1, rect.width);
-    const scaleY = backing.height / Math.max(1, rect.height);
+    const effW = Math.max(1, displayWidth || rect.width);
+    const effH = Math.max(1, displayHeight || rect.height);
+    // Normalize through getBoundingClientRect so coordinates stay pixel-exact even under CSS zoom transforms
+    const normX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const normY = (e.clientY - rect.top) / Math.max(1, rect.height);
+    const localX = normX * effW;
+    const localY = normY * effH;
+    const scaleX = backing.width / effW;
     // Stylus pen pressure support (pointerType === 'pen')
     const pressureFactor =
       e.pointerType === 'pen' && e.pressure > 0
         ? 0.45 + Math.min(1, e.pressure) * 0.9
         : 1;
-    const cssRadius = Math.max(6, eraseBrushSize * 0.55 * pressureFactor);
+    const localRadius = Math.max(6, eraseBrushSize * 0.55 * pressureFactor);
     return {
-      cssX,
-      cssY,
-      cssRadius,
-      maskPt: { x: cssX * scaleX, y: cssY * scaleY },
-      maskRadius: cssRadius * scaleX,
+      localX,
+      localY,
+      localRadius,
+      maskPt: { x: normX * backing.width, y: normY * backing.height },
+      maskRadius: localRadius * scaleX,
     };
+  };
+
+  const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    const pt = toLocalPoint(e);
+    setCursor({ x: pt.localX, y: pt.localY, r: pt.localRadius, isTouch: false });
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (drawingRef.current) return;
+    if (e.pointerType !== 'touch') {
+      setCursor(null);
+    }
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -218,18 +251,34 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     drawingRef.current = true;
+    setSizePreviewVisible(false);
     const pt = toLocalPoint(e);
     lastPtRef.current = pt.maskPt;
-    setCursor({ x: pt.cssX, y: pt.cssY, r: pt.cssRadius });
+    setCursor({
+      x: pt.localX,
+      y: pt.localY,
+      r: pt.localRadius,
+      isTouch: e.pointerType === 'touch',
+    });
     strokeSegment(pt.maskPt, { x: pt.maskPt.x + 0.1, y: pt.maskPt.y + 0.1 }, pt.maskRadius);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!drawingRef.current) return;
+    const pt = toLocalPoint(e);
+    if (!drawingRef.current) {
+      if (e.pointerType !== 'touch') {
+        setCursor({ x: pt.localX, y: pt.localY, r: pt.localRadius, isTouch: false });
+      }
+      return;
+    }
     e.stopPropagation();
     e.preventDefault();
-    const pt = toLocalPoint(e);
-    setCursor({ x: pt.cssX, y: pt.cssY, r: pt.cssRadius });
+    setCursor({
+      x: pt.localX,
+      y: pt.localY,
+      r: pt.localRadius,
+      isTouch: e.pointerType === 'touch',
+    });
     if (lastPtRef.current) {
       strokeSegment(lastPtRef.current, pt.maskPt, pt.maskRadius);
     }
@@ -241,7 +290,12 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     e.stopPropagation();
     drawingRef.current = false;
     lastPtRef.current = null;
-    setCursor(null);
+    if (e.pointerType === 'touch') {
+      setCursor(null);
+    } else {
+      const pt = toLocalPoint(e);
+      setCursor({ x: pt.localX, y: pt.localY, r: pt.localRadius, isTouch: false });
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
@@ -252,29 +306,59 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     }
   };
 
+  const isEraser = eraseMode === 'eraser';
+  const activeRingStyle = isEraser
+    ? 'border-2 border-dashed border-white bg-black/15 shadow-[0_0_0_1.5px_rgba(0,0,0,0.85)]'
+    : 'border-2 border-[#FF8A65] bg-[#FF8A65]/18 shadow-[0_0_0_1.5px_rgba(0,0,0,0.75)]';
+
   return (
     <div className="absolute inset-0 z-20 rounded-[16px] overflow-hidden">
       <canvas
         ref={visibleCanvasRef}
         data-testid="erase-canvas-overlay"
+        onPointerEnter={handlePointerEnter}
+        onPointerLeave={handlePointerLeave}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        className="w-full h-full touch-none cursor-crosshair"
+        className="w-full h-full touch-none cursor-none"
       />
 
-      {/* Brush-size ring preview while painting */}
+      {/* True-size circular brush cursor while hovering or painting */}
       {cursor && (
         <div
-          className="pointer-events-none absolute rounded-full border-2 border-[#FF8A65] shadow-[0_0_0_1px_rgba(255,255,255,0.6)]"
+          data-testid="erase-brush-cursor"
+          className={`pointer-events-none absolute rounded-full flex items-center justify-center ${activeRingStyle}`}
           style={{
             left: `${cursor.x - cursor.r}px`,
             top: `${cursor.y - cursor.r}px`,
             width: `${cursor.r * 2}px`,
             height: `${cursor.r * 2}px`,
           }}
-        />
+        >
+          <span
+            className={`w-[3px] h-[3px] rounded-full ${
+              isEraser ? 'bg-white shadow-[0_0_2px_rgba(0,0,0,0.9)]' : 'bg-[#FF8A65] shadow-[0_0_2px_rgba(0,0,0,0.9)]'
+            }`}
+          />
+        </div>
+      )}
+
+      {/* Centered live brush-size preview while dragging the brush slider */}
+      {sizePreviewVisible && !cursor && (
+        <div
+          data-testid="erase-brush-size-preview"
+          className={`pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center transition-all duration-75 ${activeRingStyle}`}
+          style={{
+            width: `${baseDisplayRadius * 2}px`,
+            height: `${baseDisplayRadius * 2}px`,
+          }}
+        >
+          <span className="px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-white tabular-nums">
+            {eraseBrushSize}
+          </span>
+        </div>
       )}
     </div>
   );

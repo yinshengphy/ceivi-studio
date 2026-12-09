@@ -91,11 +91,14 @@ import {
   canUndo as historyCanUndo,
   commitTransaction as historyCommit,
   createHistory,
+  jumpToIndex as historyJumpTo,
+  MAX_HISTORY,
   redo as historyRedo,
   setPresent as historySetPresent,
   undo as historyUndo,
   type History,
 } from './history';
+import { inferRecipeStepLabel } from './historyDiff';
 import { normalizeRecipe } from './recipeUtils';
 
 export interface LibraryEntry {
@@ -153,6 +156,9 @@ interface EditorStoreState {
   // Active editing session
   activePhoto: ActivePhotoSession | null;
   history: History<EditRecipe>;
+  historyPanelOpen: boolean;
+  historyCompareIndex: number | null;
+  compareSplitMode: boolean;
 
   // Viewport transient state
   comparingOriginal: boolean;
@@ -214,12 +220,17 @@ interface EditorStoreState {
 
   // Actions: History & recipe mutations
   beginTransaction: () => void;
-  commitTransaction: () => void;
+  commitTransaction: (label?: string) => void;
   undo: () => void;
   redo: () => void;
   canUndo: () => boolean;
   canRedo: () => boolean;
-  mutateRecipe: (mutator: (draft: EditRecipe) => void, record?: boolean) => void;
+  setHistoryPanelOpen: (open: boolean) => void;
+  toggleHistoryPanel: () => void;
+  jumpToHistory: (index: number) => void;
+  setHistoryCompareIndex: (index: number | null) => void;
+  setCompareSplitMode: (split: boolean) => void;
+  mutateRecipe: (mutator: (draft: EditRecipe) => void, record?: boolean, label?: string) => void;
   resetRecipe: () => void;
 
   // Actions: Presets
@@ -419,6 +430,30 @@ async function mergeCumulativeMask(prevUrl: string | null, nextUrl: string): Pro
   }
 }
 
+function reconcileCompareOnBranch(
+  prevHistory: History<EditRecipe>,
+  nextHistory: History<EditRecipe>,
+  prevCompareIndex: number | null
+): Partial<Pick<EditorStoreState, 'historyCompareIndex' | 'compareSplitMode'>> {
+  if (prevCompareIndex === null || nextHistory === prevHistory) return {};
+  // A new edit branched off and discarded future entries: if pinned A was in future, clear it.
+  if (prevCompareIndex > prevHistory.past.length && nextHistory.future.length === 0) {
+    return { historyCompareIndex: null, compareSplitMode: false };
+  }
+  const totalLen = nextHistory.past.length + 1 + nextHistory.future.length;
+  // If history reached MAX_HISTORY and dropped the oldest entry from the front, shift index down.
+  const oldestDropped =
+    prevHistory.past.length >= MAX_HISTORY &&
+    nextHistory.past.length >= MAX_HISTORY &&
+    nextHistory.past[0] !== prevHistory.past[0] &&
+    nextHistory.future.length === 0;
+  const adjusted = oldestDropped ? prevCompareIndex - 1 : prevCompareIndex;
+  if (adjusted < 0 || adjusted >= totalLen) {
+    return { historyCompareIndex: null, compareSplitMode: false };
+  }
+  return adjusted !== prevCompareIndex ? { historyCompareIndex: adjusted } : {};
+}
+
 export const useEditorStore = create<EditorStoreState>((set, get) => {
   const schedulePersistRecipe = () => {
     if (saveTimer !== null) clearTimeout(saveTimer);
@@ -553,6 +588,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     activePhoto: null,
     history: createHistory(createDefaultRecipe()),
+    historyPanelOpen: typeof window !== 'undefined' && window.innerWidth >= 1024,
+    historyCompareIndex: null,
+    compareSplitMode: false,
 
     comparingOriginal: false,
     zoom: 1,
@@ -663,6 +701,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           ...next,
           activeProjectId: targetProjectId ?? (nextRoute === 'home' ? null : s.activeProjectId),
           activePhoto: null,
+          historyCompareIndex: null,
+          compareSplitMode: false,
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
@@ -714,6 +754,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           activeProjectId: null,
           projectTasks: [],
           activePhoto: null,
+          historyCompareIndex: null,
+          compareSplitMode: false,
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
@@ -795,6 +837,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         tasksLoading: false,
         activePhoto: null,
         history: createHistory(createDefaultRecipe()),
+        historyCompareIndex: null,
+        compareSplitMode: false,
         comparingOriginal: false,
         zoom: 1,
         pan: { x: 0, y: 0 },
@@ -908,6 +952,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           ...nav,
           activeProjectId: id,
           activePhoto: null,
+          historyCompareIndex: null,
+          compareSplitMode: false,
           projectTasks: [],
           tasksLoading: true,
           photoActionTargetId: null,
@@ -1083,6 +1129,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             activeProjectId: detail.projectId,
             activePhoto: session,
             history: createHistory(recipe),
+            historyCompareIndex: null,
+            compareSplitMode: false,
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
@@ -1319,6 +1367,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             ...nav,
             activePhoto: session,
             history: createHistory(recipe),
+            historyCompareIndex: null,
+            compareSplitMode: false,
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
@@ -1426,6 +1476,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           ...nav,
           activePhoto: session,
           history: createHistory(recipe),
+          historyCompareIndex: null,
+          compareSplitMode: false,
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
@@ -1479,8 +1531,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set((s) => ({ history: historyBegin(s.history) }));
     },
 
-    commitTransaction() {
-      set((s) => ({ history: historyCommit(s.history) }));
+    commitTransaction(label) {
+      set((s) => {
+        if (s.history.txBase === null) return s;
+        const resolvedLabel =
+          label ||
+          s.history.txLabel ||
+          (s.history.txBase !== s.history.present
+            ? inferRecipeStepLabel(s.history.txBase, s.history.present)
+            : undefined);
+        const nextHistory = historyCommit(s.history, undefined, resolvedLabel);
+        return {
+          history: nextHistory,
+          ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
+        };
+      });
       schedulePersistRecipe();
     },
 
@@ -1506,10 +1571,69 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       return historyCanRedo(get().history);
     },
 
-    mutateRecipe(mutator, record = true) {
+    setHistoryPanelOpen(open) {
+      set({ historyPanelOpen: open });
+    },
+
+    toggleHistoryPanel() {
+      set((s) => ({ historyPanelOpen: !s.historyPanelOpen }));
+    },
+
+    jumpToHistory(index) {
+      set((s) => {
+        let baseHistory = s.history;
+        if (baseHistory.txBase !== null) {
+          const resolvedLabel =
+            baseHistory.txLabel ||
+            (baseHistory.txBase !== baseHistory.present
+              ? inferRecipeStepLabel(baseHistory.txBase, baseHistory.present)
+              : undefined);
+          baseHistory = historyCommit(baseHistory, undefined, resolvedLabel);
+        }
+        const nextHistory = historyJumpTo(baseHistory, index);
+        if (nextHistory === s.history) return s;
+        return {
+          history: nextHistory,
+          ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
+        };
+      });
+      schedulePersistRecipe();
+    },
+
+    setHistoryCompareIndex(index) {
+      set((s) => {
+        if (index === null) {
+          return { historyCompareIndex: null, compareSplitMode: false };
+        }
+        const totalLen = s.history.past.length + 1 + s.history.future.length;
+        if (index < 0 || index >= totalLen) return s;
+        return { historyCompareIndex: index };
+      });
+    },
+
+    setCompareSplitMode(split) {
+      set((s) => {
+        if (split && s.historyCompareIndex === null) {
+          return { compareSplitMode: false };
+        }
+        return { compareSplitMode: split };
+      });
+    },
+
+    mutateRecipe(mutator, record = true, label) {
       set((s) => {
         const next = produce(s.history.present, mutator);
-        return { history: historySetPresent(s.history, next, record) };
+        if (next === s.history.present) return s;
+        const resolvedLabel =
+          label ??
+          (record && s.history.txBase === null
+            ? inferRecipeStepLabel(s.history.present, next)
+            : undefined);
+        const nextHistory = historySetPresent(s.history, next, record, undefined, resolvedLabel);
+        return {
+          history: nextHistory,
+          ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
+        };
       });
       if (get().history.txBase === null) {
         schedulePersistRecipe();
@@ -1517,7 +1641,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     },
 
     resetRecipe() {
-      get().mutateRecipe(() => createDefaultRecipe(), true);
+      get().mutateRecipe(() => createDefaultRecipe(), true, '重置全部调整');
       platform.haptic('medium');
       get().triggerEffectFeedback('已重置全部调整');
       get().addToast('info', '已重置全部调整');
@@ -1531,19 +1655,27 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       platform.haptic('selection');
       const photo = get().activePhoto;
       if (!presetId) {
-        get().mutateRecipe((draft) => {
-          syncPresetSlidersToRecipe(draft, null, 0, photo?.stats);
-        }, true);
+        get().mutateRecipe(
+          (draft) => {
+            syncPresetSlidersToRecipe(draft, null, 0, photo?.stats);
+          },
+          true,
+          '还原原图'
+        );
         get().triggerEffectFeedback('已还原原图');
         return;
       }
       const preset = findPreset(presetId);
       if (!preset) return;
-      get().mutateRecipe((draft) => {
-        const same = draft.preset.id === preset.id;
-        const targetIntensity = same ? draft.preset.intensity : 80;
-        syncPresetSlidersToRecipe(draft, preset, targetIntensity, photo?.stats);
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          const same = draft.preset.id === preset.id;
+          const targetIntensity = same ? draft.preset.intensity : 80;
+          syncPresetSlidersToRecipe(draft, preset, targetIntensity, photo?.stats);
+        },
+        true,
+        `预设 · ${preset.name}`
+      );
       get().triggerEffectFeedback(`已应用 · ${preset.name}`);
     },
 
@@ -1587,9 +1719,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return;
       }
       platform.haptic('selection');
-      get().mutateRecipe((draft) => {
-        draft.ai = { ...(draft.ai ?? {}), deepRetouch: enabled };
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.ai = { ...(draft.ai ?? {}), deepRetouch: enabled };
+        },
+        true,
+        enabled ? '开启深度祛瑕' : '关闭深度祛瑕'
+      );
       await get().analyzeCurrentPhoto({ deepRetouch: enabled, force: true });
     },
 
@@ -1617,15 +1753,19 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     resetProAdjust() {
       platform.haptic('light');
-      get().mutateRecipe((draft) => {
-        draft.color.curve = {
-          rgb: createDefaultCurve(),
-          r: createDefaultCurve(),
-          g: createDefaultCurve(),
-          b: createDefaultCurve(),
-        };
-        draft.color.hsl = createDefaultHsl();
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.color.curve = {
+            rgb: createDefaultCurve(),
+            r: createDefaultCurve(),
+            g: createDefaultCurve(),
+            b: createDefaultCurve(),
+          };
+          draft.color.hsl = createDefaultHsl();
+        },
+        true,
+        '重置专业调色'
+      );
     },
 
     async runAutoColor(opts = {}) {
@@ -1648,40 +1788,44 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           'vibrance',
           'clarity',
         ];
-        get().mutateRecipe((draft) => {
-          if (opts.resetPreset) {
-            const preservedBeauty = draft.preset.appliedBeauty
-              ? { ...draft.preset.appliedBeauty }
-              : undefined;
-            stripPresetColorFromRecipe(draft);
-            draft.preset = {
-              id: null,
-              name: null,
-              intensity: 0,
-              scope: 'all',
-              appliedBeauty: preservedBeauty,
-            };
-          } else if (draft.preset.appliedColor) {
-            for (const k of autoKeys) {
-              delete draft.preset.appliedColor[k];
-            }
-          }
-          const def = createDefaultColorSettings();
-          draft.color.temp = Math.round(res.temp ?? def.temp);
-          draft.color.tint = Math.round(res.tint ?? def.tint);
-          draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
-          draft.color.contrast = Math.round(res.contrast ?? def.contrast);
-          draft.color.highlights = Math.round(res.highlights ?? def.highlights);
-          draft.color.shadows = Math.round(res.shadows ?? def.shadows);
-          draft.color.whites = Math.round(res.whites ?? def.whites);
-          draft.color.blacks = Math.round(res.blacks ?? def.blacks);
-          draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
-          draft.color.clarity = Math.round(res.clarity ?? def.clarity);
-          draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
-          draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
-        }, true);
-        platform.haptic('success');
         const label = res.sceneLabel?.trim();
+        get().mutateRecipe(
+          (draft) => {
+            if (opts.resetPreset) {
+              const preservedBeauty = draft.preset.appliedBeauty
+                ? { ...draft.preset.appliedBeauty }
+                : undefined;
+              stripPresetColorFromRecipe(draft);
+              draft.preset = {
+                id: null,
+                name: null,
+                intensity: 0,
+                scope: 'all',
+                appliedBeauty: preservedBeauty,
+              };
+            } else if (draft.preset.appliedColor) {
+              for (const k of autoKeys) {
+                delete draft.preset.appliedColor[k];
+              }
+            }
+            const def = createDefaultColorSettings();
+            draft.color.temp = Math.round(res.temp ?? def.temp);
+            draft.color.tint = Math.round(res.tint ?? def.tint);
+            draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
+            draft.color.contrast = Math.round(res.contrast ?? def.contrast);
+            draft.color.highlights = Math.round(res.highlights ?? def.highlights);
+            draft.color.shadows = Math.round(res.shadows ?? def.shadows);
+            draft.color.whites = Math.round(res.whites ?? def.whites);
+            draft.color.blacks = Math.round(res.blacks ?? def.blacks);
+            draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
+            draft.color.clarity = Math.round(res.clarity ?? def.clarity);
+            draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
+            draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
+          },
+          true,
+          label ? `AI 调色 · ${label}` : 'AI 一键调色'
+        );
+        platform.haptic('success');
         get().triggerEffectFeedback(label ? `AI 调色 · ${label}` : '已完成 AI 一键调色');
         get().addToast('success', label ? `已应用 AI 一键调色 · ${label}` : '已应用 AI 自动色彩优化');
       } catch (err) {
@@ -1699,16 +1843,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     setBackgroundMode(mode, extra) {
       platform.haptic('selection');
-      get().mutateRecipe((draft) => {
-        draft.bodyBg.background.mode = mode;
-        if (mode === 'original') {
-          draft.bodyBg.background.presetBgId = null;
-          draft.bodyBg.background.customBgUrl = null;
-        }
-        if (extra) {
-          Object.assign(draft.bodyBg.background, extra);
-        }
-      }, true);
+      const stepLabels: Record<BackgroundMode, string> = {
+        original: '还原原图背景',
+        solid: '切换纯色背景',
+        preset: '切换预设背景',
+        custom: '自定义背景',
+      };
+      get().mutateRecipe(
+        (draft) => {
+          draft.bodyBg.background.mode = mode;
+          if (mode === 'original') {
+            draft.bodyBg.background.presetBgId = null;
+            draft.bodyBg.background.customBgUrl = null;
+          }
+          if (extra) {
+            Object.assign(draft.bodyBg.background, extra);
+          }
+        },
+        true,
+        stepLabels[mode] ?? '更新背景'
+      );
       const modeLabels: Record<BackgroundMode, string> = {
         original: '已还原原图背景',
         solid: '已切换纯色背景',
@@ -1823,59 +1977,75 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     setAspectRatio(aspectId) {
       const photo = get().activePhoto;
       platform.haptic('selection');
-      get().mutateRecipe((draft) => {
-        draft.geometry.aspectRatio = aspectId;
-        if (!photo) return;
-        const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
-        const ratio = aspectRatioValue(aspectId, f.w, f.h);
-        if (ratio === null) return;
-        const cur = effectiveCrop(draft.geometry, false);
-        const center = { x: cur.x + cur.w / 2, y: cur.y + cur.h / 2 };
-        let nextCrop = cropForAspect(ratio, f.w, f.h, center);
-        if (Math.abs(draft.geometry.rotation) > 0.05) {
-          nextCrop = fitCropToRotation(nextCrop, draft.geometry.rotation, f.w / Math.max(1, f.h));
-        }
-        draft.geometry.crop = nextCrop;
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.geometry.aspectRatio = aspectId;
+          if (!photo) return;
+          const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
+          const ratio = aspectRatioValue(aspectId, f.w, f.h);
+          if (ratio === null) return;
+          const cur = effectiveCrop(draft.geometry, false);
+          const center = { x: cur.x + cur.w / 2, y: cur.y + cur.h / 2 };
+          let nextCrop = cropForAspect(ratio, f.w, f.h, center);
+          if (Math.abs(draft.geometry.rotation) > 0.05) {
+            nextCrop = fitCropToRotation(nextCrop, draft.geometry.rotation, f.w / Math.max(1, f.h));
+          }
+          draft.geometry.crop = nextCrop;
+        },
+        true,
+        aspectId === 'free' ? '自由裁剪' : `裁剪比例 ${aspectId}`
+      );
     },
 
     rotate90() {
       platform.haptic('light');
-      get().mutateRecipe((draft) => {
-        draft.geometry.quarterTurns = normalizeQuarterTurns((draft.geometry.quarterTurns ?? 0) + 1);
-        draft.geometry.aspectRatio = swapAspectId(draft.geometry.aspectRatio);
-        if (draft.geometry.crop) {
-          draft.geometry.crop = rotateCropClockwise(draft.geometry.crop);
-        }
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.geometry.quarterTurns = normalizeQuarterTurns((draft.geometry.quarterTurns ?? 0) + 1);
+          draft.geometry.aspectRatio = swapAspectId(draft.geometry.aspectRatio);
+          if (draft.geometry.crop) {
+            draft.geometry.crop = rotateCropClockwise(draft.geometry.crop);
+          }
+        },
+        true,
+        '旋转 90°'
+      );
       get().triggerEffectFeedback('已旋转 90°');
     },
 
     flipHorizontal() {
       platform.haptic('light');
-      get().mutateRecipe((draft) => {
-        draft.geometry.flipH = !draft.geometry.flipH;
-        if (draft.geometry.crop) {
-          draft.geometry.crop = mirrorCropH(draft.geometry.crop);
-        }
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.geometry.flipH = !draft.geometry.flipH;
+          if (draft.geometry.crop) {
+            draft.geometry.crop = mirrorCropH(draft.geometry.crop);
+          }
+        },
+        true,
+        '水平翻转'
+      );
       get().triggerEffectFeedback('已水平翻转');
     },
 
     resetCrop() {
       platform.haptic('light');
-      get().mutateRecipe((draft) => {
-        const g: GeometrySettings = {
-          crop: null,
-          aspectRatio: 'free',
-          rotation: 0,
-          flipH: false,
-          flipV: false,
-          distortion: 0,
-          quarterTurns: 0,
-        };
-        draft.geometry = g;
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          const g: GeometrySettings = {
+            crop: null,
+            aspectRatio: 'free',
+            rotation: 0,
+            flipH: false,
+            flipV: false,
+            distortion: 0,
+            quarterTurns: 0,
+          };
+          draft.geometry = g;
+        },
+        true,
+        '重置裁剪'
+      );
       get().triggerEffectFeedback('已重置裁剪');
     },
 
@@ -1917,10 +2087,14 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         if (get().activePhoto?.id !== photo.id) return false;
 
         const mergedMask = await mergeCumulativeMask(prevMaskUrl, maskDataUrl);
-        get().mutateRecipe((draft) => {
-          draft.manual.inpaintResultUrl = res.resultUrl;
-          draft.manual.inpaintMaskDataUrl = mergedMask;
-        }, true);
+        get().mutateRecipe(
+          (draft) => {
+            draft.manual.inpaintResultUrl = res.resultUrl;
+            draft.manual.inpaintMaskDataUrl = mergedMask;
+          },
+          true,
+          'AI 智能消除'
+        );
         set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
         platform.haptic('success');
         get().triggerEffectFeedback('AI 消除完成');
@@ -1938,10 +2112,14 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     clearInpaintResult() {
       platform.haptic('light');
-      get().mutateRecipe((draft) => {
-        draft.manual.inpaintResultUrl = null;
-        draft.manual.inpaintMaskDataUrl = null;
-      }, true);
+      get().mutateRecipe(
+        (draft) => {
+          draft.manual.inpaintResultUrl = null;
+          draft.manual.inpaintMaskDataUrl = null;
+        },
+        true,
+        '清除消除结果'
+      );
       get().triggerEffectFeedback('已清除消除结果');
     },
 

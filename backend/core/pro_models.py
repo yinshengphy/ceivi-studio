@@ -143,11 +143,24 @@ _COLORNET_STYLE_CANDIDATES: Dict[int, Tuple[str, ...]] = {
 }
 
 
+_BUNDLED_PRO_WEIGHTS_DIR = Path(__file__).resolve().parent.parent / "pro_weights"
+
+
 def pro_weights_dir() -> Path:
     custom = ceivi_env_str("PRO_WEIGHTS_DIR", "").strip()
     if custom:
         return Path(custom)
     return WEIGHTS_DIR
+
+
+def pro_weights_search_dirs() -> List[Path]:
+    custom = ceivi_env_str("PRO_WEIGHTS_DIR", "").strip()
+    if custom:
+        return [Path(custom)]
+    dirs = [WEIGHTS_DIR]
+    if _BUNDLED_PRO_WEIGHTS_DIR != WEIGHTS_DIR:
+        dirs.append(_BUNDLED_PRO_WEIGHTS_DIR)
+    return dirs
 
 
 def default_color_style() -> int:
@@ -205,13 +218,16 @@ class ProModelManager:
         return name
 
     def candidate_paths(self, name: str, style: Optional[int] = None) -> List[Path]:
-        wdir = pro_weights_dir()
         if name == "colornet_pro":
             s = default_color_style() if style is None else int(style)
-            fnames = _COLORNET_STYLE_CANDIDATES.get(s, _COLORNET_STYLE_CANDIDATES[0])
-            return [wdir / f for f in fnames]
-        spec = PRO_MODEL_SPECS[name]
-        return [wdir / fname for fname in spec["variants"].keys()]
+            fnames = list(_COLORNET_STYLE_CANDIDATES.get(s, _COLORNET_STYLE_CANDIDATES[0]))
+        else:
+            fnames = list(PRO_MODEL_SPECS[name]["variants"].keys())
+        out: List[Path] = []
+        for wdir in pro_weights_search_dirs():
+            for fname in fnames:
+                out.append(wdir / fname)
+        return out
 
     def resolve_weight_path(self, name: str, style: Optional[int] = None) -> Optional[Path]:
         for cand in self.candidate_paths(name, style=style):

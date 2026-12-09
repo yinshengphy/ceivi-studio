@@ -67,6 +67,32 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
 
 FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
 USER root
+ARG CEIVI_PRO_WEIGHTS_REF=76ce9bf
+RUN install -d -o 10001 -g 10001 /app/backend/pro_weights \
+    && for pair in \
+         "colornet_pro_lut_4ch.fp16.onnx:d09a7dd056964fb91ec5e9b1b5a2f549c2085739b98b2e8560860c893b5dd732" \
+         "colornet_pro_lut_s1_4ch.fp16.onnx:1741bb370db5fc492d06ab0e2efcf2fbf1fb4ddc8e9296c633e934cfae41c8e3" \
+         "colornet_pro_lut_s2_4ch.fp16.onnx:ab29b93ff2106af38ffc8b9341677bf7753187ae808dc5f5c8bb46d1b311732b" \
+         "parsematte_tiny_512.fp16.onnx:f0e33a6bbfee205e5c2e6bfde1b9adcb8e09119a46919a6be052e1a8a7533bd2" \
+         "retouchnet_pro_512.fp16.onnx:926bf39b5e6907fcf17794a1c33ade9fd3893d841a70fac81caa182a9196953c"; do \
+         f="${pair%%:*}"; sha="${pair##*:}"; ok=0; \
+         for base in \
+           "https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+           "https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+           "https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+           "https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_PRO_WEIGHTS_REF}"; do \
+           if curl -fsSL --retry 2 --connect-timeout 12 --speed-limit 16384 --speed-time 15 --max-time 240 \
+                -o "/app/backend/pro_weights/${f}.tmp" "${base}/${f}" \
+              && echo "${sha}  /app/backend/pro_weights/${f}.tmp" | sha256sum -c -; then \
+             mv "/app/backend/pro_weights/${f}.tmp" "/app/backend/pro_weights/${f}"; \
+             chown 10001:10001 "/app/backend/pro_weights/${f}"; \
+             chmod 644 "/app/backend/pro_weights/${f}"; \
+             ok=1; break; \
+           fi; \
+           rm -f "/app/backend/pro_weights/${f}.tmp"; \
+         done; \
+         test "${ok}" = "1" || { echo "Failed to fetch verified ${f}" >&2; exit 1; }; \
+       done
 RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core

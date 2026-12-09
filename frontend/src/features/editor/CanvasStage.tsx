@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Columns2, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import {
+  Columns2,
+  GitCompareArrows,
+  Loader2,
+  MoveHorizontal,
+  RefreshCw,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { CeiviEngine } from '../../engine/CeiviEngine';
 import { outputSize } from '../../lib/geometry';
 import {
@@ -8,6 +16,7 @@ import {
   getMaxTextureSize,
   platform,
 } from '../../platform';
+import { getHistoryTimeline } from '../../store/history';
 import { useEditorStore } from '../../store/useEditorStore';
 import { CropStageOverlay } from '../crop/CropStageOverlay';
 import { EraseStageOverlay, type EraseOverlayHandle } from '../erase/EraseStageOverlay';
@@ -26,7 +35,10 @@ const AI_TASK_LABELS: Record<string, string> = {
 
 export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
-  const recipe = useEditorStore((s) => s.history.present);
+  const history = useEditorStore((s) => s.history);
+  const recipe = history.present;
+  const historyCompareIndex = useEditorStore((s) => s.historyCompareIndex);
+  const compareSplitMode = useEditorStore((s) => s.compareSplitMode);
   const activeTab = useEditorStore((s) => s.activeTab);
   const comparingOriginal = useEditorStore((s) => s.comparingOriginal);
   const zoom = useEditorStore((s) => s.zoom);
@@ -35,19 +47,24 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const effectFeedback = useEditorStore((s) => s.effectFeedback);
   const setComparingOriginal = useEditorStore((s) => s.setComparingOriginal);
+  const setHistoryCompareIndex = useEditorStore((s) => s.setHistoryCompareIndex);
+  const setCompareSplitMode = useEditorStore((s) => s.setCompareSplitMode);
   const setZoomPan = useEditorStore((s) => s.setZoomPan);
   const resetView = useEditorStore((s) => s.resetView);
   const setWebglContextLost = useEditorStore((s) => s.setWebglContextLost);
   const analyzeCurrentPhoto = useEditorStore((s) => s.analyzeCurrentPhoto);
 
   const stageRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const splitCanvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<CeiviEngine | null>(null);
   const [stageBox, setStageBox] = useState({ width: 360, height: 480 });
   const [engineError, setEngineError] = useState<string | null>(null);
   const [imageLoading, setImageLoading] = useState(false);
   const [enginePendingAssets, setEnginePendingAssets] = useState(false);
   const [activeSweep, setActiveSweep] = useState<{ seq: number; label: string } | null>(null);
+  const [splitPct, setSplitPct] = useState(50);
 
   // Gesture state refs (Pointer Events)
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -61,11 +78,25 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressActiveRef = useRef(false);
   const lastTapRef = useRef(0);
+  const splitDraggingRef = useRef(false);
 
   const ignoreCrop = activeTab === 'crop';
   const renderedRecipe = useMemo(
     () => composeRenderRecipe(recipe, activePhoto?.stats),
     [recipe, activePhoto?.stats]
+  );
+
+  // Two-step history comparison state (Benchmark A vs Current B)
+  const timeline = useMemo(() => getHistoryTimeline(history), [history]);
+  const currentEntry = timeline.entries[timeline.currentIndex] ?? null;
+  const compareBaseEntry =
+    historyCompareIndex !== null ? timeline.entries[historyCompareIndex] ?? null : null;
+  const compareBaseRecipe = useMemo(
+    () => (compareBaseEntry ? composeRenderRecipe(compareBaseEntry.state, activePhoto?.stats) : null),
+    [compareBaseEntry, activePhoto?.stats]
+  );
+  const splitActive = Boolean(
+    compareSplitMode && compareBaseEntry && compareBaseRecipe && !ignoreCrop && !comparingOriginal
   );
 
   // Trigger a crisp luminous micro-sweep & feedback pill whenever a discrete effect is applied
@@ -129,11 +160,21 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       .then(() => {
         if (cancelled) return;
         const st = useEditorStore.getState();
-        const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
-        engine.scheduleRender(composed, {
-          bypassEdits: st.comparingOriginal,
-          ignoreCrop: st.activeTab === 'crop',
-        });
+        const tl = getHistoryTimeline(st.history);
+        const base =
+          st.historyCompareIndex !== null ? tl.entries[st.historyCompareIndex] ?? null : null;
+        if (st.comparingOriginal && base) {
+          engine.scheduleRender(composeRenderRecipe(base.state, st.activePhoto?.stats), {
+            bypassEdits: false,
+            ignoreCrop: st.activeTab === 'crop',
+          });
+        } else {
+          const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
+          engine.scheduleRender(composed, {
+            bypassEdits: st.comparingOriginal,
+            ignoreCrop: st.activeTab === 'crop',
+          });
+        }
       })
       .finally(() => {
         if (!cancelled) setImageLoading(false);
@@ -150,15 +191,77 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     void engine.setAiAssets(activePhoto.aiAssets);
   }, [activePhoto?.aiAssets]);
 
-  // Render whenever composed recipe, compare mode, or crop mode changes
+  // Render whenever composed recipe, compare mode, pinned Step A, or crop mode changes
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;
+    if (comparingOriginal && compareBaseRecipe) {
+      engine.scheduleRender(compareBaseRecipe, {
+        bypassEdits: false,
+        ignoreCrop,
+      });
+      return;
+    }
     engine.scheduleRender(renderedRecipe, {
       bypassEdits: comparingOriginal,
       ignoreCrop,
     });
-  }, [activePhoto?.id, renderedRecipe, comparingOriginal, ignoreCrop]);
+  }, [activePhoto?.id, renderedRecipe, compareBaseRecipe, comparingOriginal, ignoreCrop]);
+
+  // Synchronously capture Step A into the clipped overlay canvas for zero-flicker split-screen compare
+  useEffect(() => {
+    if (!splitActive || !compareBaseRecipe || !activePhoto) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    let cancelled = false;
+    const captureBaseFrame = () => {
+      if (cancelled) return;
+      const eng = engineRef.current;
+      const mainCanvas = canvasRef.current;
+      const splitCanvas = splitCanvasRef.current;
+      if (!eng || !mainCanvas || !splitCanvas) return;
+
+      eng.renderNow(compareBaseRecipe, { bypassEdits: false, ignoreCrop: false });
+      const w = mainCanvas.width;
+      const h = mainCanvas.height;
+      if (w > 0 && h > 0) {
+        if (splitCanvas.width !== w || splitCanvas.height !== h) {
+          splitCanvas.width = w;
+          splitCanvas.height = h;
+        }
+        const ctx = splitCanvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, w, h);
+          ctx.drawImage(mainCanvas, 0, 0, w, h);
+        }
+      }
+
+      // Immediately restore current Step B synchronously on the main canvas (zero flicker)
+      const st = useEditorStore.getState();
+      const liveComposed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
+      eng.renderNow(liveComposed, {
+        bypassEdits: false,
+        ignoreCrop: st.activeTab === 'crop',
+      });
+    };
+
+    captureBaseFrame();
+    void engine.waitForPendingAssets().then(() => {
+      if (!cancelled) captureBaseFrame();
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    splitActive,
+    compareBaseRecipe,
+    renderedRecipe,
+    activePhoto?.id,
+    activePhoto?.aiAssets,
+    imageLoading,
+  ]);
 
   // Compute fitted display box matching exact photo aspect ratio
   const fittedBox = useMemo(() => {
@@ -205,7 +308,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const interactiveGestureEnabled = activeTab !== 'crop' && activeTab !== 'erase';
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!interactiveGestureEnabled) return;
+    if (!interactiveGestureEnabled || splitDraggingRef.current) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -225,14 +328,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       lastTapRef.current = now;
 
       panStartRef.current = { x: e.clientX, y: e.clientY, pan: { ...pan } };
-      if (zoom <= 1.02) {
-        longPressTimerRef.current = setTimeout(() => {
+      longPressTimerRef.current = setTimeout(
+        () => {
           longPressTimerRef.current = null;
           longPressActiveRef.current = true;
           platform.haptic('light');
           setComparingOriginal(true);
-        }, 280);
-      }
+        },
+        zoom > 1.02 ? 320 : 280
+      );
     } else if (pointersRef.current.size === 2) {
       cancelLongPress();
       panStartRef.current = null;
@@ -244,7 +348,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!interactiveGestureEnabled || !pointersRef.current.has(e.pointerId)) return;
+    if (!interactiveGestureEnabled || splitDraggingRef.current || !pointersRef.current.has(e.pointerId)) {
+      return;
+    }
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size >= 2 && pinchStartRef.current) {
@@ -297,6 +403,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     const nextZoom = Math.max(1, Math.min(6, zoom * factor));
     setZoomPan(nextZoom, clampPan(nextZoom, pan));
+  };
+
+  const updateSplitFromClientX = (clientX: number) => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (rect.width <= 1) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    setSplitPct(Math.max(4, Math.min(96, pct)));
   };
 
   const aiStatus = activePhoto?.aiAssets.status;
@@ -353,14 +468,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       onWheel={handleWheel}
       className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden touch-none select-none"
     >
-      {/* Top floating status / Original badge */}
-      <div className="pointer-events-none absolute top-2 inset-x-0 z-30 flex justify-center">
+      {/* Top floating status / Two-Step Compare Bar / Original badge */}
+      <div className="pointer-events-none absolute top-2 inset-x-0 z-30 flex justify-center px-3">
         {comparingOriginal ? (
           <span
             data-testid="comparing-original-badge"
-            className="px-3 py-1 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[12px] text-white font-medium"
+            className="px-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/15 text-[12px] text-white font-medium max-w-[90%] truncate"
           >
-            原图对比
+            {compareBaseEntry
+              ? `查看基准 A (#${compareBaseEntry.index} ${compareBaseEntry.meta.label})`
+              : '原图对比'}
           </span>
         ) : busyInfo ? (
           <span
@@ -373,6 +490,43 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
               <span className="text-[11px] text-[#FF8A65] tabular-nums">{Math.round(busyInfo.pct)}%</span>
             )}
           </span>
+        ) : compareBaseEntry && currentEntry && !ignoreCrop ? (
+          <div
+            data-testid="history-compare-bar"
+            onPointerDown={(e) => e.stopPropagation()}
+            className="pointer-events-auto px-2.5 py-1 rounded-full bg-black/75 backdrop-blur-md border border-[#FF8A65]/35 text-[12px] text-white flex items-center gap-2 shadow-[0_4px_18px_rgba(0,0,0,0.5)]"
+          >
+            <GitCompareArrows className="w-3.5 h-3.5 text-[#FF8A65] shrink-0" />
+            <span className="tabular-nums text-[#FFD5C6] font-medium">
+              A #{compareBaseEntry.index} ↔ B #{currentEntry.index}
+            </span>
+            <button
+              type="button"
+              data-testid="canvas-split-toggle-btn"
+              onClick={() => {
+                platform.haptic('selection');
+                setCompareSplitMode(!compareSplitMode);
+              }}
+              className={`px-2 py-0.5 rounded-full text-[11px] font-medium transition-colors ${
+                compareSplitMode
+                  ? 'bg-[#FF8A65] text-[#0E0F12]'
+                  : 'bg-white/12 text-white hover:bg-white/20'
+              }`}
+            >
+              {compareSplitMode ? '关闭分屏' : '分屏'}
+            </button>
+            <button
+              type="button"
+              aria-label="退出两步对比"
+              onClick={() => {
+                setHistoryCompareIndex(null);
+                setCompareSplitMode(false);
+              }}
+              className="w-5 h-5 rounded-full flex items-center justify-center text-[#B8BECB] hover:text-white hover:bg-white/15"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
         ) : activeSweep ? (
           <span
             key={activeSweep.seq}
@@ -385,6 +539,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         ) : aiStatus === 'error' ? (
           <button
             type="button"
+            onPointerDown={(e) => e.stopPropagation()}
             onClick={() => void analyzeCurrentPhoto({ force: true })}
             className="pointer-events-auto px-3 py-1 rounded-full bg-black/70 border border-white/15 text-[12px] text-[#FCA5A5] flex items-center gap-1.5"
           >
@@ -402,6 +557,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         </div>
       ) : (
         <div
+          ref={frameRef}
           className="relative rounded-[16px] overflow-hidden bg-[#14161B] shadow-[0_10px_34px_rgba(0,0,0,0.55)]"
           style={{
             width: `${fittedBox.width}px`,
@@ -418,6 +574,74 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             data-testid="editor-webgl-canvas"
             className="block w-full h-full touch-none"
           />
+
+          {/* Split-Screen Benchmark A Overlay (left side clipped at splitPct%) */}
+          {splitActive && compareBaseEntry && currentEntry && (
+            <>
+              <canvas
+                ref={splitCanvasRef}
+                data-testid="history-split-canvas"
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 w-full h-full z-10"
+                style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+              />
+              {/* Draggable Vertical Split Curtain Handle */}
+              <div
+                data-testid="history-split-handle"
+                role="slider"
+                aria-label="拖拽分屏对比位置"
+                aria-valuemin={4}
+                aria-valuemax={96}
+                aria-valuenow={Math.round(splitPct)}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  splitDraggingRef.current = true;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  updateSplitFromClientX(e.clientX);
+                }}
+                onPointerMove={(e) => {
+                  if (!splitDraggingRef.current) return;
+                  e.stopPropagation();
+                  updateSplitFromClientX(e.clientX);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  splitDraggingRef.current = false;
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  e.stopPropagation();
+                  splitDraggingRef.current = false;
+                }}
+                style={{ left: `${splitPct}%` }}
+                className="absolute inset-y-0 z-20 -translate-x-1/2 w-[32px] cursor-ew-resize flex items-center justify-center touch-none"
+              >
+                <div className="w-[2px] h-full bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.85)]" />
+                <div
+                  style={zoom > 1.01 ? { transform: `scale(${1 / zoom})` } : undefined}
+                  className="absolute w-[30px] h-[30px] rounded-full bg-[#FF8A65] text-[#0E0F12] border-2 border-white shadow-[0_2px_10px_rgba(0,0,0,0.65)] flex items-center justify-center"
+                >
+                  <MoveHorizontal className="w-3.5 h-3.5" strokeWidth={2.3} />
+                </div>
+              </div>
+              {/* Left A / Right B labels */}
+              <span
+                style={zoom > 1.01 ? { transform: `scale(${1 / zoom})`, transformOrigin: 'top left' } : undefined}
+                className="pointer-events-none absolute left-2.5 top-2.5 z-20 px-2 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-[#FF8A65]/40 text-[10px] font-semibold text-[#FFD5C6] tabular-nums"
+              >
+                A #{compareBaseEntry.index}
+              </span>
+              <span
+                style={zoom > 1.01 ? { transform: `scale(${1 / zoom})`, transformOrigin: 'top right' } : undefined}
+                className="pointer-events-none absolute right-2.5 top-2.5 z-20 px-2 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/20 text-[10px] font-semibold text-white tabular-nums"
+              >
+                B #{currentEntry.index}
+              </span>
+            </>
+          )}
 
           {/* Studio scan-beam loading animation during any AI / async effect processing */}
           {busyInfo && !comparingOriginal && (
@@ -461,40 +685,62 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
               displayHeight={fittedBox.height}
             />
           )}
+        </div>
+      )}
 
-          {/* Floating Before/After compare button (bottom-right of canvas frame, matches mockups) */}
-          {activeTab !== 'crop' && (
+      {/* Viewport-pinned bottom-right controls (stay visible & interactive at ANY zoom level 100%..600%) */}
+      {!engineError && activeTab !== 'crop' && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="absolute right-3 bottom-3 z-30 flex items-center gap-2"
+        >
+          {zoom > 1.02 && (
             <button
               type="button"
-              aria-label="长按对比原图"
-              data-testid="compare-original-btn"
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                e.currentTarget.setPointerCapture(e.pointerId);
+              aria-label="重置缩放"
+              data-testid="canvas-zoom-reset-btn"
+              onClick={() => {
                 platform.haptic('light');
-                setComparingOriginal(true);
+                resetView();
               }}
-              onPointerUp={(e) => {
-                e.stopPropagation();
-                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                  e.currentTarget.releasePointerCapture(e.pointerId);
-                }
-                setComparingOriginal(false);
-              }}
-              onPointerCancel={(e) => {
-                e.stopPropagation();
-                setComparingOriginal(false);
-              }}
-              className={`absolute right-2.5 bottom-2.5 z-30 w-[40px] h-[40px] rounded-full flex items-center justify-center backdrop-blur-md transition-colors touch-none ${
-                comparingOriginal
-                  ? 'bg-[#FF8A65] text-[#0E0F12]'
-                  : 'bg-black/55 border border-white/15 text-white/95'
-              }`}
+              className="h-[36px] px-2.5 rounded-full bg-black/65 hover:bg-black/80 border border-white/15 backdrop-blur-md text-[12px] font-medium text-white/95 tabular-nums shadow-[0_4px_14px_rgba(0,0,0,0.45)]"
             >
-              <Columns2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+              {Math.round(zoom * 100)}%
             </button>
           )}
+          <button
+            type="button"
+            aria-label={compareBaseEntry ? `长按对比基准 A (#${compareBaseEntry.index})` : '长按对比原图'}
+            title={compareBaseEntry ? `长按对比基准 A (#${compareBaseEntry.index})` : '长按对比原图'}
+            data-testid="compare-original-btn"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              platform.haptic('light');
+              setComparingOriginal(true);
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              setComparingOriginal(false);
+            }}
+            onPointerCancel={(e) => {
+              e.stopPropagation();
+              setComparingOriginal(false);
+            }}
+            className={`w-[40px] h-[40px] rounded-full flex items-center justify-center backdrop-blur-md transition-colors touch-none shadow-[0_4px_14px_rgba(0,0,0,0.45)] ${
+              comparingOriginal
+                ? 'bg-[#FF8A65] text-[#0E0F12]'
+                : compareBaseEntry
+                  ? 'bg-black/70 border border-[#FF8A65]/55 text-[#FFD5C6]'
+                  : 'bg-black/65 border border-white/15 text-white/95 hover:bg-black/80'
+            }`}
+          >
+            <Columns2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+          </button>
         </div>
       )}
     </div>

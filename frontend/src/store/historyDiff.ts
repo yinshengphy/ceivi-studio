@@ -1,0 +1,191 @@
+import { HSL_COLORS, type EditRecipe } from '../types/recipe';
+
+export interface RecipeDiffItem {
+  category: string;
+  label: string;
+  from: string;
+  to: string;
+}
+
+const COLOR_LABELS: Array<{ key: keyof EditRecipe['color']; label: string; decimals?: number }> = [
+  { key: 'exposure', label: '曝光', decimals: 2 },
+  { key: 'contrast', label: '对比度' },
+  { key: 'highlights', label: '高光' },
+  { key: 'shadows', label: '阴影' },
+  { key: 'whites', label: '白色' },
+  { key: 'blacks', label: '黑色' },
+  { key: 'temp', label: '色温' },
+  { key: 'tint', label: '色调' },
+  { key: 'vibrance', label: '自然饱和度' },
+  { key: 'saturation', label: '饱和度' },
+  { key: 'clarity', label: '清晰度' },
+  { key: 'sharpen', label: '锐化' },
+  { key: 'vignette', label: '暗角' },
+  { key: 'grain', label: '颗粒' },
+];
+
+const BEAUTY_LABELS: Array<{
+  group: 'skin' | 'blemish' | 'eyesTeeth' | 'liquify';
+  key: string;
+  label: string;
+}> = [
+  { group: 'skin', key: 'neutralGray', label: '中性灰磨皮' },
+  { group: 'skin', key: 'smooth', label: '质感磨皮' },
+  { group: 'skin', key: 'whiten', label: '美白' },
+  { group: 'blemish', key: 'acne', label: '祛斑祛痘' },
+  { group: 'blemish', key: 'darkCircles', label: '祛黑眼圈' },
+  { group: 'blemish', key: 'nasolabial', label: '祛法令纹' },
+  { group: 'eyesTeeth', key: 'eyeBright', label: '亮眼' },
+  { group: 'eyesTeeth', key: 'teethWhiten', label: '牙齿美白' },
+  { group: 'liquify', key: 'slimFace', label: '瘦脸' },
+  { group: 'liquify', key: 'bigEyes', label: '大眼' },
+];
+
+const BG_MODE_NAMES: Record<string, string> = {
+  original: '原图背景',
+  solid: '纯色背景',
+  preset: '预设背景',
+  custom: '自定义背景',
+};
+
+function fmtNum(v: number, decimals = 0): string {
+  if (decimals > 0) {
+    const s = v.toFixed(decimals);
+    return v > 0 ? `+${s}` : s;
+  }
+  const r = Math.round(v);
+  return r > 0 ? `+${r}` : String(r);
+}
+
+/**
+ * Compute concise, human-readable parameter differences between any two EditRecipe snapshots.
+ */
+export function diffRecipes(a: EditRecipe, b: EditRecipe): RecipeDiffItem[] {
+  const diffs: RecipeDiffItem[] = [];
+
+  // 1. Preset
+  if (a.preset.id !== b.preset.id || (b.preset.id && a.preset.intensity !== b.preset.intensity)) {
+    const fromP = a.preset.id ? `${a.preset.name || a.preset.id} (${a.preset.intensity}%)` : '无预设';
+    const toP = b.preset.id ? `${b.preset.name || b.preset.id} (${b.preset.intensity}%)` : '无预设';
+    diffs.push({ category: '预设', label: '风格预设', from: fromP, to: toP });
+  }
+
+  // 2. AI 3D LUT
+  if ((a.color.aiLutDataUrl ?? null) !== (b.color.aiLutDataUrl ?? null)) {
+    diffs.push({
+      category: '调色',
+      label: 'AI 3D LUT',
+      from: a.color.aiLutDataUrl ? '已启用' : '未启用',
+      to: b.color.aiLutDataUrl ? '已启用' : '未启用',
+    });
+  }
+
+  // 3. Basic color sliders
+  for (const item of COLOR_LABELS) {
+    const va = Number(a.color[item.key] ?? 0);
+    const vb = Number(b.color[item.key] ?? 0);
+    if (Math.abs(va - vb) > 1e-3) {
+      diffs.push({
+        category: '调整',
+        label: item.label,
+        from: fmtNum(va, item.decimals ?? 0),
+        to: fmtNum(vb, item.decimals ?? 0),
+      });
+    }
+  }
+
+  if (Boolean(a.color.bw) !== Boolean(b.color.bw)) {
+    diffs.push({ category: '调整', label: '黑白', from: a.color.bw ? '开' : '关', to: b.color.bw ? '开' : '关' });
+  }
+
+  // 4. Curve & HSL summary
+  if (JSON.stringify(a.color.curve) !== JSON.stringify(b.color.curve)) {
+    diffs.push({ category: '专业', label: '色调曲线', from: '变更前', to: '已调整' });
+  }
+  const hslChanged = HSL_COLORS.some(
+    (c) =>
+      a.color.hsl[c].h !== b.color.hsl[c].h ||
+      a.color.hsl[c].s !== b.color.hsl[c].s ||
+      a.color.hsl[c].l !== b.color.hsl[c].l
+  );
+  if (hslChanged) {
+    diffs.push({ category: '专业', label: 'HSL 调色', from: '变更前', to: '已调整' });
+  }
+
+  // 5. Beauty
+  for (const item of BEAUTY_LABELS) {
+    const va = Number((a.portrait.global[item.group] as unknown as Record<string, number>)[item.key] ?? 0);
+    const vb = Number((b.portrait.global[item.group] as unknown as Record<string, number>)[item.key] ?? 0);
+    if (Math.round(va) !== Math.round(vb)) {
+      diffs.push({
+        category: '美颜',
+        label: item.label,
+        from: String(Math.round(va)),
+        to: String(Math.round(vb)),
+      });
+    }
+  }
+
+  // 6. Background & Bokeh
+  const bgA = a.bodyBg.background;
+  const bgB = b.bodyBg.background;
+  if (bgA.mode !== bgB.mode || bgA.solidColor !== bgB.solidColor || bgA.presetBgId !== bgB.presetBgId) {
+    diffs.push({
+      category: '背景',
+      label: '背景替换',
+      from: BG_MODE_NAMES[bgA.mode] ?? bgA.mode,
+      to: BG_MODE_NAMES[bgB.mode] ?? bgB.mode,
+    });
+  }
+  if (Math.round(bgA.bokehBlur) !== Math.round(bgB.bokehBlur)) {
+    diffs.push({
+      category: '背景',
+      label: '背景虚化',
+      from: String(Math.round(bgA.bokehBlur)),
+      to: String(Math.round(bgB.bokehBlur)),
+    });
+  }
+
+  // 7. Geometry & Crop
+  if (
+    JSON.stringify(a.geometry.crop) !== JSON.stringify(b.geometry.crop) ||
+    a.geometry.rotation !== b.geometry.rotation ||
+    a.geometry.flipH !== b.geometry.flipH ||
+    (a.geometry.quarterTurns ?? 0) !== (b.geometry.quarterTurns ?? 0)
+  ) {
+    diffs.push({ category: '裁剪', label: '裁剪 / 旋转', from: '变更前', to: '已调整' });
+  }
+
+  // 8. AI Inpaint / Erase
+  if (a.manual.inpaintResultUrl !== b.manual.inpaintResultUrl) {
+    diffs.push({
+      category: '消除',
+      label: 'AI 智能消除',
+      from: a.manual.inpaintResultUrl ? '已消除' : '未消除',
+      to: b.manual.inpaintResultUrl ? '已消除' : '已清除',
+    });
+  }
+
+  return diffs;
+}
+
+/**
+ * Automatically infer a concise Chinese step name for a committed edit transaction.
+ */
+export function inferRecipeStepLabel(prev: EditRecipe, next: EditRecipe): string {
+  const diffs = diffRecipes(prev, next);
+  if (diffs.length === 0) return '参数微调';
+  const presetDiff = diffs.find((d) => d.category === '预设');
+  if (presetDiff) {
+    return next.preset.id ? `预设 · ${next.preset.name || next.preset.id}` : '还原预设';
+  }
+  if (diffs.length === 1) {
+    const d = diffs[0];
+    return `${d.label} ${d.to}`;
+  }
+  const cats = Array.from(new Set(diffs.map((d) => d.category)));
+  if (cats.length === 1) {
+    return `${cats[0]} · ${diffs[0].label}等 ${diffs.length} 项`;
+  }
+  return `${diffs[0].label}等 ${diffs.length} 项调整`;
+}

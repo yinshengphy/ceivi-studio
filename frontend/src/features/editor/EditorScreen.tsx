@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { ChevronLeft, Redo2, Undo2 } from 'lucide-react';
+import { ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
 import { TabBar } from '../../ui';
@@ -13,13 +13,18 @@ import { EraseTab } from '../erase/EraseTab';
 import { ExportSheet } from '../export/ExportSheet';
 import { PresetsTab } from '../presets/PresetsTab';
 import { CanvasStage } from './CanvasStage';
+import { HistoryPanel } from './HistoryPanel';
 
 export const EditorScreen: React.FC = () => {
   const activeTab = useEditorStore((s) => s.activeTab);
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const canUndo = useEditorStore((s) => s.history.past.length > 0);
   const canRedo = useEditorStore((s) => s.history.future.length > 0);
+  const historyCount = useEditorStore((s) => s.history.past.length + 1 + s.history.future.length);
+  const historyPanelOpen = useEditorStore((s) => s.historyPanelOpen);
+  const historyCompareActive = useEditorStore((s) => s.historyCompareIndex !== null);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
+  const toggleHistoryPanel = useEditorStore((s) => s.toggleHistoryPanel);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
   const goHome = useEditorStore((s) => s.goHome);
@@ -43,9 +48,9 @@ export const EditorScreen: React.FC = () => {
       data-testid="editor-screen"
       className="h-[100dvh] w-full bg-[#0E0F12] text-[#F4F5F7] flex flex-col overflow-hidden"
     >
-      {/* Top Bar (safe-area aware, centered max-w 720px on tablet/PC) */}
-      <header className="w-full shrink-0 pt-[env(safe-area-inset-top)] bg-[#0E0F12]">
-        <div className="mx-auto w-full max-w-[720px] h-[52px] px-3 flex items-center justify-between">
+      {/* Top Bar (safe-area aware) */}
+      <header className="w-full shrink-0 pt-[env(safe-area-inset-top)] bg-[#0E0F12] border-b border-white/[0.04]">
+        <div className="mx-auto w-full max-w-[1160px] h-[52px] px-3 flex items-center justify-between">
           <button
             type="button"
             aria-label={
@@ -70,16 +75,16 @@ export const EditorScreen: React.FC = () => {
             {activePhoto?.freeTrial && <span>换一张</span>}
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               aria-label="撤销"
               disabled={!canUndo}
               data-testid="editor-undo-btn"
               onClick={undo}
-              className="w-[44px] h-[44px] flex items-center justify-center rounded-full text-white disabled:opacity-30 active:bg-white/10"
+              className="w-[40px] h-[40px] flex items-center justify-center rounded-full text-white disabled:opacity-30 active:bg-white/10"
             >
-              <Undo2 className="w-[21px] h-[21px]" strokeWidth={1.8} />
+              <Undo2 className="w-[20px] h-[20px]" strokeWidth={1.8} />
             </button>
             <button
               type="button"
@@ -87,9 +92,27 @@ export const EditorScreen: React.FC = () => {
               disabled={!canRedo}
               data-testid="editor-redo-btn"
               onClick={redo}
-              className="w-[44px] h-[44px] flex items-center justify-center rounded-full text-white disabled:opacity-30 active:bg-white/10"
+              className="w-[40px] h-[40px] flex items-center justify-center rounded-full text-white disabled:opacity-30 active:bg-white/10"
             >
-              <Redo2 className="w-[21px] h-[21px]" strokeWidth={1.8} />
+              <Redo2 className="w-[20px] h-[20px]" strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              aria-label="历史记录"
+              data-testid="editor-history-btn"
+              onClick={() => {
+                platform.haptic('selection');
+                toggleHistoryPanel();
+              }}
+              className={`h-[34px] px-2.5 rounded-full flex items-center gap-1.5 text-[12px] font-medium transition-colors border ${
+                historyPanelOpen || historyCompareActive
+                  ? 'bg-[#FF8A65]/18 border-[#FF8A65]/45 text-[#FFD5C6]'
+                  : 'bg-white/[0.05] border-white/[0.08] text-[#D2D6E0] hover:bg-white/10'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" strokeWidth={1.9} />
+              <span>历史</span>
+              <span className="text-[11px] opacity-80 tabular-nums">{historyCount}</span>
             </button>
           </div>
 
@@ -107,15 +130,18 @@ export const EditorScreen: React.FC = () => {
         </div>
       </header>
 
-      {/* Main full-bleed canvas stage */}
-      <main className="flex-1 min-h-0 w-full flex flex-col items-center justify-center overflow-hidden">
-        <div className="w-full h-full max-w-[960px] flex flex-col">
-          <CanvasStage eraseOverlayRef={eraseOverlayRef} />
+      {/* Main full-bleed canvas stage + right-side History panel */}
+      <main className="relative flex-1 min-h-0 w-full flex overflow-hidden">
+        <div className="flex-1 min-w-0 h-full flex flex-col items-center justify-center overflow-hidden">
+          <div className="w-full h-full max-w-[960px] flex flex-col">
+            <CanvasStage eraseOverlayRef={eraseOverlayRef} />
+          </div>
         </div>
+        {historyPanelOpen && <HistoryPanel />}
       </main>
 
       {/* Active Tool Panel (centered max-w 720px for tablet/PC) */}
-      <section className="w-full shrink-0 bg-[#0E0F12]">
+      <section className="w-full shrink-0 bg-[#0E0F12] border-t border-white/[0.04]">
         <div className="mx-auto w-full max-w-[720px]">
           {activeTab === 'presets' && <PresetsTab />}
           {activeTab === 'beauty' && <BeautyTab />}

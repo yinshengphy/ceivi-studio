@@ -143,6 +143,13 @@ def run_best_portrait_alpha(
     seg: Optional[dict] = None,
 ) -> Tuple[np.ndarray, str]:
     """Strictly run ONLY the single hardware-best matting model (zero fallback)."""
+    from core.pro_models import pro_model_manager
+
+    if pro_model_manager.is_matting_active():
+        from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+        return run_parsematte_alpha(rgb), "parsematte_pro"
+
     engine = DEVICE_INFO.matting_engine
 
     if engine == "birefnet_matting":
@@ -173,7 +180,7 @@ def compute_portrait_matting(
 
     alpha_net, source = run_best_portrait_alpha(rgb, seg=seg)
 
-    if source in ("ben2", "birefnet_matting", "birefnet_lite"):
+    if source in ("parsematte_pro", "ben2", "birefnet_matting", "birefnet_lite"):
         r_guide = max(3, int(round(min(h, w) * 0.006)))
         alpha_guided = fast_guided_filter(guide, alpha_net, radius=r_guide, eps=2.5e-4, subsample=1)
         fringe = np.clip(4.0 * alpha_net * (1.0 - alpha_net), 0.0, 1.0)

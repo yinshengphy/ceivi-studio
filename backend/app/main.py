@@ -12,17 +12,17 @@ import mimetypes
 import os
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import accounts_repo
 from app.admission import AdmissionRejected, admission_controller
-from app.algorithms.color_ai import compute_auto_color
+from app.algorithms.color_ai import compute_auto_color, compute_best_auto_color
 from app.algorithms.deltas import (
     generate_blemish_delta,
     generate_deep_retouch_delta,
@@ -33,6 +33,7 @@ from app.algorithms.inpaint import run_seamless_inpaint
 from app.algorithms.matting import compute_portrait_matting
 from app.algorithms.portrait import (
     build_semantic_masks,
+    build_semantic_masks_parsematte,
     detect_faces,
     segment_selfie_multiclass,
 )
@@ -46,6 +47,15 @@ from app.config import (
     FRONTEND_DIST_DIR,
     MAX_ANALYSIS_LONG_EDGE,
 )
+from app.free_trial import (
+    extract_client_ip,
+    free_trial_guard,
+    guest_cache_prefix,
+    hash_ip_tag,
+    is_free_trial_enabled,
+    is_guest_auth,
+    max_guest_upload_bytes,
+)
 from app.image_utils import decode_image_bytes, decode_mask_bytes, resize_long_edge
 from app.job_queue import ProgressCallback, job_manager
 from app.routes_accounts import router as accounts_router
@@ -55,6 +65,7 @@ from core.db import db
 from core.device import DEVICE_INFO, cuda_free_memory_mib, required_model_names_for_device
 from core.env import ceivi_env_int
 from core.model_manager import StrictModelUnavailableError, model_manager
+from core.pro_models import default_color_style, pro_model_manager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -87,7 +98,10 @@ async def lifespan(_app: FastAPI):
     model_manager.warmup_resident_models()
     _app.state.cuda_ready = False
     if DEVICE_INFO.device == "cuda" and os.environ.get("CEIVI_VERIFY_CUDA_STARTUP") == "1":
-        model_manager.require_model("easyportrait_face_parsing")
+        if pro_model_manager.is_active("parsematte_pro"):
+            pro_model_manager.require_session("parsematte_pro")
+        else:
+            model_manager.require_model("easyportrait_face_parsing")
         _app.state.cuda_ready = True
     if auth_guard.mode() == "account":
         db.configure()
@@ -164,12 +178,23 @@ async def add_cache_headers(request: Request, call_next):
     return response
 
 
+_FREE_TRIAL_PUBLIC_PATHS = frozenset({"/api/free/session", "/api/free/status"})
+
+
 @app.middleware("http")
 async def enforce_fail_closed_auth(request: Request, call_next):
     """Fail-closed authentication gate covering ALL /api/* (including /api/jobs/* & /api/cache/*)."""
+    if request.url.path in _FREE_TRIAL_PUBLIC_PATHS:
+        request.state.auth = None
+        return await call_next(request)
+
     if auth_guard.requires_auth(request.url.path):
         auth_res = auth_guard.authenticate_request(request)
         if not auth_res.authenticated:
+            guest_res = free_trial_guard.authenticate_guest_request(request)
+            if guest_res is not None:
+                request.state.auth = guest_res
+                return await call_next(request)
             code = "auth_required" if auth_res.status_code == 401 else "auth_misconfigured"
             return JSONResponse(
                 status_code=auth_res.status_code,
@@ -187,8 +212,12 @@ async def enforce_fail_closed_auth(request: Request, call_next):
 
 
 # Serve generated masks, delta maps, matting plates, and inpaint results from /api/cache
-# Enforces strict per-user namespace isolation when CEIVI_AUTH_MODE=account.
+# Enforces strict per-user and per-guest namespace isolation when CEIVI_AUTH_MODE=account.
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _is_guest_request(request: Request) -> bool:
+    return is_guest_auth(getattr(request.state, "auth", None))
 
 
 def _owner_user_id(request: Request) -> Optional[str]:
@@ -199,8 +228,33 @@ def _owner_user_id(request: Request) -> Optional[str]:
 
 
 def _cache_ns_prefix(request: Request) -> str:
+    auth: Optional[AuthResult] = getattr(request.state, "auth", None)
+    if is_guest_auth(auth):
+        return guest_cache_prefix(auth)
     uid = _owner_user_id(request)
     return f"u_{uid}_" if uid else ""
+
+
+def _enforce_guest_guard(
+    request: Request,
+    *,
+    raw_bytes: Optional[bytes] = None,
+    consume_daily: bool = False,
+) -> None:
+    """Enforce upload cap, burst rate guard, and opportunistic cache cleanup for /free guests."""
+    if not _is_guest_request(request):
+        return
+    free_trial_guard.maybe_prune_guest_cache(cache_store.cache_dir)
+    if raw_bytes is not None and len(raw_bytes) > max_guest_upload_bytes():
+        limit_mb = max_guest_upload_bytes() // (1024 * 1024)
+        raise HTTPException(
+            status_code=413,
+            detail=f"免登录体验单张图片不能超过 {limit_mb} MB",
+        )
+    ip_tag = hash_ip_tag(extract_client_ip(request))
+    err = free_trial_guard.check_and_record_rate(ip_tag, consume_daily=consume_daily)
+    if err:
+        raise HTTPException(status_code=429, detail=err)
 
 
 @app.get("/api/cache/{namespace}/{filename}", include_in_schema=False)
@@ -218,8 +272,8 @@ def serve_cache_artifact(namespace: str, filename: str, request: Request) -> Fil
         raise HTTPException(status_code=400, detail="Invalid cache artifact path")
 
     if auth_guard.mode() == "account":
-        uid = _owner_user_id(request)
-        if not uid or not namespace.startswith(f"u_{uid}_"):
+        expected_prefix = _cache_ns_prefix(request)
+        if not expected_prefix or not namespace.startswith(expected_prefix):
             raise HTTPException(status_code=403, detail="无权访问其他账号的缓存资源")
 
     base = cache_store.cache_dir.resolve()
@@ -238,6 +292,40 @@ app.include_router(accounts_router)
 
 
 # ---------------------------------------------------------------------------
+# 0. Login-Free Trial (/free) Session & Status Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/free/status")
+async def free_trial_status() -> JSONResponse:
+    if not is_free_trial_enabled():
+        return JSONResponse(status_code=404, content={"enabled": False, "detail": "免登录体验未启用"})
+    pro_status = pro_model_manager.status_report()
+    return JSONResponse(
+        status_code=200,
+        content={
+            "enabled": True,
+            "unlimited": True,
+            "maxUploadMb": max_guest_upload_bytes() // (1024 * 1024),
+            "features": {
+                "proColor": bool(pro_status["colornet_pro"]["active"]),
+                "proParseMatte": bool(pro_status["parsematte_pro"]["active"]),
+                "proRetouch": bool(pro_status["retouchnet_pro"]["active"]),
+            },
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/free/session")
+async def free_trial_session(request: Request, response: Response) -> Dict[str, Any]:
+    if not is_free_trial_enabled():
+        raise HTTPException(status_code=404, detail="免登录体验未启用")
+    free_trial_guard.maybe_prune_guest_cache(cache_store.cache_dir)
+    payload = free_trial_guard.issue_session(request, response)
+    response.headers["Cache-Control"] = "no-store"
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # 1. GET /api/health & /api/healthz (always non-blocking & probe-accessible)
 # ---------------------------------------------------------------------------
 @app.get("/api/health")
@@ -246,17 +334,37 @@ async def health_check(request: Request) -> Dict[str, Any]:
     model_manager.unload_idle_heavy_models()
     os_models = model_manager.open_source_models_report()
     models_by_name = {m["name"]: m for m in os_models}
-    required_models = list(required_model_names_for_device(DEVICE_INFO))
+    pro_status = pro_model_manager.status_report()
+    active_engines = pro_model_manager.active_engines_report()
+    superseded_legacy = set()
+    if pro_model_manager.is_active("parsematte_pro"):
+        superseded_legacy.update(("easyportrait_face_parsing", "mediapipe_selfie_multiclass"))
+    if pro_model_manager.is_matting_active():
+        superseded_legacy.update(("birefnet_matting", "ben2_matting", "birefnet_lite_matting", "modnet_portrait_matting"))
+    if pro_model_manager.is_active("retouchnet_pro"):
+        superseded_legacy.update(("abpn_retouch_generator", "abpn_local_detection", "abpn_local_inpainting"))
+
+    required_models = [
+        name for name in required_model_names_for_device(DEVICE_INFO) if name not in superseded_legacy
+    ]
     missing_required = [
         name for name in required_models if not models_by_name.get(name, {}).get("weightPresent", False)
     ]
-    resident_loaded = any(m["loaded"] and m["resident"] for m in os_models)
+    resident_loaded = any(m["loaded"] and m["resident"] for m in os_models) or any(
+        p["loaded"] for p in pro_status.values()
+    )
     mode = auth_guard.mode()
     db_ready = db.ping() if mode == "account" else True
     status_str = "ok" if (resident_loaded and not missing_required and db_ready) else "degraded"
     # OPTIONAL models never affect `status` / `missing_required_models` (strict policy unchanged).
     deep_status = model_manager.optional_model_status(DEEP_RETOUCH_MODEL)
-    features = {"deepRetouch": bool(deep_status["available"])}
+    features = {
+        "deepRetouch": bool(deep_status["available"]),
+        "proColor": bool(pro_status["colornet_pro"]["active"]),
+        "proParseMatte": bool(pro_status["parsematte_pro"]["active"]),
+        "proRetouch": bool(pro_status["retouchnet_pro"]["active"]),
+        "freeTrial": is_free_trial_enabled(),
+    }
 
     if auth_guard.is_enabled():
         auth_res = auth_guard.authenticate_request(request)
@@ -294,6 +402,8 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "dbReady": db_ready,
         "features": features,
         "models": models_summary,
+        "pro_models": pro_status,
+        "active_engines": active_engines,
         "cacheStats": cache_store.stats(),
         # Hardware & strict no-fallback telemetry
         "device": DEVICE_INFO.device,
@@ -382,7 +492,11 @@ def _resolve_deep_request(deep_strength: Optional[float]) -> tuple:
 
 def _portrait_hash(raw_bytes: bytes, deep_strength: Optional[float] = None) -> str:
     # v7: lazy analysis (no matting / pose / clean-bg plate in the analysis payload)
-    prefix = f"analyze_v7_lazy_{DEVICE_INFO.face_parsing_engine}"
+    use_pm = pro_model_manager.is_active("parsematte_pro")
+    use_rn = pro_model_manager.is_active("retouchnet_pro")
+    parsing_tag = "parsematte_pro_v2" if use_pm else DEVICE_INFO.face_parsing_engine
+    retouch_tag = "_retouchnet_v2" if use_rn else ""
+    prefix = f"analyze_v7_lazy_{parsing_tag}{retouch_tag}"
     if deep_strength is not None:
         prefix += f"_deep_v1_s{deep_strength:.2f}"
     return sha256_bytes(f"{prefix}:".encode("utf-8"), raw_bytes)
@@ -397,10 +511,11 @@ def _run_portrait_analysis_pipeline(
     cache_prefix: str = "",
     task_target: Optional[tuple[str, str, str]] = None,
 ) -> Dict[str, Any]:
-    """Lazy portrait analysis: face landmarks + semantic parsing + ABPN (+ optional deep retouch).
+    """Lazy portrait analysis: face landmarks + semantic parsing + retouch (+ optional deep retouch).
 
-    Hair-level matting is NOT run here any more; it is computed on demand by `/api/matting` when the
-    background tool is opened.
+    When self-trained Pro weights (`parsematte_pro` / `retouchnet_pro`) are present and verified,
+    automatically routes parsing/retouching through the unified FP16 ONNX Pro stack.
+    Hair-level matting is computed on demand by `/api/matting` when the background tool is opened.
     """
     t0 = time.perf_counter()
 
@@ -419,21 +534,58 @@ def _run_portrait_analysis_pipeline(
     rgb_orig, orig_w, orig_h = decode_image_bytes(raw_bytes)
     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
 
-    _step("segmentation", "人像基础分割…", 26)
-    seg = segment_selfie_multiclass(work_rgb)
+    glasses_frame: Optional[np.ndarray] = None
+    glasses_lens: Optional[np.ndarray] = None
 
-    _step("landmarks", "478 点人脸关键点识别…", 42)
-    faces = detect_faces(work_rgb, hair_mask=seg["hair"], face_skin_mask=seg.get("faceSkin"))
+    if pro_model_manager.is_active("parsematte_pro"):
+        from app.algorithms.parsematte_pro import refine_parsematte_small_faces, run_parsematte_full
 
-    _step("face_parsing", "512px EasyPortrait 精细五官解析…", 54)
-    masks_f = build_semantic_masks(work_rgb, faces, precomputed_seg=seg)
+        _step("segmentation", "Ceivi-ParseMatte-Pro 全身解析与发丝分割…", 26)
+        pm_full = run_parsematte_full(work_rgb)
 
-    _step("abpn_skin", "ABPN 神经中性灰磨皮生成…", 66)
-    neutral_gray = generate_neutral_gray_delta(work_rgb, masks_f, faces)
+        _step("landmarks", "478 点人脸关键点识别…", 42)
+        faces = detect_faces(
+            work_rgb,
+            hair_mask=pm_full["hair"],
+            face_skin_mask=pm_full.get("faceSkinRaw", pm_full["faceSkin"]),
+        )
 
-    _step("abpn_blemish", "神经局部祛痘祛斑与祛纹…", 78)
-    blemish_rgb = generate_blemish_delta(work_rgb, masks_f, faces, neutral_gray_u8=neutral_gray)
-    wrinkle_rgb = generate_wrinkle_delta(work_rgb, masks_f, faces)
+        _step("face_parsing", "ParseMatte-Pro 精细五官与眼镜保护解析…", 54)
+        pm_refined = refine_parsematte_small_faces(work_rgb, pm_full, faces)
+        masks_f = build_semantic_masks_parsematte(work_rgb, faces, pm_refined)
+        glasses_frame = pm_refined.get("glassesFrame")
+        glasses_lens = pm_refined.get("glassesLens")
+    else:
+        _step("segmentation", "人像基础分割…", 26)
+        seg = segment_selfie_multiclass(work_rgb)
+
+        _step("landmarks", "478 点人脸关键点识别…", 42)
+        faces = detect_faces(work_rgb, hair_mask=seg["hair"], face_skin_mask=seg.get("faceSkin"))
+
+        _step("face_parsing", "512px EasyPortrait 精细五官解析…", 54)
+        masks_f = build_semantic_masks(work_rgb, faces, precomputed_seg=seg)
+
+    if pro_model_manager.is_active("retouchnet_pro"):
+        from app.algorithms.retouchnet_pro import run_retouchnet_pro
+
+        _step("abpn_skin", "Ceivi-RetouchNet-Pro 神经皮肤精修…", 72)
+        rn_res = run_retouchnet_pro(
+            work_rgb,
+            masks_f,
+            faces,
+            glasses_frame=glasses_frame,
+            glasses_lens=glasses_lens,
+        )
+        neutral_gray = rn_res.neutral_gray_u8
+        blemish_rgb = rn_res.blemish_rgb_u8
+        wrinkle_rgb = rn_res.wrinkle_rgb_u8
+    else:
+        _step("abpn_skin", "ABPN 神经中性灰磨皮生成…", 66)
+        neutral_gray = generate_neutral_gray_delta(work_rgb, masks_f, faces)
+
+        _step("abpn_blemish", "神经局部祛痘祛斑与祛纹…", 78)
+        blemish_rgb = generate_blemish_delta(work_rgb, masks_f, faces, neutral_gray_u8=neutral_gray)
+        wrinkle_rgb = generate_wrinkle_delta(work_rgb, masks_f, faces)
 
     deep_result = None
     deep_info: Optional[Dict[str, Any]] = None
@@ -605,11 +757,14 @@ def analyze_portrait(
     deep_strength: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    requested_strength = _parse_deep_options(request, deep_retouch, deep_strength)
+    is_guest = _is_guest_request(request)
+    requested_strength = None if is_guest else _parse_deep_options(request, deep_retouch, deep_strength)
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=True)
 
         run_strength, deep_status = _resolve_deep_request(requested_strength)
         photo_hash = _portrait_hash(raw_bytes, run_strength)
@@ -657,11 +812,14 @@ def submit_analyze_portrait_job(
     Optional `deep_retouch` / `deep_strength` (form or query) enable RetouchFormer deep retouch.
     """
     t0 = time.perf_counter()
-    requested_strength = _parse_deep_options(request, deep_retouch, deep_strength)
+    is_guest = _is_guest_request(request)
+    requested_strength = None if is_guest else _parse_deep_options(request, deep_retouch, deep_strength)
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=True)
 
         run_strength, deep_status = _resolve_deep_request(requested_strength)
         photo_hash = _portrait_hash(raw_bytes, run_strength)
@@ -740,9 +898,12 @@ def matting_endpoint(
     task_id: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+    if is_guest:
+        task_id = None
     owner_uid = _owner_user_id(request)
     task_row = None
-    if task_id and owner_uid:
+    if task_id and owner_uid and not is_guest:
         task_row = accounts_repo.get_task_raw(owner_uid, task_id)
         if task_row is None:
             raise HTTPException(status_code=404, detail="任务不存在")
@@ -750,8 +911,15 @@ def matting_endpoint(
         raw_bytes = admission_controller.read_bounded_upload(image, res)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
 
-        prefix = f"matting_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
+        use_parsematte = pro_model_manager.is_matting_active()
+        prefix = (
+            b"matting_v5_parsematte_pro:"
+            if use_parsematte
+            else f"matting_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
+        )
         photo_hash = sha256_bytes(prefix, raw_bytes)
         ns = f"{_cache_ns_prefix(request)}matting_{photo_hash}"
         if task_row is None:
@@ -767,7 +935,7 @@ def matting_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
             work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
-            seg = segment_selfie_multiclass(work_rgb)
+            seg = None if use_parsematte else segment_selfie_multiclass(work_rgb)
             alpha_u8, decontam_rgb = compute_portrait_matting(work_rgb, seg=seg)
 
             if task_row is not None and owner_uid:
@@ -808,9 +976,12 @@ def inpaint_endpoint(
     task_id: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+    if is_guest:
+        task_id = None
     owner_uid = _owner_user_id(request)
     task_row = None
-    if task_id and owner_uid:
+    if task_id and owner_uid and not is_guest:
         task_row = accounts_repo.get_task_raw(owner_uid, task_id)
         if task_row is None:
             raise HTTPException(status_code=404, detail="任务不存在")
@@ -819,6 +990,8 @@ def inpaint_endpoint(
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
         if not img_bytes or not mask_bytes:
             raise HTTPException(status_code=400, detail="Both image and mask files are required")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         combo_hash = sha256_bytes(b"inpaint_v3_lama:", img_bytes, b"::mask::", mask_bytes)
         ns = f"{_cache_ns_prefix(request)}inpaint_{combo_hash}"
@@ -870,14 +1043,43 @@ def inpaint_endpoint(
 # 5. POST /api/auto-color
 # ---------------------------------------------------------------------------
 @app.post("/api/auto-color")
-def auto_color_endpoint(request: Request, image: UploadFile = File(...)) -> Dict[str, Any]:
+def auto_color_endpoint(
+    request: Request,
+    image: UploadFile = File(...),
+    style: Optional[str] = Form(default=None),
+) -> Dict[str, Any]:
     t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+    raw_style = style if style is not None else request.query_params.get("style")
+    if raw_style is not None and str(raw_style).strip() in ("0", "1", "2"):
+        style_idx = int(str(raw_style).strip())
+    else:
+        style_idx = default_color_style()
+
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
 
-        photo_hash = sha256_bytes(b"autocolor_v3:", raw_bytes)
+        effective_style: Optional[int] = None
+        if pro_model_manager.is_active("colornet_pro", style=style_idx):
+            effective_style = style_idx
+        elif pro_model_manager.is_active("colornet_pro", style=0):
+            effective_style = 0
+
+        use_pm_mask = (
+            effective_style is not None
+            and DEVICE_INFO.device == "cuda"
+            and pro_model_manager.is_active("parsematte_pro")
+        )
+        hash_prefix = (
+            f"autocolor_v4_colornet_pro_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode("utf-8")
+            if effective_style is not None
+            else b"autocolor_v3:"
+        )
+        photo_hash = sha256_bytes(hash_prefix, raw_bytes)
         ns = f"{_cache_ns_prefix(request)}autocolor_{photo_hash}"
         cached = cache_store.get_json(ns)
         if cached is not None:
@@ -890,7 +1092,18 @@ def auto_color_endpoint(request: Request, image: UploadFile = File(...)) -> Dict
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
-            params = compute_auto_color(rgb_orig)
+            person_mask: Optional[np.ndarray] = None
+            if use_pm_mask:
+                try:
+                    from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+                    work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
+                    person_mask = run_parsematte_alpha(work_rgb)
+                except Exception as exc:
+                    logger.warning("ParseMatte-Pro HRP mask for auto-color skipped: %s", exc)
+                    person_mask = None
+
+            params = compute_best_auto_color(rgb_orig, person_mask=person_mask, style=effective_style)
             payload = {
                 "photoHash": photo_hash,
                 **params,

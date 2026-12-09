@@ -739,3 +739,208 @@ def build_semantic_masks(
         "forehead": np.clip(forehead, 0.0, 1.0),
         "neck": np.clip(neck, 0.0, 1.0),
     }
+
+
+def build_semantic_masks_parsematte(
+    rgb: np.ndarray,
+    faces: List[Dict[str, Any]],
+    pm_out: Dict[str, np.ndarray],
+) -> Dict[str, np.ndarray]:
+    """Generate all 15 canonical SemanticMaskKey masks powered by Stage 3 v2 Ceivi-ParseMatte-Pro.
+
+    Integrates:
+      - Hair-strand continuous person alpha (`pm_out["person"]`) with 7px interior fill
+      - Glasses frame (0% smooth) / lens (50% smooth) weighting baked into `faceSkin` & `skin`
+      - 1.45x face-box soft gating on `faceSkin` to eliminate mid-shot light-clothing leakage
+      - 478-point landmark anchors for `undereye`, `nasolabial`, `forehead`, and inner-mouth `teeth`
+    """
+    from app.algorithms.parsematte_pro import build_face_box_gate
+
+    h, w = rgb.shape[:2]
+    person = np.clip(pm_out["person"], 0.0, 1.0).astype(np.float32)
+    background = np.clip(1.0 - person, 0.0, 1.0).astype(np.float32)
+    hair = np.clip(pm_out["hair"] * np.clip(person * 1.25, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
+    clothes = np.clip(pm_out["clothes"] * np.clip(person * 1.25, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
+    body_skin = np.clip(pm_out["bodySkin"], 0.0, 1.0).astype(np.float32)
+    pm_neck = np.clip(pm_out["neck"], 0.0, 1.0).astype(np.float32)
+    glasses_frame = np.clip(pm_out.get("glassesFrame", np.zeros((h, w), dtype=np.float32)), 0.0, 1.0)
+    glasses_lens = np.clip(pm_out.get("glassesLens", np.zeros((h, w), dtype=np.float32)), 0.0, 1.0)
+    face_skin = np.clip(pm_out["faceSkin"], 0.0, 1.0).astype(np.float32)
+
+    eyes = np.zeros((h, w), dtype=np.float32)
+    lips = np.zeros((h, w), dtype=np.float32)
+    teeth = np.zeros((h, w), dtype=np.float32)
+    eyebrows = np.zeros((h, w), dtype=np.float32)
+    undereye = np.zeros((h, w), dtype=np.float32)
+    nasolabial = np.zeros((h, w), dtype=np.float32)
+    forehead = np.zeros((h, w), dtype=np.float32)
+    neck_lm = np.zeros((h, w), dtype=np.float32)
+    face_oval_all = np.zeros((h, w), dtype=np.float32)
+
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+    pm_other = np.clip(pm_out.get("other", np.zeros((h, w), dtype=np.float32)), 0.0, 1.0)
+
+    for face in faces:
+        lm = face["landmarks"]
+        bx, by, bw, bh = face["bbox"]
+        face_px = max(24.0, max(bw * w, bh * h))
+        f_small = max(2, int(round(face_px * 0.015)))
+        f_med = max(3, int(round(face_px * 0.032)))
+
+        oval_pts = _poly_pts(lm, FACE_OVAL_IDX, w, h)
+        if len(oval_pts) >= 3:
+            cv2.fillPoly(face_oval_all, [oval_pts], 1.0)
+
+        for eye_idx in (LEFT_EYE_IDX, RIGHT_EYE_IDX):
+            pts = _poly_pts(lm, eye_idx, w, h)
+            if len(pts) >= 3:
+                cv2.fillPoly(eyes, [pts], 1.0)
+
+        for brow_idx in (LEFT_EYEBROW_IDX, RIGHT_EYEBROW_IDX):
+            pts = _poly_pts(lm, brow_idx, w, h)
+            if len(pts) >= 3:
+                cv2.fillPoly(eyebrows, [pts], 1.0)
+
+        outer_lip_pts = _poly_pts(lm, OUTER_LIPS_IDX, w, h)
+        inner_lip_pts = _poly_pts(lm, INNER_LIPS_IDX, w, h)
+        if len(outer_lip_pts) >= 3:
+            lip_single = np.zeros((h, w), dtype=np.float32)
+            cv2.fillPoly(lip_single, [outer_lip_pts], 1.0)
+            if len(inner_lip_pts) >= 3:
+                inner_m = np.zeros((h, w), dtype=np.float32)
+                cv2.fillPoly(inner_m, [inner_lip_pts], 1.0)
+                bright_low_sat = (
+                    np.clip((lab[:, :, 0] - 95.0) / 55.0, 0.0, 1.0)
+                    * np.clip((115.0 - hsv[:, :, 1]) / 65.0, 0.0, 1.0)
+                )
+                # Stage 3 v2 places teeth cleanly inside `other` (excluding faceSkin); intersect with inner mouth
+                tooth_cand = inner_m * np.maximum(bright_low_sat, pm_other * bright_low_sat * 1.25)
+                teeth = np.maximum(teeth, np.clip(tooth_cand, 0.0, 1.0))
+                lip_single = np.clip(lip_single * (1.0 - inner_m * 0.85), 0.0, 1.0)
+            lips = np.maximum(lips, lip_single)
+
+        for upper_idx, lower_idx in (
+            (LEFT_UNDEREYE_UPPER, LEFT_UNDEREYE_LOWER),
+            (RIGHT_UNDEREYE_UPPER, RIGHT_UNDEREYE_LOWER),
+        ):
+            u_pts = _poly_pts(lm, upper_idx, w, h)
+            l_pts = _poly_pts(lm, lower_idx, w, h)
+            if len(u_pts) >= 3 and len(l_pts) >= 3:
+                shift_y = int(round(face_px * 0.035))
+                l_pts_shifted = l_pts.copy()
+                l_pts_shifted[:, 1] = np.clip(l_pts_shifted[:, 1] + shift_y, 0, h - 1)
+                poly = np.vstack([u_pts, l_pts_shifted[::-1]])
+                cv2.fillPoly(undereye, [poly], 1.0)
+
+        stroke_w = max(4, int(round(face_px * 0.055)))
+        for chain in (LEFT_NASOLABIAL_CHAIN, RIGHT_NASOLABIAL_CHAIN):
+            c_pts = _poly_pts(lm, chain, w, h)
+            if len(c_pts) >= 2:
+                cv2.polylines(nasolabial, [c_pts], False, 1.0, thickness=stroke_w, lineType=cv2.LINE_AA)
+
+        fh_pts = _poly_pts(lm, FOREHEAD_IDX, w, h)
+        if len(fh_pts) >= 3:
+            cv2.fillPoly(forehead, [fh_pts], 1.0)
+
+        if len(lm) > 397:
+            lj = (int(lm[172][0] * w), int(lm[172][1] * h))
+            ch = (int(lm[152][0] * w), int(lm[152][1] * h))
+            rj = (int(lm[397][0] * w), int(lm[397][1] * h))
+            neck_drop = int(round(face_px * 0.58))
+            neck_poly = np.array(
+                [
+                    lj,
+                    ch,
+                    rj,
+                    (min(w - 1, rj[0] + int(face_px * 0.12)), min(h - 1, ch[1] + neck_drop)),
+                    (max(0, lj[0] - int(face_px * 0.12)), min(h - 1, ch[1] + neck_drop)),
+                ],
+                dtype=np.int32,
+            )
+            cv2.fillPoly(neck_lm, [neck_poly], 1.0)
+
+        eyes = feather_mask(eyes, max(1, f_small // 2))
+        eyebrows = feather_mask(eyebrows, max(1, f_small // 2))
+        lips = feather_mask(lips, max(1, f_small // 2))
+        teeth = feather_mask(teeth, max(1, f_small // 2))
+        undereye = feather_mask(undereye, f_med)
+        nasolabial = feather_mask(nasolabial, f_med)
+        forehead = feather_mask(forehead, f_med)
+
+    pm_eyes = np.clip(pm_out["eyes"], 0.0, 1.0)
+    pm_brows = np.clip(pm_out["eyebrows"], 0.0, 1.0)
+    pm_lips = np.clip(pm_out["lips"], 0.0, 1.0)
+    pm_teeth = np.clip(pm_out["teeth"], 0.0, 1.0)
+
+    if faces:
+        eyes = np.clip(0.72 * pm_eyes + 0.28 * eyes, 0.0, 1.0)
+        eyebrows = np.clip(0.72 * pm_brows + 0.28 * eyebrows, 0.0, 1.0)
+        lips = np.clip(0.75 * pm_lips + 0.25 * lips, 0.0, 1.0)
+        teeth = np.clip(np.maximum(teeth, pm_teeth), 0.0, 1.0)
+    else:
+        eyes = pm_eyes
+        eyebrows = pm_brows
+        lips = pm_lips
+        teeth = pm_teeth
+
+    lips = np.clip(lips * (1.0 - np.clip(teeth * 1.25, 0.0, 1.0)), 0.0, 1.0)
+
+    # Suppress mid-shot light-clothing leakage into faceSkin using 1.45x detected face box gate
+    if faces:
+        box_gate = build_face_box_gate(faces, w, h, expand=1.45)
+        oval_soft = feather_mask(face_oval_all, 5)
+        face_skin = np.clip(face_skin * np.maximum(box_gate, oval_soft), 0.0, 1.0)
+        facial_exclusions = np.clip(
+            eyes + eyebrows * 0.90 + lips + teeth + hair * 0.85 + glasses_frame,
+            0.0,
+            1.0,
+        )
+        glasses_scale = np.clip((1.0 - glasses_frame) * (1.0 - 0.5 * glasses_lens), 0.0, 1.0)
+        face_skin = np.maximum(
+            face_skin * (1.0 - facial_exclusions * 0.85),
+            oval_soft * (1.0 - facial_exclusions) * glasses_scale * 0.45,
+        )
+        face_skin = np.clip(face_skin * np.clip(person * 1.3, 0.0, 1.0) * glasses_scale, 0.0, 1.0)
+        forehead = np.clip(
+            forehead * np.clip(face_skin * 1.35, 0.0, 1.0) * (1.0 - hair) * (1.0 - glasses_frame),
+            0.0,
+            1.0,
+        )
+
+    undereye = np.clip(undereye * (1.0 - np.clip(eyes * 1.4 + glasses_frame, 0.0, 1.0)), 0.0, 1.0)
+    nasolabial = np.clip(nasolabial * (1.0 - np.clip(lips * 1.3, 0.0, 1.0)), 0.0, 1.0)
+
+    # Combine learned ParseMatte-Pro neck class with landmark neck region
+    if faces:
+        skin_prior = _ycbcr_skin_prior(rgb)
+        neck_fallback = neck_lm * np.clip(np.maximum(body_skin, skin_prior * person * (1.0 - clothes)) * 1.3, 0.0, 1.0)
+        neck = feather_mask(
+            np.clip(np.maximum(pm_neck, neck_fallback * 0.75) * (1.0 - face_oval_all * 0.55) * (1.0 - clothes), 0.0, 1.0),
+            5,
+        )
+    else:
+        neck = np.clip(pm_neck * (1.0 - clothes), 0.0, 1.0)
+
+    skin = np.clip(np.maximum(face_skin, np.maximum(body_skin, neck * 0.90)) * (1.0 - glasses_frame), 0.0, 1.0)
+    if float(skin.max()) < 0.05 and faces:
+        skin = np.clip(face_oval_all * (1.0 - eyes - lips - glasses_frame), 0.0, 1.0)
+        face_skin = skin.copy()
+
+    return {
+        "person": np.clip(person, 0.0, 1.0),
+        "skin": np.clip(skin, 0.0, 1.0),
+        "faceSkin": np.clip(face_skin, 0.0, 1.0),
+        "bodySkin": np.clip(body_skin, 0.0, 1.0),
+        "hair": np.clip(hair, 0.0, 1.0),
+        "clothes": np.clip(clothes, 0.0, 1.0),
+        "background": np.clip(background, 0.0, 1.0),
+        "eyes": np.clip(eyes, 0.0, 1.0),
+        "lips": np.clip(lips, 0.0, 1.0),
+        "teeth": np.clip(teeth, 0.0, 1.0),
+        "eyebrows": np.clip(eyebrows, 0.0, 1.0),
+        "undereye": np.clip(undereye, 0.0, 1.0),
+        "nasolabial": np.clip(nasolabial, 0.0, 1.0),
+        "forehead": np.clip(forehead, 0.0, 1.0),
+        "neck": np.clip(neck, 0.0, 1.0),
+    }

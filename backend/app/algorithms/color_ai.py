@@ -2,10 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Dict, Union
+import base64
+from typing import Any, Dict, Optional, Union
 
 import cv2
 import numpy as np
+
+_COLORNET_SLIDER_NAMES = (
+    "temp",
+    "tint",
+    "exposure",
+    "contrast",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "vibrance",
+    "clarity",
+)
+_COLORNET_CLARITY_INDEX = 9
+_COLORNET_INPUT_SIZE = 256
 
 
 def _rgb_to_lab_f32(rgb_01: np.ndarray) -> np.ndarray:
@@ -177,3 +193,129 @@ def compute_auto_color(rgb: np.ndarray) -> Dict[str, Union[float, str]]:
         "clarity": round(clarity, 1),
         "sceneLabel": scene_label,
     }
+
+
+def lut3d_to_strip_rgb(lut_3d: np.ndarray) -> np.ndarray:
+    """Convert `(3, N, N, N)` [C, b, g, r] float32 LUT in [0, 1] to `(N, N*N, 3)` uint8 strip.
+
+    Matches `frontend/src/engine/shaders.ts:sampleLut3D` (`x = b*33 + r, y = g`) bit-for-bit.
+    """
+    arr = np.clip(np.asarray(lut_3d, dtype=np.float32), 0.0, 1.0)
+    if arr.ndim == 5:
+        arr = arr[0]
+    n = arr.shape[-1]
+    hwc = np.transpose(arr, (2, 1, 3, 0)).reshape(n, n * n, 3)  # (g, b*n + r, rgb)
+    return np.clip(np.round(hwc * 255.0), 0, 255).astype(np.uint8)
+
+
+def lut3d_to_strip_png_data_url(lut_3d: np.ndarray) -> str:
+    """Encode a 33^3 residual 3D LUT tensor to a lossless 1089x33 PNG base64 Data URL."""
+    strip_rgb = lut3d_to_strip_rgb(lut_3d)
+    strip_bgr = cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".png", strip_bgr)
+    if not ok:
+        raise RuntimeError("Failed to encode 1089x33 AI LUT strip PNG")
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def compute_auto_color_pro(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+    style: Optional[int] = None,
+    session: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run Stage 1b Ceivi-ColorNet-Pro (9 learned sliders + rule clarity + 33^3 residual 3D LUT)."""
+    from core.model_manager import StrictModelUnavailableError
+    from core.pro_models import default_color_style, pro_model_manager
+
+    resolved_style = default_color_style() if style is None else int(style)
+    if resolved_style not in (0, 1, 2):
+        resolved_style = 0
+
+    sess = (
+        session
+        if session is not None
+        else pro_model_manager.require_session("colornet_pro", style=resolved_style)
+    )
+    rule_params = compute_auto_color(rgb)
+
+    small = cv2.resize(
+        rgb, (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), interpolation=cv2.INTER_AREA
+    )
+    img_nchw = np.transpose(small.astype(np.float32) / 255.0, (2, 0, 1))[None, :, :, :].astype(
+        np.float32
+    )
+
+    in_names = [inp.name for inp in sess.get_inputs()]
+    feeds: Dict[str, np.ndarray] = {in_names[0]: img_nchw}
+    if len(in_names) >= 3:
+        if person_mask is not None and person_mask.size > 0:
+            m_256 = cv2.resize(
+                np.clip(person_mask.astype(np.float32), 0.0, 1.0),
+                (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE),
+                interpolation=cv2.INTER_AREA,
+            )
+            feeds[in_names[1]] = m_256[None, None, :, :].astype(np.float32)
+            feeds[in_names[2]] = np.ones((1, 1), dtype=np.float32)
+        else:
+            feeds[in_names[1]] = np.zeros(
+                (1, 1, _COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), dtype=np.float32
+            )
+            feeds[in_names[2]] = np.zeros((1, 1), dtype=np.float32)
+
+    try:
+        with pro_model_manager.lock_for("colornet_pro", style=resolved_style):
+            outs = sess.run(None, feeds)
+    except Exception as exc:
+        raise StrictModelUnavailableError("colornet_pro", f"ONNX inference failed: {exc}") from exc
+
+    sliders = np.asarray(outs[0][0], dtype=np.float32).reshape(-1)
+    if sliders.size < len(_COLORNET_SLIDER_NAMES):
+        raise StrictModelUnavailableError(
+            "colornet_pro", f"Expected 10 sliders, got shape {outs[0].shape}"
+        )
+
+    result: Dict[str, Any] = {}
+    for idx, name in enumerate(_COLORNET_SLIDER_NAMES):
+        if idx == _COLORNET_CLARITY_INDEX:
+            # Stage 1a/1b deliberately keeps resolution-dependent clarity from rule analysis
+            result[name] = rule_params[name]
+        else:
+            val = float(sliders[idx])
+            if not np.isfinite(val):
+                val = float(rule_params[name])
+            result[name] = round(val, 2 if name == "exposure" else 1)
+
+    result["sceneLabel"] = rule_params["sceneLabel"]
+    result["engine"] = "colornet_pro"
+    result["style"] = resolved_style
+    if len(outs) >= 2:
+        result["aiLutDataUrl"] = lut3d_to_strip_png_data_url(outs[1])
+    else:
+        result["aiLutDataUrl"] = None
+    return result
+
+
+def compute_best_auto_color(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+    style: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Use Stage 1b Ceivi-ColorNet-Pro when active, else rule-based portrait-aware auto-color."""
+    from core.pro_models import default_color_style, pro_model_manager
+
+    resolved_style = default_color_style() if style is None else int(style)
+    if resolved_style not in (0, 1, 2):
+        resolved_style = 0
+
+    if pro_model_manager.is_active("colornet_pro", style=resolved_style):
+        return compute_auto_color_pro(rgb, person_mask=person_mask, style=resolved_style)
+    # Fall back to style 0 if caller requested a style whose weight isn't installed in auto mode
+    if style is not None and resolved_style != 0 and pro_model_manager.is_active("colornet_pro", style=0):
+        return compute_auto_color_pro(rgb, person_mask=person_mask, style=0)
+    out = compute_auto_color(rgb)
+    out["engine"] = "rule"
+    return out

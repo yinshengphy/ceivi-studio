@@ -343,6 +343,10 @@ export interface ColorSettings {
   lutName: string | null;
   lutDataUrl: string | null; // 1089x33 PNG URL or DataURL
   lutIntensity: number; // 0 ~ 100
+  /** Optional 1089x33 residual 3D LUT strip emitted by Stage 1b Ceivi-ColorNet-Pro. */
+  aiLutDataUrl?: string | null;
+  /** Intensity (0 ~ 100) for aiLutDataUrl; defaults to 100 when aiLutDataUrl is set. */
+  aiLutIntensity?: number;
   colorMatch: ColorMatchSettings;
 }
 
@@ -488,6 +492,8 @@ export const LUT_STRIP_HEIGHT = 33;
 
 export const API_ENDPOINTS = {
   HEALTH: '/api/health',
+  FREE_STATUS: '/api/free/status',
+  FREE_SESSION: '/api/free/session',
   ANALYZE_PORTRAIT: '/api/analyze/portrait',
   ANALYZE_PORTRAIT_JOBS: '/api/analyze/portrait/jobs',
   JOBS: '/api/jobs',
@@ -603,6 +609,9 @@ export interface AutoColorResponse {
   vibrance?: number;
   clarity?: number;
   sceneLabel?: string;
+  aiLutDataUrl?: string | null;
+  engine?: string;
+  style?: number;
   timingMs: number;
 }
 
@@ -640,9 +649,13 @@ export interface HealthResponse {
   face_parsing_engine?: string;
   pose_engine?: string;
   inpaint_engine?: string;
-  /** Optional capability flags (e.g. RetouchFormer deep retouch availability). */
+  /** Optional capability flags (e.g. RetouchFormer, Pro models, /free trial). */
   features?: {
     deepRetouch?: boolean;
+    proColor?: boolean;
+    proParseMatte?: boolean;
+    proRetouch?: boolean;
+    freeTrial?: boolean;
     [key: string]: boolean | undefined;
   };
   cacheStats?: {
@@ -964,6 +977,8 @@ export function createDefaultColorSettings(): ColorSettings {
     lutName: null,
     lutDataUrl: null,
     lutIntensity: 80,
+    aiLutDataUrl: null,
+    aiLutIntensity: 0,
     colorMatch: {
       refId: null,
       refName: null,

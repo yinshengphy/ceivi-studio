@@ -48,15 +48,26 @@ export const EditorScreen: React.FC = () => {
         <div className="mx-auto w-full max-w-[720px] h-[52px] px-3 flex items-center justify-between">
           <button
             type="button"
-            aria-label={activePhoto?.serverProjectId ? '返回项目' : '返回首页'}
+            aria-label={
+              activePhoto?.freeTrial
+                ? '返回体验页'
+                : activePhoto?.serverProjectId
+                  ? '返回项目'
+                  : '返回首页'
+            }
             data-testid="editor-back-btn"
             onClick={() => {
               platform.haptic('light');
               goHome();
             }}
-            className="w-[44px] h-[44px] flex items-center justify-center rounded-full text-white active:bg-white/10"
+            className={
+              activePhoto?.freeTrial
+                ? 'h-[36px] pl-1.5 pr-3 flex items-center gap-0.5 rounded-full text-[#ECEEF2] bg-white/[0.06] border border-white/[0.08] text-[13px] active:bg-white/15'
+                : 'w-[44px] h-[44px] flex items-center justify-center rounded-full text-white active:bg-white/10'
+            }
           >
-            <ChevronLeft className="w-6 h-6" strokeWidth={1.8} />
+            <ChevronLeft className={activePhoto?.freeTrial ? 'w-4 h-4' : 'w-6 h-6'} strokeWidth={1.8} />
+            {activePhoto?.freeTrial && <span>换一张</span>}
           </button>
 
           <div className="flex items-center gap-2">

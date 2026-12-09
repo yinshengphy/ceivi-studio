@@ -1,0 +1,484 @@
+"""Unit & integration tests for self-trained Pro ONNX models and /free login-free guest trial."""
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+from pathlib import Path
+from typing import Tuple
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app.algorithms.color_ai import lut3d_to_strip_png_data_url, lut3d_to_strip_rgb
+from app.algorithms.parsematte_pro import postprocess_alpha_and_glasses_np
+from app.algorithms.retouchnet_pro import encode_neutral_gray_u8
+from app.cache_store import cache_store
+from app.free_trial import FREE_GUEST_COOKIE, free_trial_guard
+from app.main import app
+from core.db import db
+from core.model_manager import StrictModelUnavailableError, model_manager
+from core.pro_models import PRO_MODEL_SPECS, pro_model_manager
+
+REAL_PRO_WEIGHTS_DIR = Path("/tmp/ceivi_pro_weights")
+REAL_PORTRAIT_PHOTO = Path(
+    "/home/antigravity/upload/cb8fc486-1d5a-4ed0-8d63-2022f93fd1b7/a845a094e7eb46046fd956d6a03cc537.jpg"
+)
+
+
+def _make_sample_jpeg(w: int = 256, h: int = 320, seed: int = 7) -> bytes:
+    rng = np.random.default_rng(seed)
+    img = np.full((h, w, 3), (210, 175, 155), dtype=np.uint8)
+    # Draw synthetic portrait silhouette (head + torso)
+    cv2.ellipse(img, (w // 2, h // 3), (w // 5, h // 6), 0, 0, 360, (225, 182, 160), -1)
+    cv2.ellipse(img, (w // 2, int(h * 0.78)), (w // 3, h // 4), 0, 0, 360, (55, 70, 95), -1)
+    noise = rng.integers(-6, 7, size=img.shape)
+    img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(img).save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _reset_pro_manager() -> None:
+    pro_model_manager.shutdown()
+    pro_model_manager._verified_sha256.clear()
+    pro_model_manager._errors.clear()
+
+
+# ---------------------------------------------------------------------------
+# 1. Pure Unit Tests for Pro Model Math & Postprocessing
+# ---------------------------------------------------------------------------
+
+
+def test_colornet_lut3d_strip_layout_and_png_encoding():
+    size = 33
+    grid = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    # Identity LUT of shape (3, b, g, r)
+    bb, gg, rr = np.meshgrid(grid, grid, grid, indexing="ij")
+    lut = np.stack([rr, gg, bb], axis=0)  # (3, 33, 33, 33)
+
+    strip = lut3d_to_strip_rgb(lut)
+    assert strip.shape == (33, 1089, 3)
+    assert strip.dtype == np.uint8
+
+    # Check exact pixel coordinate x = b*33 + r, y = g
+    for r_i, g_i, b_i in [(0, 0, 0), (32, 0, 0), (0, 32, 0), (0, 0, 32), (16, 8, 24)]:
+        px = strip[g_i, b_i * 33 + r_i]
+        expected = np.round(np.array([r_i, g_i, b_i], dtype=np.float32) / 32.0 * 255.0).astype(np.uint8)
+        np.testing.assert_array_equal(px, expected)
+
+    data_url = lut3d_to_strip_png_data_url(lut)
+    assert data_url.startswith("data:image/png;base64,")
+    raw = base64.b64decode(data_url.split(",", 1)[1])
+    decoded = np.array(Image.open(io.BytesIO(raw)))
+    assert decoded.shape == (33, 1089, 3)
+    np.testing.assert_array_equal(decoded, strip)
+
+
+def test_parsematte_postprocess_interior_opacity_and_glasses():
+    h, w = 128, 128
+    rgb01 = np.full((h, w, 3), 0.72, dtype=np.float32)
+    # Dark opaque eyeglass rim vs transparent skin-colored lens region
+    rgb01[47:51, 46:82] = 0.06
+    probs = np.zeros((11, h, w), dtype=np.float32)
+    # Background everywhere, foreground faceSkin in center 60x60 box
+    probs[0] = 1.0
+    probs[0, 34:94, 34:94] = 0.0
+    probs[1, 34:94, 34:94] = 1.0
+
+    # Simulate a dark-interior hole in raw alpha inside the eroded core
+    alpha_raw = np.zeros((h, w), dtype=np.float32)
+    alpha_raw[34:94, 34:94] = 1.0
+    alpha_raw[58:70, 58:70] = 0.2
+
+    # Simulate glasses union over rim + transparent lens below rim
+    glasses = np.zeros((2, h, w), dtype=np.float32)
+    glasses[0, 47:51, 46:82] = 0.95  # rim
+    glasses[1, 51:66, 48:80] = 0.90  # lens
+
+    alpha_safe, m_frame, m_lens, skin_w = postprocess_alpha_and_glasses_np(
+        rgb01, probs, glasses, alpha_raw, erode_px=7
+    )
+    # Interior opacity fill must repair the dark hole to 1.0 while keeping outside bg = 0.0
+    assert float(alpha_safe[64, 64]) == pytest.approx(1.0, abs=1e-4)
+    assert float(alpha_safe[10, 10]) == pytest.approx(0.0, abs=1e-4)
+    # Frame pixels attenuate faceSkin to ~0, deep transparent lens pixels attenuate to ~0.5
+    assert float(skin_w[49, 64]) < 0.1
+    assert 0.4 <= float(skin_w[62, 64]) <= 0.65
+    assert float(m_frame[49, 64]) > 0.8
+    assert float(m_lens[62, 64]) > 0.8
+
+
+def test_retouchnet_neutral_gray_piecewise_encoding():
+    arr = np.array([0.0, 0.25, 0.5, 0.75, 1.0], dtype=np.float32)
+    enc = encode_neutral_gray_u8(arr)
+    assert enc.dtype == np.uint8
+    assert int(enc[0]) == 0
+    assert int(enc[2]) == 128  # EXACT 0.5 -> 128 neutral gray (zero DC tint shift!)
+    assert int(enc[4]) == 255
+    assert int(enc[1]) == 64
+    assert 191 <= int(enc[3]) <= 192
+
+
+# ---------------------------------------------------------------------------
+# 2. Pro Model Registry: Auto Mode, SHA-256 Verification, Rollback Flag
+# ---------------------------------------------------------------------------
+
+
+def test_pro_models_auto_mode_missing_and_tampered_weights(tmp_path, monkeypatch):
+    _reset_pro_manager()
+    monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(tmp_path))
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+
+    try:
+        assert not pro_model_manager.is_active("colornet_pro")
+        assert not pro_model_manager.is_active("parsematte_pro")
+        assert not pro_model_manager.is_active("retouchnet_pro")
+
+        # Write a >10KB corrupted weight file with the expected filename
+        bad_file = tmp_path / PRO_MODEL_SPECS["colornet_pro"]["default_filename"]
+        bad_file.write_bytes(b"corrupted-onnx-payload" * 1024)
+
+        # In auto mode, SHA-256 mismatch safely disables the model without crashing
+        assert not pro_model_manager.is_active("colornet_pro")
+        status = pro_model_manager.status_report()
+        assert status["colornet_pro"]["active"] is False
+        assert status["colornet_pro"]["error"] and "SHA-256 mismatch" in status["colornet_pro"]["error"]
+
+        # In forced mode (CEIVI_USE_PRO_MODELS=1), tampered weights fail closed
+        monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "1")
+        with pytest.raises(StrictModelUnavailableError):
+            pro_model_manager.require_session("colornet_pro")
+    finally:
+        _reset_pro_manager()
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-End Test Using Real Downloaded FP16 ONNX Weights (when present)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (REAL_PRO_WEIGHTS_DIR / "parsematte_tiny_512.fp16.onnx").exists()
+    or not (REAL_PRO_WEIGHTS_DIR / "retouchnet_pro_512.fp16.onnx").exists()
+    or not (REAL_PRO_WEIGHTS_DIR / "colornet_pro_lut_4ch.fp16.onnx").exists(),
+    reason="Real trained Pro FP16 ONNX weights not staged in /tmp/ceivi_pro_weights",
+)
+def test_real_pro_onnx_end_to_end_pipeline(tmp_path, monkeypatch):
+    _reset_pro_manager()
+    monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(REAL_PRO_WEIGHTS_DIR))
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "off")
+    monkeypatch.setattr(cache_store, "cache_dir", tmp_path / "cache")
+    cache_store.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_store._memory.clear()
+
+    photo_bytes = (
+        REAL_PORTRAIT_PHOTO.read_bytes() if REAL_PORTRAIT_PHOTO.exists() else _make_sample_jpeg(512, 640)
+    )
+
+    try:
+        # 1. Verify all 3 Pro models pass SHA-256 and activate automatically
+        assert pro_model_manager.is_active("colornet_pro", style=0)
+        assert pro_model_manager.is_active("parsematte_pro")
+        assert pro_model_manager.is_active("retouchnet_pro")
+
+        # 2. Verify legacy model residency suppression when Pro models are active
+        assert not model_manager.is_resident("easyportrait_face_parsing")
+        assert not model_manager.is_resident("mediapipe_selfie_multiclass")
+        assert not model_manager.is_resident("modnet_portrait_matting")
+        assert not model_manager.is_resident("abpn_retouch_generator")
+        assert not model_manager.is_resident("abpn_local_detection")
+        assert not model_manager.is_resident("abpn_local_inpainting")
+        assert model_manager.is_resident("mediapipe_face_landmarker")
+        # migan_inpaint is resident on CUDA (resident_on_cuda=True) and on-demand on CPU
+        assert model_manager.is_resident("migan_inpaint") == (model_manager.device_info.device == "cuda")
+
+        # 3. Verify instant rollback via CEIVI_USE_PRO_MODELS=0
+        monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "0")
+        assert not pro_model_manager.is_active("colornet_pro")
+        assert not pro_model_manager.is_active("parsematte_pro")
+        assert not pro_model_manager.is_active("retouchnet_pro")
+        monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+
+        with TestClient(app) as client:
+            # 4. /api/health reports Pro features & active_engines while preserving legacy contract
+            h = client.get("/api/health")
+            assert h.status_code == 200
+            hd = h.json()
+            assert hd["status"] in ("ok", "degraded")
+            assert len(hd["open_source_models"]) == 13
+            assert hd["pro_models"]["colornet_pro"]["loaded"] is True
+            assert hd["pro_models"]["parsematte_pro"]["loaded"] is True
+            assert hd["pro_models"]["retouchnet_pro"]["loaded"] is True
+            # Superseded legacy models must NOT appear in missing_required_models when Pro is active
+            for superseded in (
+                "easyportrait_face_parsing",
+                "mediapipe_selfie_multiclass",
+                "modnet_portrait_matting",
+                "abpn_retouch_generator",
+                "abpn_local_detection",
+                "abpn_local_inpainting",
+            ):
+                assert superseded not in hd["missing_required_models"]
+            assert hd["features"]["proColor"] is True
+            assert hd["features"]["proParseMatte"] is True
+            assert hd["features"]["proRetouch"] is True
+            assert hd["active_engines"]["color"] == "colornet_pro"
+            assert hd["active_engines"]["parsing"] == "parsematte_pro"
+            assert hd["active_engines"]["matting"] == "parsematte_pro"
+            assert hd["active_engines"]["retouch"] == "retouchnet_pro"
+
+            # 5. /api/auto-color with ColorNet-Pro styles 0 & 1 produces sliders + 1089x33 PNG LUT strip
+            r0 = client.post(
+                "/api/auto-color",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+                data={"style": "0"},
+            )
+            assert r0.status_code == 200, r0.text
+            d0 = r0.json()
+            assert d0["engine"] == "colornet_pro"
+            assert d0["style"] == 0
+            assert isinstance(d0["aiLutDataUrl"], str) and d0["aiLutDataUrl"].startswith("data:image/png;base64,")
+            lut_img = Image.open(io.BytesIO(base64.b64decode(d0["aiLutDataUrl"].split(",", 1)[1])))
+            assert lut_img.size == (1089, 33)
+
+            if (REAL_PRO_WEIGHTS_DIR / "colornet_pro_lut_s1_4ch.fp16.onnx").exists():
+                r1 = client.post(
+                    "/api/auto-color",
+                    files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+                    data={"style": "1"},
+                )
+                assert r1.status_code == 200
+                d1 = r1.json()
+                assert d1["engine"] == "colornet_pro"
+                assert d1["style"] == 1
+                assert d1["aiLutDataUrl"] != d0["aiLutDataUrl"]
+
+            # 6. /api/analyze/portrait runs ParseMatte-Pro + RetouchNet-Pro and preserves exact 15 masks
+            rp = client.post(
+                "/api/analyze/portrait",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rp.status_code == 200, rp.text
+            dp = rp.json()
+            assert len(dp["masks"]) == 15
+            for key in (
+                "person",
+                "skin",
+                "faceSkin",
+                "bodySkin",
+                "hair",
+                "clothes",
+                "background",
+                "eyes",
+                "lips",
+                "teeth",
+                "eyebrows",
+                "undereye",
+                "nasolabial",
+                "forehead",
+                "neck",
+            ):
+                assert key in dp["masks"]
+            assert dp["deltas"]["neutralGrayDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["blemishDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["wrinkleDelta"].startswith("/api/cache/")
+
+            # Fetch generated neutralGrayDelta and verify corner background pixel stays neutral (~128)
+            ng_res = client.get(dp["deltas"]["neutralGrayDelta"])
+            assert ng_res.status_code == 200
+            ng_arr = np.array(Image.open(io.BytesIO(ng_res.content)))
+            assert ng_arr.ndim in (2, 3)
+            corner = ng_arr[0, 0]
+            assert np.all(np.abs(np.asarray(corner, dtype=np.int32) - 128) <= 2)
+
+            # 7. /api/matting runs through ParseMatte-Pro directly
+            rm = client.post(
+                "/api/matting",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rm.status_code == 200, rm.text
+            dm = rm.json()
+            assert dm["alphaMatteUrl"].startswith("/api/cache/")
+            assert dm["decontaminatedFgUrl"].startswith("/api/cache/")
+            alpha_res = client.get(dm["alphaMatteUrl"])
+            assert alpha_res.status_code == 200
+    finally:
+        _reset_pro_manager()
+
+
+# ---------------------------------------------------------------------------
+# 4. /free Login-Free Single-Photo Trial Auth, Isolation & Unlimited Quota
+# ---------------------------------------------------------------------------
+
+
+def _setup_account_mode_env(tmp_path, monkeypatch) -> None:
+    db_file = tmp_path / "data" / "ceivi.db"
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "account")
+    monkeypatch.setenv("CEIVI_SESSION_SECRET", "unit-test-secret-for-free-trial-0123456789")
+    monkeypatch.setenv("CEIVI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CEIVI_DATABASE_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("CEIVI_FREE_TRIAL_ENABLED", "1")
+    monkeypatch.setenv("CEIVI_FREE_TRIAL_DAILY_LIMIT", "0")
+    monkeypatch.setenv("CEIVI_FREE_TRIAL_RATE_PER_MIN", "30")
+    monkeypatch.setenv("CEIVI_FREE_TRIAL_MAX_UPLOAD_MB", "20")
+    monkeypatch.setattr(cache_store, "cache_dir", tmp_path / "cache")
+    cache_store.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_store._memory.clear()
+    free_trial_guard.reset()
+    db.close()
+    db.configure(f"sqlite:///{db_file}")
+
+
+def test_free_trial_guest_flow_isolation_and_unlimited_quota(tmp_path, monkeypatch):
+    _reset_pro_manager()
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "0")
+    _setup_account_mode_env(tmp_path, monkeypatch)
+
+    try:
+        client_a = TestClient(app)
+        client_b = TestClient(app)
+        ip_headers = {"CF-Connecting-IP": "203.0.113.42"}
+
+        # 1. Public status endpoint reports unlimited free trial
+        st = client_a.get("/api/free/status", headers=ip_headers)
+        assert st.status_code == 200
+        sd = st.json()
+        assert sd["enabled"] is True
+        assert sd["unlimited"] is True
+
+        # 2. Mint two independent guest sessions from the EXACT SAME IP (NAT / shared Wi-Fi)
+        s_a = client_a.post("/api/free/session", headers=ip_headers)
+        assert s_a.status_code == 200
+        assert FREE_GUEST_COOKIE in s_a.cookies
+        da = s_a.json()
+        assert da["unlimited"] is True
+        assert da["dailyLimit"] == 0
+        assert da["remaining"] is None
+
+        s_b = client_b.post("/api/free/session", headers=ip_headers)
+        assert s_b.status_code == 200
+        db_meta = s_b.json()
+        assert db_meta["ipTag"] == da["ipTag"]
+        assert db_meta["guestId"] != da["guestId"]
+
+        # 3. Guest is STRICTLY blocked (401) from account / project / admin endpoints
+        for forbidden_path in ("/api/projects", "/api/auth/me", "/api/admin/users"):
+            resp = client_a.get(forbidden_path, headers=ip_headers)
+            assert resp.status_code == 401, f"Guest must be blocked from {forbidden_path}, got {resp.status_code}"
+
+        # 4. Guest A can run auto-color & portrait analysis (sync + async job) and fetch OWN cache
+        img_bytes = _make_sample_jpeg(240, 300, seed=11)
+        ac = client_a.post(
+            "/api/auto-color",
+            files={"image": ("test.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert ac.status_code == 200, ac.text
+        assert "exposure" in ac.json()
+
+        pa = client_a.post(
+            "/api/analyze/portrait",
+            files={"image": ("test.jpg", img_bytes, "image/jpeg")},
+            data={"deep_retouch": "true"},  # Must be ignored for guests
+            headers=ip_headers,
+        )
+        assert pa.status_code == 200, pa.text
+        pad = pa.json()
+        assert len(pad["masks"]) == 15
+        # Guest deep_retouch must NOT be applied
+        assert pad.get("deepRetouch") is None
+        assert "deepRetouchDelta" not in pad["deltas"]
+
+        own_mask_url = pad["masks"]["person"]
+        assert f"g_{da['ipTag']}_{da['guestId']}_" in own_mask_url
+        assert client_a.get(own_mask_url, headers=ip_headers).status_code == 200
+
+        # 5. Guest B (same IP, different guestId) CANNOT read Guest A's cache artifacts -> 403!
+        cross_guest = client_b.get(own_mask_url, headers=ip_headers)
+        assert cross_guest.status_code == 403
+
+        # 6. Guest A CANNOT read an account user's cache namespace -> 403!
+        u_dir = cache_store.cache_dir / "u_victimuser_portrait_abc"
+        u_dir.mkdir(parents=True, exist_ok=True)
+        (u_dir / "mask_person.png").write_bytes(b"secret")
+        assert client_a.get("/api/cache/u_victimuser_portrait_abc/mask_person.png", headers=ip_headers).status_code == 403
+
+        # 7. Async job submission & job ownership isolation between Guest A and Guest B
+        img_bytes_2 = _make_sample_jpeg(220, 280, seed=22)
+        job_res = client_a.post(
+            "/api/analyze/portrait/jobs",
+            files={"image": ("test2.jpg", img_bytes_2, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert job_res.status_code in (200, 202)
+        job_id = job_res.json()["jobId"]
+        assert client_a.get(f"/api/jobs/{job_id}", headers=ip_headers).status_code == 200
+        assert client_b.get(f"/api/jobs/{job_id}", headers=ip_headers).status_code == 404
+
+        # 8. Unlimited daily quota allows repeated photos without daily 429
+        for idx in range(5):
+            r = client_a.post(
+                "/api/auto-color",
+                files={"image": (f"p{idx}.jpg", _make_sample_jpeg(160, 200, seed=100 + idx), "image/jpeg")},
+                headers=ip_headers,
+            )
+            assert r.status_code == 200
+
+        # 9. Tampered guest cookie is rejected with 401
+        bad_client = TestClient(app)
+        bad_client.cookies.set(FREE_GUEST_COOKIE, "fake.tampered.token")
+        assert bad_client.post(
+            "/api/auto-color",
+            files={"image": ("t.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        ).status_code == 401
+
+        # 10. Burst rate limit guard & oversize upload guard still protect GPU
+        monkeypatch.setenv("CEIVI_FREE_TRIAL_MAX_UPLOAD_MB", "2")
+        big_payload = b"\xff\xd8" + b"\x00" * (2 * 1024 * 1024 + 64)
+        oversize = client_a.post(
+            "/api/auto-color",
+            files={"image": ("huge.jpg", big_payload, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert oversize.status_code == 413
+
+        monkeypatch.setenv("CEIVI_FREE_TRIAL_MAX_UPLOAD_MB", "20")
+        free_trial_guard.reset()
+        monkeypatch.setenv("CEIVI_FREE_TRIAL_RATE_PER_MIN", "2")
+        assert client_a.post(
+            "/api/auto-color",
+            files={"image": ("r1.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        ).status_code == 200
+        assert client_a.post(
+            "/api/auto-color",
+            files={"image": ("r2.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        ).status_code == 200
+        burst_blocked = client_a.post(
+            "/api/auto-color",
+            files={"image": ("r3.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert burst_blocked.status_code == 429
+
+        # 11. Master kill switch CEIVI_FREE_TRIAL_ENABLED=0 disables /free cleanly
+        monkeypatch.setenv("CEIVI_FREE_TRIAL_ENABLED", "0")
+        assert client_a.post("/api/free/session", headers=ip_headers).status_code == 404
+        assert client_a.post(
+            "/api/auto-color",
+            files={"image": ("off.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        ).status_code == 401
+    finally:
+        free_trial_guard.reset()
+        db.close()
+        _reset_pro_manager()

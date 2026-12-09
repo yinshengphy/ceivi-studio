@@ -285,6 +285,27 @@ class ModelManager:
 
     def is_resident(self, name: str) -> bool:
         spec = MODEL_SPECS[name]
+        # Skip residency for legacy models superseded by active self-trained Pro models
+        from core.pro_models import pro_model_manager
+
+        if name in ("easyportrait_face_parsing", "mediapipe_selfie_multiclass") and pro_model_manager.is_active(
+            "parsematte_pro"
+        ):
+            return False
+        if name in (
+            "birefnet_matting",
+            "ben2_matting",
+            "birefnet_lite_matting",
+            "modnet_portrait_matting",
+        ) and pro_model_manager.is_matting_active():
+            return False
+        if name in (
+            "abpn_retouch_generator",
+            "abpn_local_detection",
+            "abpn_local_inpainting",
+        ) and pro_model_manager.is_active("retouchnet_pro"):
+            return False
+
         # Never treat an inactive matting engine as resident (e.g. skip BiRefNet when MODNet is selected).
         if name in ("birefnet_matting", "ben2_matting", "birefnet_lite_matting", "modnet_portrait_matting"):
             if name not in required_model_names_for_device(self.device_info):
@@ -309,10 +330,12 @@ class ModelManager:
         return 0.0
 
     def current_estimated_vram_mb(self) -> int:
+        from core.pro_models import pro_model_manager
+
         total = 0
         for name in self._instances:
             total += int(MODEL_SPECS[name].get("estimated_vram_mb", 0))
-        return total
+        return total + pro_model_manager.current_estimated_vram_mb()
 
     def _evict_non_resident_if_needed(self, incoming_vram_mb: int) -> None:
         """Keep active memory/VRAM strictly below GPU VRAM or CPU RAM budget."""
@@ -336,6 +359,8 @@ class ModelManager:
 
     def _evict_cuda_models_locked(self, exclude: Sequence[str] = ()) -> List[str]:
         """Evict loaded CUDA sessions (including CUDA residents) while keeping CPU models loaded."""
+        from core.pro_models import pro_model_manager
+
         excluded = set(exclude)
         evicted: List[str] = []
         for name in list(self._instances.keys()):
@@ -344,6 +369,8 @@ class ModelManager:
             if self._providers_used.get(name) == "CUDAExecutionProvider":
                 if self.unload_model(name):
                     evicted.append(name)
+        for pro_key in pro_model_manager.unload_cuda_models(exclude=exclude):
+            evicted.append(f"pro:{pro_key}")
         return evicted
 
     def unload_cuda_models(self, exclude: Sequence[str] = ()) -> List[str]:
@@ -485,10 +512,16 @@ class ModelManager:
                 if MODEL_SPECS[name]["engine"] == "onnxruntime" and name in self._instances:
                     self._warmup_onnx_session(name, self._instances[name])
 
+        # Warm optional self-trained Pro models when verified weights are present
+        from core.pro_models import pro_model_manager
+
+        pro_model_manager.warmup_active_models()
+
     def schedule_rewarm_residents(self, names: Sequence[str]) -> bool:
         """Asynchronously re-load evicted resident CUDA models so subsequent calls stay 0-latency."""
+        has_pro = any(n.startswith("pro:") for n in names)
         targets = [n for n in names if n in MODEL_SPECS and self.is_resident(n) and not self.is_loaded(n)]
-        if not targets or self.device_info.device != "cuda":
+        if (not targets and not has_pro) or self.device_info.device != "cuda":
             return False
         with self._rewarm_lock:
             if self._rewarm_active:
@@ -505,6 +538,10 @@ class ModelManager:
                         sess = self.get_model(name)
                         if sess is not None and MODEL_SPECS[name]["engine"] == "onnxruntime":
                             self._warmup_onnx_session(name, sess)
+                if has_pro and not (self.is_loaded("retouchformer") and not self.resident_all_enabled()):
+                    from core.pro_models import pro_model_manager
+
+                    pro_model_manager.warmup_active_models()
             except Exception as exc:
                 logger.debug("Background resident re-warm skipped: %s", exc)
             finally:
@@ -704,6 +741,9 @@ class ModelManager:
         """Explicitly close MediaPipe & ONNX sessions to avoid shutdown warnings."""
         for name in list(self._instances.keys()):
             self.unload_model(name)
+        from core.pro_models import pro_model_manager
+
+        pro_model_manager.shutdown()
 
 
 model_manager = ModelManager()

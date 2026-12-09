@@ -12,6 +12,7 @@ import {
 } from '../../types/recipe';
 import {
   buildCurveLut256,
+  composeLutStripsRgba,
   computeLut3DSampleCoords,
   createIdentityLutStripRgba,
   evaluateMonotoneCubicSpline,
@@ -215,6 +216,47 @@ describe('3D LUT Strip (1089x33) Coordinate Mapping & Trilinear Sampling', () =>
     expect(or).toBeCloseTo(0.8, 2);
     expect(og).toBeCloseTo(0.6, 2);
     expect(ob).toBeCloseTo(0.25, 2);
+  });
+
+  it('composes two 33^3 LUT strips in sequence L_style(L_ai(x)) accurately (Option A)', () => {
+    const aiLut = new Uint8Array(LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 4);
+    const styleLut = new Uint8Array(LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 4);
+
+    for (let g = 0; g < 33; g++) {
+      for (let b = 0; b < 33; b++) {
+        for (let r = 0; r < 33; r++) {
+          const { x, y } = lut3DIndexToPixel(r, g, b);
+          const idx = (y * LUT_STRIP_WIDTH + x) * 4;
+          const rn = r / 32;
+          const gn = g / 32;
+          const bn = b / 32;
+          // L_ai: brighten R by +0.15, darken B by -0.10
+          aiLut[idx] = Math.round(Math.min(1, rn + 0.15) * 255);
+          aiLut[idx + 1] = Math.round(gn * 255);
+          aiLut[idx + 2] = Math.round(Math.max(0, bn - 0.1) * 255);
+          aiLut[idx + 3] = 255;
+          // L_style: swap R and G, keep B
+          styleLut[idx] = Math.round(gn * 255);
+          styleLut[idx + 1] = Math.round(rn * 255);
+          styleLut[idx + 2] = Math.round(bn * 255);
+          styleLut[idx + 3] = 255;
+        }
+      }
+    }
+
+    // Full composition: (0.4, 0.2, 0.6) -> L_ai -> (0.55, 0.2, 0.5) -> L_style -> (0.2, 0.55, 0.5)
+    const composed = composeLutStripsRgba(aiLut, 1.0, styleLut, 1.0);
+    const [cr, cg, cb] = sampleLutStripTrilinear(composed, 0.4, 0.2, 0.6);
+    expect(cr).toBeCloseTo(0.2, 2);
+    expect(cg).toBeCloseTo(0.55, 2);
+    expect(cb).toBeCloseTo(0.5, 2);
+
+    // Partial blend: aiAlpha=1.0, styleAlpha=0.5 -> midpoint between (0.55, 0.2, 0.5) and (0.2, 0.55, 0.5)
+    const halfStyle = composeLutStripsRgba(aiLut, 1.0, styleLut, 0.5);
+    const [hr, hg, hb] = sampleLutStripTrilinear(halfStyle, 0.4, 0.2, 0.6);
+    expect(hr).toBeCloseTo(0.375, 2);
+    expect(hg).toBeCloseTo(0.375, 2);
+    expect(hb).toBeCloseTo(0.5, 2);
   });
 });
 

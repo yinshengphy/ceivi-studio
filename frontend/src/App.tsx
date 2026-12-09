@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { Loader2 } from 'lucide-react';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { EditorScreen } from './features/editor/EditorScreen';
+import { FreeTrialScreen } from './features/free/FreeTrialScreen';
 import { HomeScreen } from './features/home/HomeScreen';
 import { sharedPresetThumbRenderer } from './features/presets/thumbnailRenderer';
 import { ProjectScreen } from './features/projects/ProjectScreen';
@@ -11,7 +12,12 @@ import { useAuthStore } from './store/useAuthStore';
 import { useEditorStore } from './store/useEditorStore';
 import { ToastContainer } from './ui';
 
+function isFreeTrialRoute(): boolean {
+  return typeof window !== 'undefined' && /^\/free(?:\/|$)/.test(window.location.pathname);
+}
+
 export function App(): React.ReactElement {
+  const freeMode = isFreeTrialRoute();
   const authMode = useAuthStore((s) => s.authMode);
   const authStatus = useAuthStore((s) => s.status);
   const userId = useAuthStore((s) => s.user?.id ?? null);
@@ -27,16 +33,19 @@ export function App(): React.ReactElement {
   useEffect(() => {
     // Clear the legacy address setting after upgrading to the built-in API.
     platform.setSetting('ceivi.apiBase', null);
-    void bootstrapAuth();
+    if (!freeMode) {
+      void bootstrapAuth();
+    }
     void checkBackendHealth();
     const unsubBack = platform.onBackButton(() => useEditorStore.getState().handleBack());
     return () => {
       unsubBack();
       sharedPresetThumbRenderer.dispose();
     };
-  }, [bootstrapAuth, checkBackendHealth]);
+  }, [freeMode, bootstrapAuth, checkBackendHealth]);
 
   useEffect(() => {
+    if (freeMode) return;
     if (authStatus !== 'authenticated') return;
     if (authMode === 'account') {
       void loadProjects();
@@ -44,9 +53,16 @@ export function App(): React.ReactElement {
     } else if (authMode === 'off') {
       void loadLibrary();
     }
-  }, [authMode, authStatus, userId, loadProjects, loadLibrary, checkBackendHealth]);
+  }, [freeMode, authMode, authStatus, userId, loadProjects, loadLibrary, checkBackendHealth]);
 
   const renderScreen = () => {
+    if (freeMode) {
+      if (route === 'editor' && activePhoto?.freeTrial) {
+        return <EditorScreen />;
+      }
+      return <FreeTrialScreen />;
+    }
+
     if (authStatus === 'checking') {
       return (
         <div

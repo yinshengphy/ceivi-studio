@@ -234,10 +234,40 @@ export const aiClient = {
     return { ...res, resultUrl: resolveAssetUrl(res.resultUrl) ?? '' };
   },
 
-  async runAutoColor(image: Blob, signal?: AbortSignal): Promise<AutoColorResponse> {
+  async runAutoColor(image: Blob, signal?: AbortSignal, style?: number): Promise<AutoColorResponse> {
     const fd = new FormData();
     fd.append('image', image, 'source.jpg');
+    if (style !== undefined && (style === 0 || style === 1 || style === 2)) {
+      fd.append('style', String(style));
+    }
     return postForm<AutoColorResponse>(API_ENDPOINTS.AUTO_COLOR, fd, 60_000, signal);
+  },
+
+  async initFreeTrialSession(signal?: AbortSignal): Promise<{
+    enabled: boolean;
+    guestId: string;
+    ipTag: string;
+    dailyLimit: number;
+    unlimited: boolean;
+    remaining: number | null;
+    maxUploadMb: number;
+    ratePerMinute: number;
+  }> {
+    const res = await fetchWithTimeout(API_ENDPOINTS.FREE_SESSION, { method: 'POST' }, 10_000, signal);
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      throw new AiClientError(API_ENDPOINTS.FREE_SESSION, res.status, detail);
+    }
+    return (await res.json()) as {
+      enabled: boolean;
+      guestId: string;
+      ipTag: string;
+      dailyLimit: number;
+      unlimited: boolean;
+      remaining: number | null;
+      maxUploadMb: number;
+      ratePerMinute: number;
+    };
   },
 };
 

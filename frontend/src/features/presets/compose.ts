@@ -294,6 +294,10 @@ export function layerUserColor(presetColor: ColorSettings, user: ColorSettings):
   }
   out.bw = Boolean(presetColor.bw || user.bw);
   if (user.wbPreset !== 'as_shot') out.wbPreset = user.wbPreset;
+  if (user.aiLutDataUrl) {
+    out.aiLutDataUrl = user.aiLutDataUrl;
+    out.aiLutIntensity = user.aiLutIntensity ?? 100;
+  }
   return out;
 }
 

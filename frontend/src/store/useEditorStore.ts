@@ -124,6 +124,8 @@ export interface ActivePhotoSession {
   serverTaskId?: string;
   serverProjectId?: string;
   serverOriginalUrl?: string;
+  /** Set when opened inside the login-free /free single-photo trial flow (in-memory only). */
+  freeTrial?: boolean;
 }
 
 export type AiTaskKind = null | 'autoColor' | 'inpaint' | 'matting' | 'deepRetouch';
@@ -206,6 +208,7 @@ interface EditorStoreState {
   // Actions: Library & photo lifecycle
   loadLibrary: () => Promise<void>;
   importPhotos: (picked: PickedImage[]) => Promise<void>;
+  openFreeTrialPhoto: (picked: PickedImage) => Promise<void>;
   openPhoto: (id: string) => Promise<void>;
   deletePhoto: (id: string) => Promise<void>;
 
@@ -232,7 +235,7 @@ interface EditorStoreState {
   setCurvePoints: (channel: CurveChannel, points: CurvePoint[], record?: boolean) => void;
   setHslValue: (color: HslColor, prop: 'h' | 's' | 'l', value: number, record?: boolean) => void;
   resetProAdjust: () => void;
-  runAutoColor: (opts?: { resetPreset?: boolean }) => Promise<void>;
+  runAutoColor: (opts?: { resetPreset?: boolean; style?: number }) => Promise<void>;
 
   // Actions: Background
   setBackgroundMode: (mode: BackgroundMode, extra?: Partial<BackgroundSettings>) => void;
@@ -279,6 +282,7 @@ interface EditorStoreState {
 }
 
 // Module-level transient resources (non-serializable blobs, object URLs, abort controllers)
+let activeOriginalBlob: Blob | null = null;
 let activeProxyBlob: Blob | null = null;
 let activeAnalysisBlobCache: { photoId: string; blob: Blob } | null = null;
 let portraitAbort: AbortController | null = null;
@@ -422,7 +426,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       saveTimer = null;
       const st = get();
       const photo = st.activePhoto;
-      if (!photo) return;
+      if (!photo || photo.freeTrial) return;
       const now = Date.now();
       if (photo.serverTaskId) {
         void accountClient
@@ -627,7 +631,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       if (cur) {
         if (cur.serverTaskId) {
           void accountClient.updateTask(cur.serverTaskId, { recipe: presentRecipe }).catch(() => {});
-        } else {
+        } else if (!cur.freeTrial) {
           // Flush final recipe synchronously before leaving editor
           const record: PhotoRecord = {
             id: cur.id,
@@ -646,6 +650,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
       }
+      activeOriginalBlob = null;
       activeProxyBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
@@ -664,7 +669,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           aiTaskLoading: null,
           eraseHasStrokes: false,
           library:
-            cur && !cur.serverTaskId
+            cur && !cur.serverTaskId && !cur.freeTrial
               ? s.library
                   .map((entry) =>
                     entry.record.id === cur.id
@@ -697,6 +702,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
       }
+      activeOriginalBlob = null;
       activeProxyBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
@@ -772,6 +778,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
       }
+      activeOriginalBlob = null;
       activeProxyBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
@@ -891,6 +898,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
       }
+      activeOriginalBlob = null;
       activeProxyBlob = null;
       activeAnalysisBlobCache = null;
       set(() => {
@@ -1034,6 +1042,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           revokeUrlSafe(prev.thumbUrl);
         }
 
+        activeOriginalBlob = null;
         activeProxyBlob = proxyBlob;
         activeAnalysisBlobCache = null;
 
@@ -1253,6 +1262,107 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }
     },
 
+    async openFreeTrialPhoto(picked) {
+      portraitAbort?.abort();
+      mattingAbort?.abort();
+      portraitAbort = null;
+      mattingAbort = null;
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+
+      set({ importing: true });
+      const proxyLongEdge = computeProxyLongEdge(detectDeviceClass(), getMaxTextureSize());
+      try {
+        const imported = await importImage(picked.blob, proxyLongEdge);
+        const id = makeId('free');
+        const now = Date.now();
+
+        const prev = get().activePhoto;
+        if (prev) {
+          revokeUrlSafe(prev.proxyUrl);
+          revokeUrlSafe(prev.thumbUrl);
+        }
+
+        activeOriginalBlob = imported.original;
+        activeProxyBlob = imported.proxy.blob;
+        activeAnalysisBlobCache = null;
+
+        const proxyUrl = URL.createObjectURL(imported.proxy.blob);
+        const thumbUrl = URL.createObjectURL(imported.thumb.blob);
+        const recipe = createDefaultRecipe();
+
+        const session: ActivePhotoSession = {
+          id,
+          name: picked.name || 'photo.jpg',
+          width: imported.width,
+          height: imported.height,
+          proxyWidth: imported.proxy.width,
+          proxyHeight: imported.proxy.height,
+          mimeType: imported.mimeType,
+          proxyUrl,
+          thumbUrl,
+          createdAt: now,
+          updatedAt: now,
+          stats: null,
+          aiAssets: createDefaultAiAssets(),
+          mattingStatus: 'idle',
+          deepRetouchApplied: false,
+          freeTrial: true,
+        };
+
+        set(() => {
+          const nav = { route: 'editor' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+          syncBackIntercept(nav);
+          return {
+            ...nav,
+            activePhoto: session,
+            history: createHistory(recipe),
+            comparingOriginal: false,
+            zoom: 1,
+            pan: { x: 0, y: 0 },
+            eraseMode: 'paint',
+            eraseHasStrokes: false,
+            aiTaskLoading: null,
+          };
+        });
+
+        platform.haptic('success');
+
+        // Compute image stats from thumbnail for adaptive presets
+        void (async () => {
+          try {
+            const imgData = await blobToImageData(imported.thumb.blob);
+            const stats = computeImageStats(imgData);
+            if (stats && get().activePhoto?.id === id) {
+              set((s) =>
+                s.activePhoto && s.activePhoto.id === id
+                  ? { activePhoto: { ...s.activePhoto, stats } }
+                  : s
+              );
+            }
+          } catch {
+            /* non-fatal */
+          }
+        })();
+
+        // Immediately run portrait analysis in guest mode (deepRetouch disabled for guests)
+        void get().analyzeCurrentPhoto({ deepRetouch: false });
+      } catch (err) {
+        const heic = err instanceof ImageDecodeError || isLikelyHeic(picked.name, picked.blob.type);
+        get().addToast(
+          'error',
+          heic
+            ? '当前浏览器暂不支持 HEIC 格式，请在相册中转换为 JPG/PNG 后导入'
+            : '照片无法解码，请确认图片格式正常',
+          4200
+        );
+      } finally {
+        set({ importing: false });
+      }
+    },
+
     async openPhoto(id) {
       portraitAbort?.abort();
       mattingAbort?.abort();
@@ -1283,6 +1393,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         revokeUrlSafe(prev.thumbUrl);
       }
 
+      activeOriginalBlob = null;
       activeProxyBlob = proxyBlob;
       activeAnalysisBlobCache = null;
 
@@ -1523,7 +1634,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set({ aiTaskLoading: 'autoColor' });
       try {
         const blob = await getAnalysisBlob(photo.id);
-        const res = await aiClient.runAutoColor(blob);
+        const res = await aiClient.runAutoColor(blob, undefined, opts.style);
         if (get().activePhoto?.id !== photo.id) return;
         const autoKeys: PresetNumericColorKey[] = [
           'temp',
@@ -1566,6 +1677,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           draft.color.blacks = Math.round(res.blacks ?? def.blacks);
           draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
           draft.color.clarity = Math.round(res.clarity ?? def.clarity);
+          draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
+          draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
         }, true);
         platform.haptic('success');
         const label = res.sceneLabel?.trim();
@@ -1859,7 +1972,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async analyzeCurrentPhoto(opts = {}) {
       const photo = get().activePhoto;
       if (!photo) return;
-      const wantDeep = Boolean(opts.deepRetouch);
+      const wantDeep = photo.freeTrial ? false : Boolean(opts.deepRetouch);
       if (
         !opts.force &&
         photo.aiAssets.status === 'ready' &&
@@ -2009,6 +2122,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async getActiveOriginalBlob() {
       const photo = get().activePhoto;
       if (!photo) return null;
+      if (photo.freeTrial) {
+        return activeOriginalBlob ?? activeProxyBlob;
+      }
       if (photo.serverOriginalUrl) {
         try {
           return await fetchAuthorizedBlob(photo.serverOriginalUrl);
@@ -2053,6 +2169,7 @@ export function resetStoreInternals(): void {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  activeOriginalBlob = null;
   activeProxyBlob = null;
   activeAnalysisBlobCache = null;
 }

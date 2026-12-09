@@ -15,6 +15,7 @@ import {
 } from '../types/recipe';
 import {
   buildCurveLut256,
+  composeLutStripsRgba,
   createIdentityLutStripRgba,
   isIdentityCurve,
 } from './curveMath';
@@ -267,6 +268,10 @@ export class CeiviEngine {
   // Reusable URL -> WebGLTexture cache (for deltas, LUTs, bg images, erase mask, etc.)
   private textureCache = new Map<string, CachedTextureEntry>();
   private loadingPromises = new Map<string, Promise<CachedTextureEntry | null>>();
+  // Cached 1089x33 RGBA strips for CPU-side Option A 3D LUT composition (L_style o L_ai)
+  private lutStripRgbaCache = new Map<string, Uint8ClampedArray>();
+  private composedLutTex: WebGLTexture | null = null;
+  private composedLutSig = '';
 
   // Current AI assets & race-free packed mask state
   private aiAssets: PhotoAiAssets | null = null;
@@ -317,7 +322,10 @@ export class CeiviEngine {
     this.fbo3 = null;
     this.fbo4 = null;
     this.baseTex = null;
+    this.composedLutTex = null;
+    this.composedLutSig = '';
     this.textureCache.clear();
+    this.lutStripRgbaCache.clear();
     this.loadingPromises.clear();
     this.maskPackGen++;
     this.committedMaskPackSignature = '';
@@ -461,6 +469,12 @@ export class CeiviEngine {
       LUT_STRIP_HEIGHT,
       createIdentityLutStripRgba()
     );
+    this.composedLutTex = this.createRgbaTexture(
+      LUT_STRIP_WIDTH,
+      LUT_STRIP_HEIGHT,
+      createIdentityLutStripRgba()
+    );
+    this.composedLutSig = '';
     this.curveTex = this.createRgbaTexture(
       256,
       1,
@@ -1024,7 +1038,10 @@ export class CeiviEngine {
 
     if (this.isContextLost()) {
       this.textureCache.clear();
+      this.lutStripRgbaCache.clear();
       this.loadingPromises.clear();
+      this.composedLutTex = null;
+      this.composedLutSig = '';
       return;
     }
 
@@ -1036,6 +1053,7 @@ export class CeiviEngine {
       this.blackTex,
       this.neutralGrayTex,
       this.identityLutTex,
+      this.composedLutTex,
       this.curveTex,
       this.makeupColorTex,
       this.makeupLightTex,
@@ -1048,11 +1066,14 @@ export class CeiviEngine {
       if (tex) gl.deleteTexture(tex);
     }
     this.baseTex = null;
+    this.composedLutTex = null;
+    this.composedLutSig = '';
 
     for (const entry of this.textureCache.values()) {
       gl.deleteTexture(entry.tex);
     }
     this.textureCache.clear();
+    this.lutStripRgbaCache.clear();
     this.loadingPromises.clear();
 
     gl.deleteBuffer(this.quadVbo);
@@ -1450,11 +1471,48 @@ export class CeiviEngine {
     // Update 256x1 4-channel monotone cubic spline texture when curve changes
     this.syncCurveTexture(c.curve);
 
-    // Resolve Style 3D LUT & AI Color Match 3D LUT
+    // Resolve Style 3D LUT, Stage 1b AI 3D LUT (Option A composition), & AI Color Match 3D LUT
     const resolvedStyleLutUrl =
       c.lutDataUrl || (c.lutId ? getLutStripForStyle(c.lutId) : null);
     const styleLutTex = this.getCachedTexture(resolvedStyleLutUrl);
+    const aiLutUrl = c.aiLutDataUrl || null;
+    const aiLutTex = this.getCachedTexture(aiLutUrl);
     const matchLutTex = this.getCachedTexture(c.colorMatch.lutDataUrl);
+
+    const styleAlpha = styleLutTex ? Math.max(0, Math.min(1, (c.lutIntensity ?? 80) / 100)) : 0;
+    const aiAlpha = aiLutTex ? Math.max(0, Math.min(1, (c.aiLutIntensity ?? 100) / 100)) : 0;
+
+    let boundStyleLutTex: WebGLTexture = this.identityLutTex;
+    let hasStyleLut = false;
+    let boundStyleLutIntensity = 0;
+
+    if (styleLutTex && styleAlpha > 1e-4 && aiLutTex && aiAlpha > 1e-4) {
+      const aiRgba = aiLutUrl ? this.lutStripRgbaCache.get(aiLutUrl) : undefined;
+      const styleRgba = resolvedStyleLutUrl ? this.lutStripRgbaCache.get(resolvedStyleLutUrl) : undefined;
+      if (aiRgba && styleRgba && this.composedLutTex) {
+        const compSig = `${aiLutUrl}|${Math.round(aiAlpha * 1000)}|${resolvedStyleLutUrl}|${Math.round(styleAlpha * 1000)}`;
+        if (compSig !== this.composedLutSig) {
+          const composed = composeLutStripsRgba(aiRgba, aiAlpha, styleRgba, styleAlpha);
+          this.uploadRgbaBytes(this.composedLutTex, LUT_STRIP_WIDTH, LUT_STRIP_HEIGHT, composed);
+          this.composedLutSig = compSig;
+        }
+        boundStyleLutTex = this.composedLutTex;
+        hasStyleLut = true;
+        boundStyleLutIntensity = 1.0;
+      } else {
+        boundStyleLutTex = styleLutTex.tex;
+        hasStyleLut = true;
+        boundStyleLutIntensity = styleAlpha;
+      }
+    } else if (styleLutTex && styleAlpha > 1e-4) {
+      boundStyleLutTex = styleLutTex.tex;
+      hasStyleLut = true;
+      boundStyleLutIntensity = styleAlpha;
+    } else if (aiLutTex && aiAlpha > 1e-4) {
+      boundStyleLutTex = aiLutTex.tex;
+      hasStyleLut = true;
+      boundStyleLutIntensity = aiAlpha;
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo4.fbo);
     gl.viewport(0, 0, fbo4.width, fbo4.height);
@@ -1465,7 +1523,7 @@ export class CeiviEngine {
 
     this.bindTex(0, this.fbo3!.tex, p4, 'uInputTex');
     this.bindTex(1, this.curveTex, p4, 'uCurveTex');
-    this.bindTex(2, styleLutTex?.tex ?? this.identityLutTex, p4, 'uStyleLutTex');
+    this.bindTex(2, boundStyleLutTex, p4, 'uStyleLutTex');
     this.bindTex(3, matchLutTex?.tex ?? this.identityLutTex, p4, 'uMatchLutTex');
     this.bindTex(4, this.maskPackATex, p4, 'uMaskA');
     this.bindTex(5, this.maskPackBTex, p4, 'uMaskB');
@@ -1528,9 +1586,9 @@ export class CeiviEngine {
       this.set1f(p4, 'uCgBalance', cg.balance / 100);
     }
 
-    // Dual 3D LUTs
-    this.set1f(p4, 'uHasStyleLut', styleLutTex ? 1 : 0);
-    this.set1f(p4, 'uStyleLutIntensity', (c.lutIntensity ?? 80) / 100);
+    // Dual 3D LUTs (uStyleLutTex binds style LUT, AI LUT, or Option A composed L_style o L_ai)
+    this.set1f(p4, 'uHasStyleLut', hasStyleLut ? 1 : 0);
+    this.set1f(p4, 'uStyleLutIntensity', boundStyleLutIntensity);
     this.set1f(p4, 'uHasMatchLut', matchLutTex ? 1 : 0);
     this.set1f(p4, 'uMatchLutIntensity', (c.colorMatch.intensity ?? 100) / 100);
     this.set1f(p4, 'uMatchSkinProtect', (c.colorMatch.skinProtect ?? 70) / 100);
@@ -1632,6 +1690,7 @@ export class CeiviEngine {
       r.color.lutDataUrl || (r.color.lutId ? getLutStripForStyle(r.color.lutId) : null);
     const urls = [
       styleLutUrl,
+      r.color.aiLutDataUrl ?? null,
       r.color.colorMatch.lutDataUrl,
       r.manual.inpaintResultUrl,
       r.manual.inpaintMaskDataUrl,
@@ -1918,13 +1977,22 @@ export class CeiviEngine {
             const old = this.textureCache.get(oldestKey);
             if (old) this.gl.deleteTexture(old.tex);
             this.textureCache.delete(oldestKey);
+            this.lutStripRgbaCache.delete(oldestKey);
+          }
+        }
+        const w = img.naturalWidth || img.width || 1;
+        const h = img.naturalHeight || img.height || 1;
+        if (w === LUT_STRIP_WIDTH && h === LUT_STRIP_HEIGHT) {
+          const rgba = this.extractMaskChannel(img, LUT_STRIP_WIDTH, LUT_STRIP_HEIGHT);
+          if (rgba) {
+            this.lutStripRgbaCache.set(url, new Uint8ClampedArray(rgba));
           }
         }
         const tex = this.uploadImageTexture(img);
         const entry: CachedTextureEntry = {
           tex,
-          width: img.naturalWidth || img.width || 1,
-          height: img.naturalHeight || img.height || 1,
+          width: w,
+          height: h,
           url,
         };
         this.textureCache.set(url, entry);

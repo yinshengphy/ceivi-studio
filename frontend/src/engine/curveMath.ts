@@ -331,3 +331,64 @@ export function createIdentityLutStripRgba(): Uint8Array {
   }
   return data;
 }
+
+/**
+ * Compose two 33^3 1089x33 RGBA8 3D LUT strips in sequence: `L_out(x) = L_style(L_ai(x))`
+ * with independent intensities `aiAlpha` and `styleAlpha` in [0, 1].
+ *
+ * Implements the Option A composition contract (`stage1b_lut_slot_decision.md`):
+ *   y = (1 - aiAlpha) * x + aiAlpha * L_ai(x)
+ *   L_out(x) = (1 - styleAlpha) * y + styleAlpha * L_style(y)
+ * Runs across all 35,937 grid nodes in < 2ms so `uStyleLutTex` can bind the composed strip
+ * at intensity 1.0 with zero shader modifications and zero conflict with `uMatchLutTex`.
+ */
+export function composeLutStripsRgba(
+  aiRgba: Uint8Array | Uint8ClampedArray,
+  aiAlpha: number,
+  styleRgba: Uint8Array | Uint8ClampedArray,
+  styleAlpha: number,
+  size: number = LUT_3D_SIZE
+): Uint8Array {
+  const stripW = size * size;
+  const maxIdx = size - 1;
+  const a1 = clamp01(aiAlpha);
+  const a2 = clamp01(styleAlpha);
+  const out = new Uint8Array(stripW * size * 4);
+
+  for (let g = 0; g < size; g++) {
+    const xg = g / maxIdx;
+    for (let b = 0; b < size; b++) {
+      const xb = b / maxIdx;
+      for (let r = 0; r < size; r++) {
+        const xr = r / maxIdx;
+        const xPx = b * size + r;
+        const idx = (g * stripW + xPx) * 4;
+
+        // Exact grid node evaluation of L_ai(x)
+        const aiR = aiRgba[idx] / 255;
+        const aiG = aiRgba[idx + 1] / 255;
+        const aiB = aiRgba[idx + 2] / 255;
+
+        const yr = xr * (1 - a1) + aiR * a1;
+        const yg = xg * (1 - a1) + aiG * a1;
+        const yb = xb * (1 - a1) + aiB * a1;
+
+        let outR = yr;
+        let outG = yg;
+        let outB = yb;
+        if (a2 > 0) {
+          const [stR, stG, stB] = sampleLutStripTrilinear(styleRgba, yr, yg, yb, size);
+          outR = yr * (1 - a2) + stR * a2;
+          outG = yg * (1 - a2) + stG * a2;
+          outB = yb * (1 - a2) + stB * a2;
+        }
+
+        out[idx] = Math.round(clamp01(outR) * 255);
+        out[idx + 1] = Math.round(clamp01(outG) * 255);
+        out[idx + 2] = Math.round(clamp01(outB) * 255);
+        out[idx + 3] = 255;
+      }
+    }
+  }
+  return out;
+}

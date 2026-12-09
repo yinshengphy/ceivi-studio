@@ -357,4 +357,145 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       await photoStore.delete(rec.id);
     }
   });
+
+  it('stores Stage 1b ColorNet-Pro aiLutDataUrl at full 100 intensity on runAutoColor', async () => {
+    const fakeAiLut = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const autoColorSpy = vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
+      photoHash: 'h_pro',
+      temp: 4,
+      tint: -1,
+      exposure: 0.18,
+      contrast: 8,
+      highlights: -10,
+      shadows: 14,
+      whites: 3,
+      blacks: -2,
+      vibrance: 10,
+      clarity: 6,
+      sceneLabel: '通透影调 · 色彩增强',
+      aiLutDataUrl: fakeAiLut,
+      engine: 'colornet_pro',
+      style: 0,
+      timingMs: 7,
+    });
+
+    const rec = {
+      id: 'photo_pro_lut',
+      name: 'portrait.jpg',
+      width: 1000,
+      height: 1500,
+      proxyWidth: 1000,
+      proxyHeight: 1500,
+      mimeType: 'image/jpeg',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recipe: createDefaultRecipe(),
+    };
+    const fakeJpg = new Blob([new Uint8Array(64)], { type: 'image/jpeg' });
+    await photoStore.put(rec);
+    await photoStore.putBlob(rec.id, 'proxy', fakeJpg);
+
+    useEditorStore.setState({
+      route: 'editor',
+      activePhoto: {
+        id: rec.id,
+        name: rec.name,
+        width: 1000,
+        height: 1500,
+        proxyWidth: 1000,
+        proxyHeight: 1500,
+        mimeType: 'image/jpeg',
+        proxyUrl: 'blob:proxy-pro',
+        thumbUrl: 'blob:thumb-pro',
+        createdAt: 1000,
+        updatedAt: 1000,
+        stats: null,
+        aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+        mattingStatus: 'idle',
+        deepRetouchApplied: false,
+      },
+    });
+
+    const origBmp = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn().mockResolvedValue({
+      width: 800,
+      height: 1000,
+      close: vi.fn(),
+    });
+    try {
+      await useEditorStore.getState().runAutoColor({ resetPreset: true, style: 0 });
+      expect(autoColorSpy).toHaveBeenCalledTimes(1);
+      const color = useEditorStore.getState().history.present.color;
+      expect(color.aiLutDataUrl).toBe(fakeAiLut);
+      expect(color.aiLutIntensity).toBe(100);
+      expect(color.exposure).toBe(0.18);
+    } finally {
+      globalThis.createImageBitmap = origBmp;
+      await photoStore.delete(rec.id);
+    }
+  });
+
+  it('opens /free single-photo trial purely in memory, triggers non-deep analysis, supports export blob, and cleans up on goHome', async () => {
+    const imgProc = await import('../../lib/imageProcessing');
+    const origBlob = new Blob([new Uint8Array(128)], { type: 'image/jpeg' });
+    const proxyBlob = new Blob([new Uint8Array(96)], { type: 'image/jpeg' });
+    const thumbBlob = new Blob([new Uint8Array(32)], { type: 'image/jpeg' });
+    vi.spyOn(imgProc, 'importImage').mockResolvedValue({
+      original: origBlob,
+      width: 1600,
+      height: 2000,
+      mimeType: 'image/jpeg',
+      proxy: { blob: proxyBlob, width: 800, height: 1000 },
+      thumb: { blob: thumbBlob, width: 256, height: 320 },
+    });
+    vi.spyOn(imgProc, 'downscaleBlob').mockResolvedValue(proxyBlob);
+    const analyzeSpy = vi.spyOn(aiClient, 'analyzePortrait').mockResolvedValue({
+      photoHash: 'h_free_1',
+      width: 800,
+      height: 1000,
+      faces: [],
+      pose: null,
+      masks: { person: '/api/cache/g_ip_gid_portrait/mask_person.png' },
+      deltas: {
+        neutralGrayDelta: '/api/cache/g_ip_gid_portrait/ng.png',
+        blemishDelta: '/api/cache/g_ip_gid_portrait/blem.jpg',
+        wrinkleDelta: '/api/cache/g_ip_gid_portrait/wrinkle.jpg',
+      },
+      cleanBgPlate: '',
+      timingMs: 10,
+    });
+    const putSpy = vi.spyOn(photoStore, 'put');
+
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    let urlSeq = 0;
+    URL.createObjectURL = vi.fn(() => `blob:free-${++urlSeq}`);
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      await useEditorStore.getState().openFreeTrialPhoto({ blob: origBlob, name: 'guest_shot.jpg' });
+      const st = useEditorStore.getState();
+      expect(st.route).toBe('editor');
+      expect(st.activePhoto?.freeTrial).toBe(true);
+      expect(st.activePhoto?.name).toBe('guest_shot.jpg');
+      // Must NOT persist free-trial photo into IndexedDB photoStore
+      expect(putSpy).not.toHaveBeenCalled();
+
+      await vi.waitFor(() => expect(analyzeSpy).toHaveBeenCalledTimes(1));
+      expect(analyzeSpy.mock.calls[0]?.[1]?.deepRetouch).toBe(false);
+
+      // Export helper returns the in-memory original blob
+      const exportBlob = await useEditorStore.getState().getActiveOriginalBlob();
+      expect(exportBlob).toBe(origBlob);
+
+      // Leaving editor cleans up cleanly without persisting
+      useEditorStore.getState().goHome();
+      expect(useEditorStore.getState().route).toBe('home');
+      expect(useEditorStore.getState().activePhoto).toBeNull();
+      expect(putSpy).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+    }
+  });
 });

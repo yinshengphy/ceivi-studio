@@ -1,0 +1,270 @@
+"""Ceivi-RetouchNet-Pro (Stage 2 v2, 512px NAFNet-32 4-Head Serial FP16 ONNX) Inference.
+
+Replaces the 3 separate ABPN ONNX models (`retouch_generator`, `local_detection`, `local_inpainting`)
+with a single 58.9 MB resident CUDA model producing all decoupled Ceivi Studio L2 WebGL2 textures in
+one forward pass per face:
+  1. `neutralGrayDelta` — 128-aligned Pegtop Soft-Light dodge & burn map (preserves 100% native pores)
+  2. `blemishDelta`     — `imperfection`-gated discrete acne/freckle/redness removal (0 white spots)
+  3. `wrinkleDelta`     — v2.2 de-conflicted neural wrinkle residual + anatomical neck/crease lift
+  4. `imperfectionMask` — soft discrete imperfection localization map
+
+Mathematical contract matches `training/models/retouch_losses.py` & `train_stage2.py` 1:1.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from app.image_utils import fast_guided_filter, feather_mask
+from core.model_manager import StrictModelUnavailableError
+from core.pro_models import pro_model_manager
+
+logger = logging.getLogger("ceivi.retouchnet_pro")
+
+INPUT_SIZE = 512
+
+
+@dataclass
+class RetouchNetProResult:
+    neutral_gray_u8: np.ndarray  # (H, W, 3) uint8, 128 = exact Pegtop identity
+    blemish_rgb_u8: np.ndarray  # (H, W, 3) uint8, full-strength discrete blemish removal
+    wrinkle_rgb_u8: np.ndarray  # (H, W, 3) uint8, full-strength wrinkle & dark-circle removal
+    imperfection_mask: np.ndarray  # (H, W) float32 [0, 1]
+    faces_processed: int
+
+
+def encode_neutral_gray_u8(gray: np.ndarray) -> np.ndarray:
+    """Encode float [0, 1] neutral gray to uint8 with exact 0.5 -> 128 piecewise alignment."""
+    g = np.clip(gray.astype(np.float32), 0.0, 1.0)
+    below = g * 256.0
+    above = 128.0 + (g - 0.5) * 254.0
+    u8 = np.where(g <= 0.5, below, above)
+    return np.clip(np.round(u8), 0, 255).astype(np.uint8)
+
+
+def _gen_diffuse_mask(size: int = INPUT_SIZE, border_ratio: float = 0.08) -> np.ndarray:
+    b = max(4, int(round(size * border_ratio)))
+    ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, b, dtype=np.float32))
+    mask = np.ones((size, size), dtype=np.float32)
+    mask[:b, :] *= ramp[:, None]
+    mask[-b:, :] *= ramp[::-1, None]
+    mask[:, :b] *= ramp[None, :]
+    mask[:, -b:] *= ramp[None, ::-1]
+    return mask
+
+
+_DIFFUSE_512 = _gen_diffuse_mask(INPUT_SIZE, 0.08)
+
+
+def _compute_square_face_box(
+    bbox: List[float], w: int, h: int, expand_ratio: float = 1.55
+) -> Optional[Tuple[int, int, int, int]]:
+    """Square expanded face ROI matching `train_stage2.py:_detect_face_box` (1.55x around face center)."""
+    bx, by, bw, bh = bbox
+    fw = max(1.0, bw * w)
+    fh = max(1.0, bh * h)
+    cx = (bx + bw * 0.5) * w
+    cy = (by + bh * 0.48) * h
+    side = int(round(max(fw, fh) * expand_ratio))
+    side = min(side, h, w)
+    if side < 32:
+        return None
+    x1 = int(np.clip(round(cx - side * 0.5), 0, max(0, w - side)))
+    y1 = int(np.clip(round(cy - side * 0.5), 0, max(0, h - side)))
+    x2 = min(w, x1 + side)
+    y2 = min(h, y1 + side)
+    if (x2 - x1) < 32 or (y2 - y1) < 32:
+        return None
+    return y1, y2, x1, x2
+
+
+def _build_protect_and_edit_masks(
+    masks: Dict[str, np.ndarray],
+    h: int,
+    w: int,
+    glasses_frame: Optional[np.ndarray] = None,
+    glasses_lens: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build strict protection mask and editable skin mask (0% on eyes/brows/lips/teeth/hair/frame)."""
+    zeros = np.zeros((h, w), dtype=np.float32)
+    protect = np.clip(
+        masks.get("eyes", zeros) * 1.35
+        + masks.get("eyebrows", zeros) * 1.15
+        + masks.get("lips", zeros) * 1.25
+        + masks.get("teeth", zeros) * 1.40
+        + masks.get("hair", zeros) * 0.90
+        + (glasses_frame * 1.35 if glasses_frame is not None else 0.0),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    face_skin = masks.get("faceSkin", zeros).astype(np.float32)
+    body_skin = masks.get("bodySkin", zeros).astype(np.float32)
+    skin_base = np.maximum(face_skin, body_skin * 0.85)
+    if glasses_lens is not None:
+        skin_base = skin_base * np.clip(1.0 - 0.5 * glasses_lens.astype(np.float32), 0.0, 1.0)
+    skin_gate = feather_mask(np.clip(skin_base * 1.10, 0.0, 1.0), 3)
+    edit_gate = np.clip(skin_gate * (1.0 - protect), 0.0, 1.0).astype(np.float32)
+    return protect, skin_gate, edit_gate
+
+
+def run_retouchnet_pro(
+    rgb: np.ndarray,
+    masks: Dict[str, np.ndarray],
+    faces: List[Dict[str, Any]],
+    *,
+    glasses_frame: Optional[np.ndarray] = None,
+    glasses_lens: Optional[np.ndarray] = None,
+    session: Optional[Any] = None,
+) -> RetouchNetProResult:
+    """Run Stage 2 v2 RetouchNet-Pro in a single forward pass per face -> decoupled WebGL2 delta maps."""
+    from app.algorithms.deltas import generate_wrinkle_delta
+
+    h, w = rgb.shape[:2]
+    if not faces:
+        return RetouchNetProResult(
+            neutral_gray_u8=np.full((h, w, 3), 128, dtype=np.uint8),
+            blemish_rgb_u8=rgb.copy(),
+            wrinkle_rgb_u8=generate_wrinkle_delta(rgb, masks, faces),
+            imperfection_mask=np.zeros((h, w), dtype=np.float32),
+            faces_processed=0,
+        )
+
+    sess = session if session is not None else pro_model_manager.require_session("retouchnet_pro")
+    input_name = sess.get_inputs()[0].name
+
+    protect, skin_gate, edit_gate_full = _build_protect_and_edit_masks(
+        masks, h, w, glasses_frame=glasses_frame, glasses_lens=glasses_lens
+    )
+
+    ng_acc = np.zeros((h, w), dtype=np.float32)
+    blem_acc = np.zeros((h, w, 3), dtype=np.float32)
+    wrin_acc = np.zeros((h, w, 3), dtype=np.float32)
+    imp_acc = np.zeros((h, w), dtype=np.float32)
+    weight_acc = np.zeros((h, w), dtype=np.float32)
+    faces_processed = 0
+
+    for face in faces:
+        box = _compute_square_face_box(face["bbox"], w, h, expand_ratio=1.55)
+        if box is None:
+            continue
+        top, bottom, left, right = box
+        roi = rgb[top:bottom, left:right]
+        roi_h, roi_w = roi.shape[:2]
+
+        crop_512 = cv2.resize(roi, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
+        edit_512 = cv2.resize(
+            edit_gate_full[top:bottom, left:right],
+            (INPUT_SIZE, INPUT_SIZE),
+            interpolation=cv2.INTER_AREA,
+        )
+        edit_512 = np.clip(edit_512, 0.0, 1.0).astype(np.float32)
+
+        x_rgb = np.transpose(crop_512.astype(np.float32) / 255.0, (2, 0, 1))  # (3, 512, 512)
+        face_rgbm = np.concatenate([x_rgb, edit_512[None, :, :]], axis=0)[None, :, :, :].astype(np.float32)
+
+        try:
+            with pro_model_manager.lock_for("retouchnet_pro"):
+                outs = sess.run(None, {input_name: face_rgbm})
+        except Exception as exc:
+            raise StrictModelUnavailableError("retouchnet_pro", f"ONNX inference failed: {exc}") from exc
+
+        if len(outs) < 4:
+            raise StrictModelUnavailableError("retouchnet_pro", f"Expected 4 outputs, got {len(outs)}")
+
+        ng_512 = np.clip(np.asarray(outs[0][0, 0], dtype=np.float32), 0.0, 1.0)
+        blem_512 = np.clip(np.transpose(np.asarray(outs[1][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
+        wrin_512 = np.clip(np.transpose(np.asarray(outs[2][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
+        imp_512 = np.clip(np.asarray(outs[3][0, 0], dtype=np.float32), 0.0, 1.0)
+
+        # Gate discrete blemish residual in 512px space before stitching so non-blemish pixels stay exact 0
+        blem_gated_512 = blem_512 * imp_512[:, :, None]
+
+        ng_roi = cv2.resize(ng_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+        blem_roi = cv2.resize(blem_gated_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+        wrin_roi = cv2.resize(wrin_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+        imp_roi = cv2.resize(imp_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+        w_roi = cv2.resize(_DIFFUSE_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+
+        ng_acc[top:bottom, left:right] += (ng_roi - 0.5) * w_roi
+        blem_acc[top:bottom, left:right] += blem_roi * w_roi[:, :, None]
+        wrin_acc[top:bottom, left:right] += wrin_roi * w_roi[:, :, None]
+        imp_acc[top:bottom, left:right] = np.maximum(imp_acc[top:bottom, left:right], imp_roi * w_roi)
+        weight_acc[top:bottom, left:right] += w_roi
+        faces_processed += 1
+
+    if faces_processed == 0:
+        return RetouchNetProResult(
+            neutral_gray_u8=np.full((h, w, 3), 128, dtype=np.uint8),
+            blemish_rgb_u8=rgb.copy(),
+            wrinkle_rgb_u8=generate_wrinkle_delta(rgb, masks, faces),
+            imperfection_mask=np.zeros((h, w), dtype=np.float32),
+            faces_processed=0,
+        )
+
+    denom = np.maximum(weight_acc, 1.0)
+    ng_delta = ng_acc / denom
+    blem_res = blem_acc / denom[:, :, None]
+    wrin_res = wrin_acc / denom[:, :, None]
+    imp_full = np.clip(imp_acc, 0.0, 1.0).astype(np.float32)
+
+    # 1) Neutral Gray map (0.5 centered + subtle guided-filter smoothing for exposed neck/body outside face ROI)
+    mg_1ch = np.clip(0.5 + ng_delta, 0.0, 1.0)
+    body_skin = masks.get("bodySkin", np.zeros((h, w), dtype=np.float32))
+    outside_face_roi = np.clip(1.0 - np.minimum(weight_acc, 1.0), 0.0, 1.0)
+    body_zone = np.clip(body_skin * outside_face_roi, 0.0, 1.0)
+    rgb_f = rgb.astype(np.float32) / 255.0
+    if float(body_zone.max()) > 0.15:
+        luma = 0.299 * rgb_f[:, :, 0] + 0.587 * rgb_f[:, :, 1] + 0.114 * rgb_f[:, :, 2]
+        l_fine = fast_guided_filter(luma, luma, radius=3, eps=0.002, subsample=1)
+        l_coarse = fast_guided_filter(luma, luma, radius=24, eps=0.02, subsample=2)
+        blotch = l_fine - l_coarse
+        slope = np.maximum(0.14, 2.0 * np.clip(luma, 0.05, 0.95) * (1.0 - np.clip(luma, 0.05, 0.95)))
+        g_body = np.clip(0.5 + (-0.65 * blotch) / slope, 0.22, 0.78)
+        mg_1ch = mg_1ch * (1.0 - body_zone) + g_body * body_zone
+
+    mg_gated = 0.5 + (mg_1ch - 0.5) * edit_gate_full
+    ng_u8_1ch = encode_neutral_gray_u8(mg_gated)
+    neutral_gray_u8 = np.repeat(ng_u8_1ch[:, :, None], 3, axis=2)
+
+    # 2) Discrete Blemish Delta (orthogonal to neutralGray so WebGL2 PASS1_FRAG never double-applies)
+    blemish_f = np.clip(rgb_f + blem_res * edit_gate_full[:, :, None], 0.0, 1.0)
+    blemish_rgb_u8 = np.clip(np.round(blemish_f * 255.0), 0, 255).astype(np.uint8)
+
+    # 3) Wrinkle Delta: anatomical crease/neck lift + v2.2 de-conflicted neural wrinkle residual
+    #    Z_wr_eff = wrinkle_zone * (1 - dilate(imp, r=3px)) * edit_gate
+    base_wrinkle_u8 = generate_wrinkle_delta(rgb, masks, faces)
+    base_wrinkle_f = base_wrinkle_u8.astype(np.float32) / 255.0
+    if glasses_frame is not None and float(glasses_frame.max()) > 0.02:
+        gf3 = np.clip(glasses_frame[:, :, None], 0.0, 1.0)
+        base_wrinkle_f = base_wrinkle_f * (1.0 - gf3) + rgb_f * gf3
+
+    zeros = np.zeros((h, w), dtype=np.float32)
+    wrinkle_zone = np.clip(
+        np.maximum.reduce(
+            [
+                masks.get("undereye", zeros),
+                masks.get("nasolabial", zeros),
+                masks.get("forehead", zeros),
+            ]
+        ),
+        0.0,
+        1.0,
+    )
+    imp_dil = cv2.dilate(imp_full, np.ones((7, 7), dtype=np.uint8))
+    z_wr_eff = np.clip(wrinkle_zone * (1.0 - imp_dil) * edit_gate_full, 0.0, 1.0)
+    wrinkle_f = np.clip(base_wrinkle_f + wrin_res * z_wr_eff[:, :, None], 0.0, 1.0)
+    wrinkle_rgb_u8 = np.clip(np.round(wrinkle_f * 255.0), 0, 255).astype(np.uint8)
+
+    return RetouchNetProResult(
+        neutral_gray_u8=neutral_gray_u8,
+        blemish_rgb_u8=blemish_rgb_u8,
+        wrinkle_rgb_u8=wrinkle_rgb_u8,
+        imperfection_mask=imp_full,
+        faces_processed=faces_processed,
+    )

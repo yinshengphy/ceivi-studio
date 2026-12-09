@@ -100,33 +100,35 @@ export const BeautyTab: React.FC = () => {
         )}
       </div>
 
-      {/* Deep retouch pill toggle */}
-      <div className="flex justify-center px-4">
-        <div
-          data-testid="deep-retouch-pill"
-          onClick={() => {
-            if (!deepAvailable) {
-              addToast('info', '服务端未启用深度祛瑕模型（RetouchFormer），当前使用标准祛瑕');
-            }
-          }}
-          className="inline-flex items-center gap-3 px-4 py-1.5 rounded-full bg-[#1C1E24] border border-white/[0.08]"
-        >
-          <span className="text-[14px] text-[#ECEEF2] flex items-center gap-1.5">
-            <span>智能祛瑕 · 深度</span>
-            {deepLoading && <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />}
-            {!deepAvailable && (
-              <span className="text-[12px] text-[#7E8594]">(服务未启用)</span>
-            )}
-          </span>
-          <Toggle
-            checked={deepEnabled && deepAvailable}
-            disabled={!deepAvailable || deepLoading}
-            label="智能祛瑕 · 深度"
-            onChange={(next) => void toggleDeepRetouch(next)}
-            testId="deep-retouch-toggle"
-          />
+      {/* Deep retouch pill toggle (hidden in /free guest mode where RetouchFormer eviction is disabled) */}
+      {!activePhoto?.freeTrial && (
+        <div className="flex justify-center px-4">
+          <div
+            data-testid="deep-retouch-pill"
+            onClick={() => {
+              if (!deepAvailable) {
+                addToast('info', '服务端未启用深度祛瑕模型（RetouchFormer），当前使用标准祛瑕');
+              }
+            }}
+            className="inline-flex items-center gap-3 px-4 py-1.5 rounded-full bg-[#1C1E24] border border-white/[0.08]"
+          >
+            <span className="text-[14px] text-[#ECEEF2] flex items-center gap-1.5">
+              <span>智能祛瑕 · 深度</span>
+              {deepLoading && <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />}
+              {!deepAvailable && (
+                <span className="text-[12px] text-[#7E8594]">(服务未启用)</span>
+              )}
+            </span>
+            <Toggle
+              checked={deepEnabled && deepAvailable}
+              disabled={!deepAvailable || deepLoading}
+              label="智能祛瑕 · 深度"
+              onChange={(next) => void toggleDeepRetouch(next)}
+              testId="deep-retouch-toggle"
+            />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Tool chips */}
       <ToolChipRow

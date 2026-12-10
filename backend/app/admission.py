@@ -130,10 +130,23 @@ class AdmissionController:
         with self._lock:
             self._inflight_upload_bytes = max(0, self._inflight_upload_bytes - n)
 
-    def acquire_heavy_slot(self, *, wait: bool = False) -> None:
+    def acquire_heavy_slot(self, *, wait: bool = False, timeout: Optional[float] = None) -> None:
         with self._slots:
             if wait:
-                self._slots.wait_for(lambda: self._active_heavy < self.max_concurrent_heavy)
+                ok = self._slots.wait_for(
+                    lambda: self._active_heavy < self.max_concurrent_heavy,
+                    timeout=timeout,
+                )
+                if not ok:
+                    raise AdmissionRejected(
+                        status_code=503,
+                        code="heavy_concurrency_saturated",
+                        detail=(
+                            f"Server busy ({self._active_heavy}/{self.max_concurrent_heavy} heavy tasks running); "
+                            "please retry shortly."
+                        ),
+                        retry_after_sec=5,
+                    )
             elif self._active_heavy >= self.max_concurrent_heavy:
                 raise AdmissionRejected(
                     status_code=503,
@@ -152,8 +165,8 @@ class AdmissionController:
             self._slots.notify()
 
     @contextmanager
-    def heavy_slot(self, *, wait: bool = False) -> Iterator[None]:
-        self.acquire_heavy_slot(wait=wait)
+    def heavy_slot(self, *, wait: bool = False, timeout: Optional[float] = None) -> Iterator[None]:
+        self.acquire_heavy_slot(wait=wait, timeout=timeout)
         try:
             yield
         finally:

@@ -1150,7 +1150,7 @@ def recommend_presets_endpoint(
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return cached
 
-        with admission_controller.heavy_slot():
+        with admission_controller.heavy_slot(wait=True, timeout=6.0):
             try:
                 rgb_orig, _, _ = decode_image_bytes(raw_bytes)
             except Exception as exc:

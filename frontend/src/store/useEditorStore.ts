@@ -1781,8 +1781,36 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       try {
         const blob = await getAnalysisBlob(photo.id);
         if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
-        const res = await aiClient.recommendPresets(blob, ctrl.signal);
-        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+
+        let res: Awaited<ReturnType<typeof aiClient.recommendPresets>> | null = null;
+        const retryDelays = [700, 1400];
+        for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+          try {
+            res = await aiClient.recommendPresets(blob, ctrl.signal);
+            break;
+          } catch (err) {
+            if (isAbortError(err)) throw err;
+            const status =
+              typeof err === 'object' && err !== null && 'status' in err
+                ? Number((err as { status?: unknown }).status)
+                : 0;
+            const retryable = (status === 503 || status === 429) && attempt < retryDelays.length;
+            if (!retryable) throw err;
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, retryDelays[attempt]);
+              ctrl.signal.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(t);
+                  resolve();
+                },
+                { once: true }
+              );
+            });
+            if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+          }
+        }
+        if (!res || ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
 
         const mappedPresets = (res.customPresets ?? []).map(mapRecommendedCustomPreset);
         set((s) =>

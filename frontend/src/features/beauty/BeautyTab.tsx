@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Ban,
   CircleDot,
   Droplet,
   Eye,
@@ -18,10 +19,12 @@ import {
   BEAUTY_TOOLS,
   DEFAULT_AUTO_AMOUNT,
   getBeautyToolValue,
+  isBeautyActive,
   type BeautyToolId,
 } from './beautyModel';
 
 const TOOL_ICONS: Record<BeautyToolId, React.ReactNode> = {
+  none: <Ban className="w-[20px] h-[20px]" strokeWidth={1.75} />,
   auto: <Wand2 className="w-[20px] h-[20px]" strokeWidth={1.75} />,
   smooth: <Droplet className="w-[20px] h-[20px]" strokeWidth={1.75} />,
   blemish: <Sparkles className="w-[20px] h-[20px]" strokeWidth={1.75} />,
@@ -40,14 +43,30 @@ export const BeautyTab: React.FC = () => {
   const serverFeatures = useEditorStore((s) => s.serverFeatures);
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const setBeautyToolValue = useEditorStore((s) => s.setBeautyToolValue);
+  const clearBeauty = useEditorStore((s) => s.clearBeauty);
   const toggleDeepRetouch = useEditorStore((s) => s.toggleDeepRetouch);
   const triggerEffectFeedback = useEditorStore((s) => s.triggerEffectFeedback);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
   const addToast = useEditorStore((s) => s.addToast);
 
-  const [selectedId, setSelectedId] = useState<BeautyToolId>('smooth');
-  const activeTool = BEAUTY_TOOLS.find((t) => t.id === selectedId) ?? BEAUTY_TOOLS[1];
+  const beautyActive = isBeautyActive(recipe);
+  const [selectedId, setSelectedId] = useState<BeautyToolId>(() =>
+    beautyActive ? ((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth') : 'none'
+  );
+
+  // If external actions (e.g. AI 一键精修, presets, redo) enable beauty while on 无美颜, focus the active control
+  useEffect(() => {
+    if (beautyActive && selectedId === 'none') {
+      setSelectedId((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth');
+    }
+  }, [beautyActive, selectedId, recipe.beautyAuto?.amount]);
+
+  const activeTool =
+    BEAUTY_TOOLS.find((t) => t.id === selectedId) ??
+    BEAUTY_TOOLS.find((t) => t.id === 'smooth') ??
+    BEAUTY_TOOLS[0];
+  const isNoneSelected = activeTool.id === 'none';
   const currentValue = getBeautyToolValue(recipe, activeTool);
 
   const deepEnabled = Boolean(recipe.ai?.deepRetouch);
@@ -61,13 +80,19 @@ export const BeautyTab: React.FC = () => {
   const handleSelectChip = (id: string) => {
     const toolId = id as BeautyToolId;
     setSelectedId(toolId);
+    if (toolId === 'none') {
+      clearBeauty();
+      return;
+    }
     // One-tap beauty immediately applies a tasteful default when tapped from 0
     if (toolId === 'auto' && (recipe.beautyAuto?.amount ?? 0) === 0) {
-      const autoTool = BEAUTY_TOOLS[0];
-      beginTransaction();
-      setBeautyToolValue(autoTool, DEFAULT_AUTO_AMOUNT);
-      commitTransaction();
-      triggerEffectFeedback('已应用一键美颜');
+      const autoTool = BEAUTY_TOOLS.find((t) => t.id === 'auto');
+      if (autoTool) {
+        beginTransaction();
+        setBeautyToolValue(autoTool, DEFAULT_AUTO_AMOUNT);
+        commitTransaction('一键美颜');
+        triggerEffectFeedback('已应用一键美颜');
+      }
     }
   };
 
@@ -75,7 +100,7 @@ export const BeautyTab: React.FC = () => {
     id: tool.id,
     label: tool.label,
     icon: TOOL_ICONS[tool.id],
-    activeDot: getBeautyToolValue(recipe, tool) > 0,
+    activeDot: tool.id === 'none' ? !beautyActive : getBeautyToolValue(recipe, tool) > 0,
   }));
 
   return (
@@ -88,6 +113,7 @@ export const BeautyTab: React.FC = () => {
           min={0}
           max={100}
           defaultValue={0}
+          disabled={isNoneSelected}
           onChangeStart={beginTransaction}
           onChange={(v) => setBeautyToolValue(activeTool, v)}
           onChangeEnd={commitTransaction}

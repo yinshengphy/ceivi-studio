@@ -1,5 +1,4 @@
 import React, { useEffect } from 'react';
-import { Loader2 } from 'lucide-react';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { EditorScreen } from './features/editor/EditorScreen';
 import { FreeTrialScreen } from './features/free/FreeTrialScreen';
@@ -10,7 +9,7 @@ import { SettingsScreen } from './features/settings/SettingsScreen';
 import { platform } from './platform';
 import { useAuthStore } from './store/useAuthStore';
 import { useEditorStore } from './store/useEditorStore';
-import { ToastContainer } from './ui';
+import { BrandLogo, ToastContainer } from './ui';
 
 function isFreeTrialRoute(): boolean {
   return typeof window !== 'undefined' && /^\/free(?:\/|$)/.test(window.location.pathname);
@@ -67,10 +66,10 @@ export function App(): React.ReactElement {
       return (
         <div
           data-testid="auth-checking-screen"
-          className="h-[100dvh] w-full bg-[#0E0F12] text-[#F4F5F7] flex flex-col items-center justify-center gap-3"
+          className="h-[100dvh] w-full bg-[#0E0F12] text-[#F4F5F7] flex flex-col items-center justify-center gap-3.5"
         >
-          <span className="text-[18px] font-light tracking-[0.2em] text-white">曦微</span>
-          <Loader2 className="w-5 h-5 animate-spin text-[#FF8A65]" />
+          <BrandLogo size={60} loading />
+          <span className="text-[16px] font-light tracking-[0.22em] text-white/90">曦微</span>
         </div>
       );
     }

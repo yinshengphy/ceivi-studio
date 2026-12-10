@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Columns2,
   GitCompareArrows,
-  Loader2,
   MoveHorizontal,
   RefreshCw,
   Sparkles,
@@ -18,6 +17,7 @@ import {
 } from '../../platform';
 import { getHistoryTimeline } from '../../store/history';
 import { useEditorStore } from '../../store/useEditorStore';
+import { BrandLogo } from '../../ui';
 import { CropStageOverlay } from '../crop/CropStageOverlay';
 import { EraseStageOverlay, type EraseOverlayHandle } from '../erase/EraseStageOverlay';
 import { composeRenderRecipe } from '../presets/compose';
@@ -29,6 +29,7 @@ export interface CanvasStageProps {
 const AI_TASK_LABELS: Record<string, string> = {
   deepRetouch: 'RetouchFormer 深度祛瑕推理中…',
   autoColor: 'AI 一键调色分析中…',
+  autoRetouch: 'AI 一键精修中（调色 + 美颜）…',
   matting: 'AI 精细抠图中…',
   inpaint: 'AI 智能消除重绘中…',
 };
@@ -482,9 +483,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         ) : busyInfo ? (
           <span
             data-testid={aiStatus === 'analyzing' ? 'portrait-analyzing-pill' : 'canvas-effect-loading-pill'}
-            className="px-3 py-1 rounded-full bg-black/70 backdrop-blur-md border border-[#FF8A65]/30 text-[12px] text-[#F4F5F7] flex items-center gap-1.5 shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
+            className="pl-2 pr-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-[#FF8A65]/35 text-[12px] text-[#F4F5F7] flex items-center gap-1.5 shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
           >
-            <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />
+            <BrandLogo size={20} loading variant="mark" />
             <span>{busyInfo.label}</span>
             {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
               <span className="text-[11px] text-[#FF8A65] tabular-nums">{Math.round(busyInfo.pct)}%</span>
@@ -648,11 +649,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             <div
               data-testid="canvas-loading-overlay"
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-black/15"
+              className="pointer-events-none absolute inset-0 z-20 overflow-hidden bg-black/15 flex items-center justify-center"
             >
               <div className="absolute inset-x-0 h-[42%] bg-gradient-to-b from-transparent via-[#FF8A65]/28 to-transparent ceivi-scan-beam">
                 <div className="absolute inset-x-0 top-1/2 h-[2px] bg-gradient-to-r from-transparent via-[#FFD5C6]/85 to-transparent shadow-[0_0_16px_rgba(255,138,101,0.8)]" />
               </div>
+              {(aiTaskLoading || imageLoading || mattingLoading) && (
+                <div className="relative z-10 flex flex-col items-center gap-2 px-5 py-3.5 rounded-2xl bg-[#0E0F12]/78 backdrop-blur-md border border-[#FF8A65]/30 shadow-[0_12px_36px_rgba(0,0,0,0.6)]">
+                  <BrandLogo size={52} loading />
+                  <span className="text-[12px] text-[#FFE0D1] font-medium tracking-wide">
+                    {busyInfo.label}
+                  </span>
+                </div>
+              )}
               {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
                 <div className="absolute inset-x-4 bottom-3 h-[3px] rounded-full bg-white/15 overflow-hidden">
                   <div

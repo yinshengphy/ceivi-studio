@@ -5,12 +5,16 @@ import {
   applyBeautyTool,
   BEAUTY_BUNDLE,
   BEAUTY_TOOLS,
+  clearAllBeauty,
   getBeautyToolValue,
   isBeautyActive,
 } from '../beautyModel';
 
-describe('features/beauty/beautyModel — one-tap bundle & per-tool touch preservation', () => {
-  it('drives all bundled portrait fields proportionally from 一键美颜', () => {
+describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool touch preservation', () => {
+  it('places 无美颜 first and drives all bundled portrait fields proportionally from 一键美颜', () => {
+    expect(BEAUTY_TOOLS[0]?.id).toBe('none');
+    expect(BEAUTY_TOOLS[0]?.label).toBe('无美颜');
+
     const recipe = createDefaultRecipe();
     expect(isBeautyActive(recipe)).toBe(false);
 
@@ -38,5 +42,34 @@ describe('features/beauty/beautyModel — one-tap bundle & per-tool touch preser
     expect(recipe.portrait.global.skin.smooth).toBe(48);
     expect(recipe.portrait.global.skin.whiten).toBe(BEAUTY_BUNDLE['skin.whiten']);
     expect(getBeautyToolValue(recipe, whitenTool)).toBe(BEAUTY_BUNDLE['skin.whiten']);
+  });
+
+  it('clearAllBeauty (无美颜) zeros all beauty fields and beautyAuto while keeping preset color/LUT intact', () => {
+    const recipe = createDefaultRecipe();
+    recipe.preset = {
+      id: 'portrait-cream',
+      name: '奶油肌',
+      intensity: 80,
+      scope: 'all',
+      appliedColor: { exposure: 0.2 },
+      appliedBeauty: { 'skin.neutralGray': 40, 'skin.whiten': 20 },
+    };
+    recipe.color.exposure = 0.2;
+    recipe.color.lutId = 'cream';
+    applyBeautyAuto(recipe, 75);
+    expect(isBeautyActive(recipe)).toBe(true);
+
+    clearAllBeauty(recipe);
+
+    expect(isBeautyActive(recipe)).toBe(false);
+    expect(recipe.beautyAuto).toEqual({ amount: 0, touched: [] });
+    expect(recipe.preset.id).toBe('portrait-cream');
+    expect(recipe.preset.appliedColor).toEqual({ exposure: 0.2 });
+    expect(recipe.preset.appliedBeauty).toEqual({});
+    expect(recipe.color.exposure).toBe(0.2);
+    expect(recipe.color.lutId).toBe('cream');
+
+    const noneTool = BEAUTY_TOOLS.find((t) => t.id === 'none')!;
+    expect(getBeautyToolValue(recipe, noneTool)).toBe(0);
   });
 });

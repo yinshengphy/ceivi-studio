@@ -18,11 +18,16 @@ import {
 } from '../app/backNav';
 import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
+  applyBeautyAuto,
   applyBeautyTool,
   BEAUTY_BUNDLE,
+  clearAllBeauty,
+  DEFAULT_AUTO_AMOUNT,
+  isBeautyActive,
   type BeautyTool,
 } from '../features/beauty/beautyModel';
 import {
+  stripPresetBeautyFromRecipe,
   stripPresetColorFromRecipe,
   syncPresetSlidersToRecipe,
 } from '../features/presets/compose';
@@ -131,7 +136,7 @@ export interface ActivePhotoSession {
   freeTrial?: boolean;
 }
 
-export type AiTaskKind = null | 'autoColor' | 'inpaint' | 'matting' | 'deepRetouch';
+export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting' | 'deepRetouch';
 
 interface EditorStoreState {
   // Navigation & sheets
@@ -239,6 +244,7 @@ interface EditorStoreState {
 
   // Actions: Beauty
   setBeautyToolValue: (tool: BeautyTool, value: number) => void;
+  clearBeauty: () => void;
   toggleDeepRetouch: (enabled: boolean) => Promise<void>;
 
   // Actions: Adjust & Pro (Curve / HSL)
@@ -247,6 +253,7 @@ interface EditorStoreState {
   setHslValue: (color: HslColor, prop: 'h' | 's' | 'l', value: number, record?: boolean) => void;
   resetProAdjust: () => void;
   runAutoColor: (opts?: { resetPreset?: boolean; style?: number }) => Promise<void>;
+  runAutoRetouch: (opts?: { resetPreset?: boolean; style?: number }) => Promise<void>;
 
   // Actions: Background
   setBackgroundMode: (mode: BackgroundMode, extra?: Partial<BackgroundSettings>) => void;
@@ -1701,7 +1708,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         applyBeautyTool(draft, tool, value);
         // If one-tap beauty overwrote untouched fields, clear stale preset beauty deltas for them
         // so switching presets or reverting to 原图 preserves the one-tap beauty values cleanly.
-        if (!tool.field && draft.preset.appliedBeauty) {
+        if (tool.id === 'auto' && draft.preset.appliedBeauty) {
           const touched = new Set(draft.beautyAuto?.touched ?? []);
           for (const field of Object.keys(BEAUTY_BUNDLE)) {
             if (!touched.has(field)) {
@@ -1710,6 +1717,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           }
         }
       }, false);
+    },
+
+    clearBeauty() {
+      const present = get().history.present;
+      const hasAppliedBeauty = Boolean(
+        present.preset.appliedBeauty &&
+          Object.values(present.preset.appliedBeauty).some((v) => v && v !== 0)
+      );
+      if (!isBeautyActive(present) && (present.beautyAuto?.amount ?? 0) === 0 && !hasAppliedBeauty) {
+        return;
+      }
+      platform.haptic('light');
+      get().mutateRecipe(
+        (draft) => {
+          clearAllBeauty(draft);
+        },
+        true,
+        '无美颜'
+      );
+      get().triggerEffectFeedback('已关闭美颜');
     },
 
     async toggleDeepRetouch(enabled) {
@@ -1834,6 +1861,135 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }
       } finally {
         set((s) => (s.aiTaskLoading === 'autoColor' ? { aiTaskLoading: null } : s));
+      }
+    },
+
+    async runAutoRetouch(opts = {}) {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      set({ aiTaskLoading: 'autoRetouch' });
+      try {
+        // Ensure portrait analysis is running in parallel if it hasn't started yet
+        if (photo.aiAssets.status === 'idle') {
+          const wantDeep =
+            !photo.freeTrial &&
+            Boolean(get().history.present.ai?.deepRetouch) &&
+            get().serverFeatures.deepRetouch;
+          void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+        }
+
+        const blob = await getAnalysisBlob(photo.id);
+        const res = await aiClient.runAutoColor(blob, undefined, opts.style);
+        if (get().activePhoto?.id !== photo.id) return;
+
+        // If portrait analysis is still finishing, wait briefly so face detection is accurate
+        const waitStart = Date.now();
+        while (
+          get().activePhoto?.id === photo.id &&
+          get().activePhoto?.aiAssets.status === 'analyzing' &&
+          Date.now() - waitStart < 6000
+        ) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 80));
+        }
+
+        const latestPhoto = get().activePhoto;
+        if (!latestPhoto || latestPhoto.id !== photo.id) return;
+        const hasFace = (latestPhoto.aiAssets.faces?.length ?? 0) > 0;
+
+        const autoKeys: PresetNumericColorKey[] = [
+          'temp',
+          'tint',
+          'exposure',
+          'contrast',
+          'highlights',
+          'shadows',
+          'whites',
+          'blacks',
+          'vibrance',
+          'clarity',
+        ];
+        const label = res.sceneLabel?.trim();
+        const stepLabel = label ? `AI 一键精修 · ${label}` : 'AI 一键精修';
+
+        get().mutateRecipe(
+          (draft) => {
+            if (opts.resetPreset) {
+              const preservedBeauty = draft.preset.appliedBeauty
+                ? { ...draft.preset.appliedBeauty }
+                : undefined;
+              stripPresetColorFromRecipe(draft);
+              if (hasFace) {
+                stripPresetBeautyFromRecipe(draft);
+              }
+              draft.preset = {
+                id: null,
+                name: null,
+                intensity: 0,
+                scope: 'all',
+                appliedBeauty: hasFace ? undefined : preservedBeauty,
+              };
+            } else {
+              if (draft.preset.appliedColor) {
+                for (const k of autoKeys) {
+                  delete draft.preset.appliedColor[k];
+                }
+              }
+              if (hasFace && draft.preset.appliedBeauty) {
+                const touched = new Set(draft.beautyAuto?.touched ?? []);
+                for (const field of Object.keys(BEAUTY_BUNDLE)) {
+                  if (!touched.has(field)) {
+                    delete draft.preset.appliedBeauty[field as PresetBeautyKey];
+                  }
+                }
+              }
+            }
+
+            const def = createDefaultColorSettings();
+            draft.color.temp = Math.round(res.temp ?? def.temp);
+            draft.color.tint = Math.round(res.tint ?? def.tint);
+            draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
+            draft.color.contrast = Math.round(res.contrast ?? def.contrast);
+            draft.color.highlights = Math.round(res.highlights ?? def.highlights);
+            draft.color.shadows = Math.round(res.shadows ?? def.shadows);
+            draft.color.whites = Math.round(res.whites ?? def.whites);
+            draft.color.blacks = Math.round(res.blacks ?? def.blacks);
+            draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
+            draft.color.clarity = Math.round(res.clarity ?? def.clarity);
+            draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
+            draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
+
+            if (hasFace) {
+              applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+            }
+          },
+          true,
+          stepLabel
+        );
+
+        platform.haptic('success');
+        if (hasFace) {
+          get().triggerEffectFeedback(label ? `AI 精修 · ${label}` : '已完成 AI 一键精修');
+          get().addToast(
+            'success',
+            label
+              ? `已应用 AI 一键精修（调色 + 自然美颜）· ${label}`
+              : '已应用 AI 一键精修（调色 + 自然美颜）'
+          );
+        } else {
+          get().triggerEffectFeedback(label ? `AI 调色 · ${label}` : '已完成 AI 智能调色');
+          get().addToast(
+            'success',
+            label
+              ? `未检测到人脸，已应用 AI 智能调色 · ${label}`
+              : '未检测到人脸，已应用 AI 智能调色'
+          );
+        }
+      } catch (err) {
+        if (!isAbortError(err)) {
+          get().addToast('error', err instanceof Error ? err.message : 'AI 一键精修失败');
+        }
+      } finally {
+        set((s) => (s.aiTaskLoading === 'autoRetouch' ? { aiTaskLoading: null } : s));
       }
     },
 

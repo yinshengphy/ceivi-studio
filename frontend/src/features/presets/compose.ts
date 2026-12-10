@@ -149,7 +149,7 @@ export function stripPresetColorFromRecipe(draft: EditRecipe): void {
   draft.preset.appliedBw = undefined;
 }
 
-function stripPresetBeautyFromRecipe(draft: EditRecipe): void {
+export function stripPresetBeautyFromRecipe(draft: EditRecipe): void {
   const prevBeauty = draft.preset.appliedBeauty;
   if (!prevBeauty) return;
   for (const [field, delta] of Object.entries(prevBeauty) as Array<[PresetBeautyKey, number | undefined]>) {

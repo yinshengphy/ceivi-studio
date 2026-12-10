@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Loader2, Sparkles } from 'lucide-react';
+import { Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
-import { Slider } from '../../ui';
+import { BrandLogo, Slider } from '../../ui';
 import {
   findPreset,
   getPresetCategories,
@@ -18,7 +18,7 @@ export const PresetsTab: React.FC = () => {
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const selectPreset = useEditorStore((s) => s.selectPreset);
   const setPresetIntensity = useEditorStore((s) => s.setPresetIntensity);
-  const runAutoColor = useEditorStore((s) => s.runAutoColor);
+  const runAutoRetouch = useEditorStore((s) => s.runAutoRetouch);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
 
@@ -107,11 +107,11 @@ export const PresetsTab: React.FC = () => {
 
   const selectedId = recipe.preset.id;
   const intensity = selectedId ? recipe.preset.intensity : 0;
-  const autoLoading = aiTaskLoading === 'autoColor';
+  const autoLoading = aiTaskLoading === 'autoRetouch' || aiTaskLoading === 'autoColor';
 
   return (
     <div data-testid="presets-tab" className="w-full pt-1 pb-2 flex flex-col gap-1">
-      {/* Intensity slider + AI one-tap tone action */}
+      {/* Intensity slider + AI one-tap retouch (tone + natural beauty) action */}
       <div className="px-4 flex items-center gap-2.5">
         <div className="flex-1 min-w-0">
           <Slider
@@ -132,15 +132,16 @@ export const PresetsTab: React.FC = () => {
           type="button"
           disabled={autoLoading}
           data-testid="preset-ai-tone-btn"
-          onClick={() => void runAutoColor({ resetPreset: true })}
-          className="shrink-0 inline-flex items-center gap-1.5 h-[34px] px-3 rounded-full bg-gradient-to-r from-[#FF8A65]/20 to-[#FFB199]/15 border border-[#FF8A65]/35 text-[#FFD5C6] text-[12px] font-medium active:scale-95 transition-transform disabled:opacity-55"
+          aria-label="AI 一键精修"
+          onClick={() => void runAutoRetouch({ resetPreset: true })}
+          className="shrink-0 inline-flex items-center gap-1.5 h-[34px] px-3 rounded-full bg-gradient-to-r from-[#FF8A65]/22 to-[#FFB199]/16 border border-[#FF8A65]/40 text-[#FFD5C6] text-[12px] font-medium active:scale-95 transition-transform disabled:opacity-65"
         >
           {autoLoading ? (
-            <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />
+            <BrandLogo size={18} loading variant="mark" />
           ) : (
             <Sparkles className="w-3.5 h-3.5 text-[#FF8A65]" />
           )}
-          <span>{autoLoading ? '调色中…' : 'AI 一键调色'}</span>
+          <span>{autoLoading ? '精修中…' : 'AI 一键精修'}</span>
         </button>
       </div>
 

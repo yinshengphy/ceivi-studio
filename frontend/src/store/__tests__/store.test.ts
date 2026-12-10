@@ -573,4 +573,148 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     expect(s.compareSplitMode).toBe(false);
     expect(s.history.present.color.temp).toBe(12);
   });
+
+  it('AI 一键精修 combines tone + natural beauty into ONE undoable history step when face is detected, and tone-only when no face', async () => {
+    const fakeAiLut =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
+      photoHash: 'h_retouch',
+      temp: 6,
+      tint: -1,
+      exposure: 0.22,
+      contrast: 9,
+      highlights: -12,
+      shadows: 16,
+      whites: 4,
+      blacks: -2,
+      vibrance: 11,
+      clarity: 5,
+      sceneLabel: '自然人像',
+      aiLutDataUrl: fakeAiLut,
+      engine: 'colornet_pro',
+      style: 0,
+      timingMs: 8,
+    });
+
+    const rec = {
+      id: 'photo_auto_retouch',
+      name: 'portrait.jpg',
+      width: 1000,
+      height: 1500,
+      proxyWidth: 1000,
+      proxyHeight: 1500,
+      mimeType: 'image/jpeg',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recipe: createDefaultRecipe(),
+    };
+    const fakeJpg = new Blob([new Uint8Array(64)], { type: 'image/jpeg' });
+    await photoStore.put(rec);
+    await photoStore.putBlob(rec.id, 'proxy', fakeJpg);
+
+    const origBmp = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn().mockResolvedValue({
+      width: 800,
+      height: 1000,
+      close: vi.fn(),
+    });
+
+    try {
+      // Case A: Face detected -> applies BOTH tone + natural beauty in ONE step
+      useEditorStore.setState({
+        route: 'editor',
+        history: createHistory(createDefaultRecipe(), '原图'),
+        activePhoto: {
+          id: rec.id,
+          name: rec.name,
+          width: 1000,
+          height: 1500,
+          proxyWidth: 1000,
+          proxyHeight: 1500,
+          mimeType: 'image/jpeg',
+          proxyUrl: 'blob:proxy-rt',
+          thumbUrl: 'blob:thumb-rt',
+          createdAt: 1000,
+          updatedAt: 1000,
+          stats: null,
+          aiAssets: {
+            status: 'ready',
+            faces: [
+              {
+                id: 'face_0',
+                label: '人像 1',
+                role: 'female_adult',
+                bbox: [0.2, 0.18, 0.42, 0.44],
+                landmarks: [],
+                keyPoints: {},
+              },
+            ],
+            pose: null,
+            masks: {},
+          },
+          mattingStatus: 'idle',
+          deepRetouchApplied: false,
+        },
+      });
+
+      await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
+      let st = useEditorStore.getState();
+      expect(st.history.past.length).toBe(1);
+      expect(st.history.presentMeta?.label).toBe('AI 一键精修 · 自然人像');
+      expect(st.history.present.color.exposure).toBe(0.22);
+      expect(st.history.present.color.aiLutDataUrl).toBe(fakeAiLut);
+      expect(st.history.present.beautyAuto?.amount).toBe(60);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(42);
+      expect(st.history.present.portrait.global.blemish.acne).toBe(48);
+
+      // Single undo reverts BOTH tone and beauty together
+      st.undo();
+      st = useEditorStore.getState();
+      expect(st.history.present.color.exposure).toBe(0);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(0);
+
+      // Case B: No face detected -> applies tone only, leaves beauty at 0
+      useEditorStore.setState((s) => ({
+        history: createHistory(createDefaultRecipe(), '原图'),
+        activePhoto: s.activePhoto
+          ? {
+              ...s.activePhoto,
+              aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+            }
+          : null,
+      }));
+      await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
+      st = useEditorStore.getState();
+      expect(st.history.past.length).toBe(1);
+      expect(st.history.present.color.exposure).toBe(0.22);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(0);
+      expect(st.history.present.beautyAuto?.amount ?? 0).toBe(0);
+
+      // Case C: clearBeauty (无美颜) zeroes beauty while keeping preset color/LUT intact
+      useEditorStore.getState().selectPreset('portrait-cream');
+      expect(useEditorStore.getState().history.present.portrait.global.skin.neutralGray).toBeGreaterThan(0);
+      const creamExp = useEditorStore.getState().history.present.color.exposure;
+      expect(useEditorStore.getState().history.present.color.lutId).toBe('cream');
+
+      const beforeClearPast = useEditorStore.getState().history.past.length;
+      useEditorStore.getState().clearBeauty();
+      st = useEditorStore.getState();
+      expect(st.history.past.length).toBe(beforeClearPast + 1);
+      expect(st.history.presentMeta?.label).toBe('无美颜');
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(0);
+      expect(st.history.present.portrait.global.skin.whiten).toBe(0);
+      expect(st.history.present.portrait.global.blemish.acne).toBe(0);
+      expect(st.history.present.color.exposure).toBe(creamExp);
+      expect(st.history.present.color.lutId).toBe('cream');
+      expect(st.history.present.preset.id).toBe('portrait-cream');
+
+      // Calling clearBeauty again when already 0 is a no-op (no extra history step)
+      const afterClearPast = st.history.past.length;
+      useEditorStore.getState().clearBeauty();
+      expect(useEditorStore.getState().history.past.length).toBe(afterClearPast);
+    } finally {
+      globalThis.createImageBitmap = origBmp;
+      await photoStore.delete(rec.id);
+    }
+  });
 });

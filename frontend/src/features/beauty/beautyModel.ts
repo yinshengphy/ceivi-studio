@@ -21,6 +21,7 @@ export type BeautyField =
   | 'liquify.bigEyes';
 
 export type BeautyToolId =
+  | 'none'
   | 'auto'
   | 'smooth'
   | 'blemish'
@@ -44,6 +45,7 @@ export interface BeautyTool {
 }
 
 export const BEAUTY_TOOLS: BeautyTool[] = [
+  { id: 'none', label: '无美颜' },
   { id: 'auto', label: '一键美颜' },
   { id: 'smooth', label: '磨皮', field: 'skin.neutralGray', extra: [{ field: 'skin.smooth', factor: 0.6 }] },
   { id: 'blemish', label: '祛瑕', field: 'blemish.acne' },
@@ -87,6 +89,21 @@ function ensureAuto(recipe: EditRecipe): NonNullable<EditRecipe['beautyAuto']> {
   return recipe.beautyAuto;
 }
 
+/**
+ * Mutating (immer draft friendly): zero all beauty fields & one-tap state while
+ * preserving preset color/LUT, background, and geometry settings.
+ */
+export function clearAllBeauty(recipe: EditRecipe): void {
+  for (const field of Object.keys(BEAUTY_BUNDLE) as BeautyField[]) {
+    setPortraitField(recipe.portrait.global, field, 0);
+  }
+  recipe.beautyAuto = { amount: 0, touched: [] };
+  if (recipe.preset.appliedBeauty) {
+    // Keep empty object so linked-preset color tracking stays intact when preset.id is active
+    recipe.preset.appliedBeauty = {};
+  }
+}
+
 /** Mutating (immer draft friendly): set one-tap amount and re-drive untouched fields. */
 export function applyBeautyAuto(recipe: EditRecipe, amount: number): void {
   const auto = ensureAuto(recipe);
@@ -100,6 +117,10 @@ export function applyBeautyAuto(recipe: EditRecipe, amount: number): void {
 
 /** Mutating: set an individual tool value; marks its fields as user-touched. */
 export function applyBeautyTool(recipe: EditRecipe, tool: BeautyTool, value: number): void {
+  if (tool.id === 'none') {
+    clearAllBeauty(recipe);
+    return;
+  }
   if (!tool.field) {
     applyBeautyAuto(recipe, value);
     return;
@@ -115,6 +136,7 @@ export function applyBeautyTool(recipe: EditRecipe, tool: BeautyTool, value: num
 }
 
 export function getBeautyToolValue(recipe: EditRecipe, tool: BeautyTool): number {
+  if (tool.id === 'none') return 0;
   if (!tool.field) return recipe.beautyAuto?.amount ?? 0;
   return getPortraitField(recipe.portrait.global, tool.field);
 }

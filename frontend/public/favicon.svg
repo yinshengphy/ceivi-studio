@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#1E1719"/>
+      <stop offset="72%" stop-color="#111014"/>
+      <stop offset="100%" stop-color="#2D1D1A"/>
+    </radialGradient>
+    <linearGradient id="swoosh" x1="12%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#FFE0D1"/>
+      <stop offset="45%" stop-color="#FF8A65"/>
+      <stop offset="100%" stop-color="#E56847"/>
+    </linearGradient>
+    <linearGradient id="cardR" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD9C8"/>
+      <stop offset="100%" stop-color="#FF8A65"/>
+    </linearGradient>
+    <radialGradient id="starGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFF9F4"/>
+      <stop offset="60%" stop-color="#FFD5C6"/>
+      <stop offset="100%" stop-color="#FF8A65" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="none" stroke="#FF8A65" stroke-opacity="0.28" stroke-width="1.5"/>
+  <!-- Bold C-swoosh readable at 16px -->
+  <path
+    d="M41 18.2C36.6 14.3 29.8 13.6 23.6 16.5C15.5 20.3 11.4 29.4 13.8 38.4C16.2 47.4 25.1 52.6 34.4 51.3C42.1 50.2 48.9 45.2 52.4 39.2C47.7 43.3 41.3 46.2 34.4 46.6C25.5 47.1 19.6 41.7 19.2 33.4C18.8 25.4 24.4 19.5 32.1 19.4C35.2 19.4 37.9 20.3 39.8 21.5C41.5 22.6 43.1 20 41 18.2Z"
+    fill="url(#swoosh)"
+  />
+  <!-- Simplified center before/after photo card -->
+  <rect x="21" y="24" width="23" height="17" rx="4" fill="#2A1D1B" stroke="#FFD5C6" stroke-opacity="0.55" stroke-width="1.1"/>
+  <path d="M32.5 24.6H40A3.4 3.4 0 0 1 43.4 28V37A3.4 3.4 0 0 1 40 40.4H32.5Z" fill="url(#cardR)" fill-opacity="0.9"/>
+  <path d="M24 38.8L29.5 33.2L32.5 36.1V39.8H24.6Z" fill="#FF8A65" fill-opacity="0.45"/>
+  <path d="M32.5 36.1L37.5 31L42.8 38.2V39.8H32.5Z" fill="#FFF3EC" fill-opacity="0.88"/>
+  <circle cx="39.5" cy="28.3" r="1.9" fill="#FFF7F2"/>
+  <line x1="32.5" y1="24.2" x2="32.5" y2="40.8" stroke="#FFF6F0" stroke-width="1.3"/>
+  <!-- Prominent top-right sparkle -->
+  <circle cx="49" cy="18" r="8.5" fill="url(#starGlow)" opacity="0.55"/>
+  <path d="M49 9.5L51.1 15.9L57.5 18L51.1 20.1L49 26.5L46.9 20.1L40.5 18L46.9 15.9Z" fill="#FFF5EE"/>
+  <path d="M54.5 24L55.3 26.2L57.5 27L55.3 27.8L54.5 30L53.7 27.8L51.5 27L53.7 26.2Z" fill="#FFD5C6"/>
+</svg>

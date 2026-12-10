@@ -17,7 +17,7 @@ import type { ProjectItem } from '../../api/accountClient';
 import { platform } from '../../platform';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useEditorStore } from '../../store/useEditorStore';
-import { BottomSheet } from '../../ui';
+import { BottomSheet, BrandLogo } from '../../ui';
 
 function formatDate(ts: number): string {
   const d = new Date(ts);
@@ -117,9 +117,12 @@ const AccountProjectsHome: React.FC = () => {
         <div className="mx-auto w-full max-w-[760px] px-5">
           {/* Header */}
           <header className="h-[60px] flex items-center justify-between gap-3">
-            <span className="text-[16px] font-light tracking-[0.14em] text-[#F4F5F7]">
-              曦微
-            </span>
+            <div className="flex items-center gap-2.5">
+              <BrandLogo size={32} interactive />
+              <span className="text-[16px] font-light tracking-[0.14em] text-[#F4F5F7]">
+                曦微
+              </span>
+            </div>
 
             <button
               type="button"
@@ -178,8 +181,8 @@ const AccountProjectsHome: React.FC = () => {
             </div>
 
             {projectsLoading && projects.length === 0 ? (
-              <div className="py-14 flex flex-col items-center gap-2 text-[#7E8594]">
-                <Loader2 className="w-6 h-6 animate-spin text-[#FF8A65]" />
+              <div className="py-14 flex flex-col items-center gap-3 text-[#7E8594]">
+                <BrandLogo size={48} loading />
                 <span className="text-[13px]">正在加载您的项目…</span>
               </div>
             ) : projects.length === 0 ? (
@@ -464,7 +467,8 @@ const LocalLibraryHome: React.FC = () => {
     >
       <div className="flex-1 overflow-y-auto pt-[env(safe-area-inset-top)] pb-[max(24px,env(safe-area-inset-bottom))]">
         <div className="mx-auto w-full max-w-[720px] px-5">
-          <header className="h-[56px] flex items-center">
+          <header className="h-[56px] flex items-center gap-2.5">
+            <BrandLogo size={32} interactive />
             <span className="text-[16px] font-light tracking-[0.14em] text-[#F4F5F7]">
               曦微
             </span>

@@ -12,6 +12,7 @@ import {
 import { aiClient } from '../../api/aiClient';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
+import { BrandLogo } from '../../ui';
 
 interface GuestSessionMeta {
   guestId: string;
@@ -139,6 +140,7 @@ export const FreeTrialScreen: React.FC = () => {
           {/* Header */}
           <header className="h-[60px] flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
+              <BrandLogo size={32} interactive />
               <span className="text-[16px] font-light tracking-[0.14em] text-[#F4F5F7]">
                 曦微
               </span>
@@ -163,7 +165,7 @@ export const FreeTrialScreen: React.FC = () => {
               即刻体验 AI 人像精修
             </h1>
             <p className="text-[13px] leading-relaxed text-[#8E94A3]">
-              无需注册或新建项目，导入单张照片即可在线体验全套 AI 人像精修、一键调色、发丝抠图、消除笔与原画质导出。
+              无需注册或新建项目，导入单张照片即可在线体验全套 AI 一键精修、人像美颜、发丝抠图、消除笔与原画质导出。
             </p>
           </section>
 
@@ -201,15 +203,15 @@ export const FreeTrialScreen: React.FC = () => {
                 : 'border-white/[0.12] bg-[#16181D] hover:border-white/[0.22]'
             }`}
           >
-            <div className="mx-auto w-14 h-14 rounded-2xl bg-[#22252D] border border-white/[0.06] flex items-center justify-center text-[#FF8A65] mb-4">
-              {importing || sessionLoading ? (
-                <Loader2 className="w-6 h-6 animate-spin" />
-              ) : dragging ? (
-                <Upload className="w-6 h-6" />
-              ) : (
-                <ImagePlus className="w-6 h-6" />
-              )}
-            </div>
+            {importing || sessionLoading ? (
+              <div className="mx-auto mb-4 flex items-center justify-center">
+                <BrandLogo size={56} loading />
+              </div>
+            ) : (
+              <div className="mx-auto w-14 h-14 rounded-2xl bg-[#22252D] border border-white/[0.06] flex items-center justify-center text-[#FF8A65] mb-4">
+                {dragging ? <Upload className="w-6 h-6" /> : <ImagePlus className="w-6 h-6" />}
+              </div>
+            )}
 
             <h2 className="text-[16px] font-semibold text-white mb-1.5">
               {importing
@@ -244,9 +246,9 @@ export const FreeTrialScreen: React.FC = () => {
               <div className="w-8 h-8 rounded-xl bg-[#FF8A65]/15 text-[#FF8A65] flex items-center justify-center mb-2.5">
                 <Sparkles className="w-4 h-4" />
               </div>
-              <h3 className="text-[14px] font-medium text-white mb-1">AI 精修与一键调色</h3>
+              <h3 className="text-[14px] font-medium text-white mb-1">AI 一键精修</h3>
               <p className="text-[12px] leading-relaxed text-[#7E8594]">
-                自动识别人脸五官与肤质，支持中性灰磨皮、祛瑕祛纹、3D LUT 智能调色与预设联动。
+                首屏一键联动智能调色与自然美颜，自动识别人脸五官肤质，支持 3D LUT 与预设微调。
               </p>
             </div>
 

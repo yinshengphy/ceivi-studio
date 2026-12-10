@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Loader2, Lock, Sparkles, User } from 'lucide-react';
+import { Eye, EyeOff, Loader2, Lock, User } from 'lucide-react';
 import { useAuthStore } from '../../store/useAuthStore';
+import { BrandLogo } from '../../ui';
 
 export const LoginScreen: React.FC = () => {
   const login = useAuthStore((s) => s.login);
@@ -26,8 +27,8 @@ export const LoginScreen: React.FC = () => {
       <div className="w-full max-w-[400px]">
         {/* Brand header */}
         <div className="flex flex-col items-center text-center mb-8">
-          <div className="w-12 h-12 rounded-2xl bg-[#FF8A65]/15 border border-[#FF8A65]/30 flex items-center justify-center text-[#FF8A65] mb-4 shadow-[0_8px_28px_rgba(255,138,101,0.16)]">
-            <Sparkles className="w-6 h-6" strokeWidth={1.8} />
+          <div className="mb-4 shadow-[0_10px_32px_rgba(255,138,101,0.22)] rounded-[18px]">
+            <BrandLogo size={64} loading={submitting} interactive />
           </div>
           <span className="text-[20px] font-light tracking-[0.2em] text-white">曦微影像</span>
           <p className="mt-2 text-[13px] text-[#8E94A3]">

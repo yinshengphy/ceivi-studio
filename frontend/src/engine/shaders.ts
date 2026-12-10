@@ -830,6 +830,7 @@ uniform float uCgBalance;   // -1..1
 // Dual 3D LUTs
 uniform float uHasStyleLut;
 uniform float uStyleLutIntensity; // 0..1
+uniform float uStyleLutDual;      // 0 = 1089x33 single LUT, 1 = 1089x66 FG/BG dual LUT
 uniform float uHasMatchLut;
 uniform float uMatchLutIntensity; // 0..2
 uniform float uMatchSkinProtect;  // 0..1
@@ -913,8 +914,8 @@ float hueBandWeight(float hDeg, float centerDeg, float halfWidthDeg) {
   return 0.5 * (1.0 + cos(t * 3.14159265));
 }
 
-// Exact 33x33x33 3D LUT trilinear sampling on unified 1089x33 strip (x = b*33 + r, y = g)
-vec3 sampleLut3D(sampler2D lutTex, vec3 rgb) {
+// Exact 33x33x33 3D LUT trilinear sampling on unified 1089x33 (or 1089x66 dual FG/BG) strip
+vec3 sampleLut3DBand(sampler2D lutTex, vec3 rgb, float rowOffset, float totalRows) {
   vec3 c = clamp(rgb, 0.0, 1.0);
   const float SIZE = 33.0;
   const float MAX_IDX = 32.0;
@@ -926,11 +927,15 @@ vec3 sampleLut3D(sampler2D lutTex, vec3 rgb) {
   float rCoord = c.r * MAX_IDX;
   float u0 = (b0 * SIZE + rCoord + 0.5) / (SIZE * SIZE);
   float u1 = (b1 * SIZE + rCoord + 0.5) / (SIZE * SIZE);
-  float v  = (c.g * MAX_IDX + 0.5) / SIZE;
+  float v  = (rowOffset + c.g * MAX_IDX + 0.5) / totalRows;
 
   vec3 col0 = texture(lutTex, vec2(u0, v)).rgb;
   vec3 col1 = texture(lutTex, vec2(u1, v)).rgb;
   return mix(col0, col1, bf);
+}
+
+vec3 sampleLut3D(sampler2D lutTex, vec3 rgb) {
+  return sampleLut3DBand(lutTex, rgb, 0.0, 33.0);
 }
 
 vec3 hueSatToTint(float hueDeg, float sat) {
@@ -1242,7 +1247,15 @@ void main() {
   // 7. Dual 3D LUT Sampling (Style LUT + AI Color Match w/ Skin Protect)
   // ------------------------------------------------------------------
   if (uHasStyleLut > 0.5 && uStyleLutIntensity > 0.002) {
-    vec3 lutCol = sampleLut3D(uStyleLutTex, col);
+    vec3 lutCol;
+    if (uStyleLutDual > 0.5) {
+      vec3 fgLutCol = sampleLut3DBand(uStyleLutTex, col, 0.0, 66.0);
+      vec3 bgLutCol = sampleLut3DBand(uStyleLutTex, col, 33.0, 66.0);
+      float personW = uHasMasks > 0.5 ? clamp(maskA.r, 0.0, 1.0) : 1.0;
+      lutCol = mix(bgLutCol, fgLutCol, personW);
+    } else {
+      lutCol = sampleLut3D(uStyleLutTex, col);
+    }
     col = mix(col, lutCol, clamp(uStyleLutIntensity, 0.0, 1.0));
   }
 

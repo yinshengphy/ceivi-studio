@@ -14,7 +14,13 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.algorithms.color_ai import lut3d_to_strip_png_data_url, lut3d_to_strip_rgb
+from app.algorithms.color_ai import (
+    analyze_scene_profile,
+    dual_lut3d_to_strip_png_data_url,
+    lut3d_to_strip_png_data_url,
+    lut3d_to_strip_rgb,
+    rank_builtin_presets,
+)
 from app.algorithms.parsematte_pro import postprocess_alpha_and_glasses_np
 from app.algorithms.retouchnet_pro import encode_neutral_gray_u8
 from app.cache_store import cache_store
@@ -478,6 +484,83 @@ def test_free_trial_guest_flow_isolation_and_unlimited_quota(tmp_path, monkeypat
             files={"image": ("off.jpg", img_bytes, "image/jpeg")},
             headers=ip_headers,
         ).status_code == 401
+    finally:
+        free_trial_guard.reset()
+        db.close()
+        _reset_pro_manager()
+
+
+def test_dual_lut3d_encoding_and_scene_preset_ranking():
+    # 1. Dual 1089x66 FG/BG 3D LUT strip encoding (forward-compatible with ColorNet-Pro-Max)
+    size = 33
+    grid = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    bb, gg, rr = np.meshgrid(grid, grid, grid, indexing="ij")
+    lut_fg = np.stack([np.clip(rr + 0.1, 0, 1), gg, bb], axis=0)
+    lut_bg = np.stack([rr, gg, np.clip(bb + 0.1, 0, 1)], axis=0)
+
+    dual_url = dual_lut3d_to_strip_png_data_url(lut_fg, lut_bg)
+    assert dual_url.startswith("data:image/png;base64,")
+    decoded = np.array(Image.open(io.BytesIO(base64.b64decode(dual_url.split(",", 1)[1]))))
+    assert decoded.shape == (66, 1089, 3)
+    np.testing.assert_array_equal(decoded[:33], lut3d_to_strip_rgb(lut_fg))
+    np.testing.assert_array_equal(decoded[33:], lut3d_to_strip_rgb(lut_bg))
+
+    # 2. Scene profile + built-in ranking differentiates forest vs night-neon vs warm-portrait scenes
+    forest = np.full((128, 128, 3), (46, 118, 54), dtype=np.uint8)
+    forest_prof = analyze_scene_profile(forest)
+    assert forest_prof["greenFoliage"] > 0.5
+    forest_ids = [r["id"] for r in rank_builtin_presets(forest_prof, top_k=3)]
+    assert any(pid in forest_ids for pid in ("mood-darkforest", "film-fuji400h", "portrait-jfresh"))
+
+    night = np.full((128, 128, 3), (18, 24, 52), dtype=np.uint8)
+    night[10:28, 10:36] = (230, 45, 195)  # neon sign accent
+    night_prof = analyze_scene_profile(night)
+    assert night_prof["isLowLight"] is True
+    night_ids = [r["id"] for r in rank_builtin_presets(night_prof, top_k=3)]
+    assert any(pid in night_ids for pid in ("film-cinestill800t", "mood-bluehour"))
+
+
+def test_recommend_presets_endpoint_guest_and_rule_or_pro(tmp_path, monkeypatch):
+    _reset_pro_manager()
+    _setup_account_mode_env(tmp_path, monkeypatch)
+    if (REAL_PRO_WEIGHTS_DIR / "colornet_pro_lut_4ch.fp16.onnx").exists():
+        monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(REAL_PRO_WEIGHTS_DIR))
+        monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+    else:
+        monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(tmp_path / "no_weights"))
+
+    try:
+        client = TestClient(app)
+        ip_headers = {"CF-Connecting-IP": "198.51.100.88"}
+        assert client.post("/api/free/session", headers=ip_headers).status_code == 200
+
+        img_bytes = _make_sample_jpeg(256, 320, seed=42)
+        resp = client.post(
+            "/api/recommend-presets",
+            files={"image": ("portrait.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["sceneSummary"]
+        assert len(data["customPresets"]) >= 2
+        assert len(data["builtinRecommendations"]) == 3
+        first = data["customPresets"][0]
+        assert first["badge"] == "最佳"
+        assert "exposure" in first["color"]
+        if data["engine"] == "colornet_pro":
+            assert first["aiLutDataUrl"].startswith("data:image/png;base64,")
+            lut_img = Image.open(io.BytesIO(base64.b64decode(first["aiLutDataUrl"].split(",", 1)[1])))
+            assert lut_img.size in ((1089, 33), (1089, 66))
+
+        # Second call hits cache cleanly
+        resp2 = client.post(
+            "/api/recommend-presets",
+            files={"image": ("portrait.jpg", img_bytes, "image/jpeg")},
+            headers=ip_headers,
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["photoHash"] == data["photoHash"]
     finally:
         free_trial_guard.reset()
         db.close()

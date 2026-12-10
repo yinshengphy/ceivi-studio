@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Sparkles } from 'lucide-react';
+import { RefreshCw, Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
+import type { PresetItem } from '../../types/recipe';
 import { BrandLogo, Slider } from '../../ui';
 import {
+  BUILTIN_PRESETS,
   findPreset,
   getPresetCategories,
   presetsForCategory,
@@ -12,6 +14,14 @@ import {
   sharedPresetThumbRenderer,
 } from './thumbnailRenderer';
 
+const RECOMMENDED_CAT_ID = 'recommended';
+
+interface DisplayPresetCard {
+  preset: PresetItem;
+  cornerBadge?: { text: string; tone: 'best' | 'ai' | 'match' };
+  reason?: string;
+}
+
 export const PresetsTab: React.FC = () => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
@@ -19,30 +29,97 @@ export const PresetsTab: React.FC = () => {
   const selectPreset = useEditorStore((s) => s.selectPreset);
   const setPresetIntensity = useEditorStore((s) => s.setPresetIntensity);
   const runAutoRetouch = useEditorStore((s) => s.runAutoRetouch);
+  const fetchPresetRecommendations = useEditorStore((s) => s.fetchPresetRecommendations);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
 
-  const categories = useMemo(() => getPresetCategories(), []);
-  const activePreset = findPreset(recipe.preset.id);
+  const baseCategories = useMemo(() => getPresetCategories(), []);
+  const categories = useMemo(
+    () => [{ id: RECOMMENDED_CAT_ID, label: '推荐' }, ...baseCategories],
+    [baseCategories]
+  );
 
-  const [activeCategory, setActiveCategory] = useState<string>(() => {
-    if (activePreset && categories.some((c) => c.id === activePreset.category)) {
-      return activePreset.category;
-    }
-    return categories[0]?.id ?? 'portrait';
-  });
+  const aiRecommendedPresets = useMemo(
+    () => activePhoto?.aiRecommendedPresets ?? [],
+    [activePhoto?.aiRecommendedPresets]
+  );
+  const recommendedBuiltinIds = useMemo(
+    () => activePhoto?.recommendedBuiltinIds ?? [],
+    [activePhoto?.recommendedBuiltinIds]
+  );
+  const recStatus = activePhoto?.presetRecStatus ?? 'idle';
+  const sceneSummary = activePhoto?.sceneSummary ?? null;
 
-  // Sync category tab if user undoes/redoes into a preset from another category
+  const activePreset = useMemo(() => {
+    if (!recipe.preset.id) return undefined;
+    return (
+      aiRecommendedPresets.find((p) => p.id === recipe.preset.id) ??
+      findPreset(recipe.preset.id)
+    );
+  }, [recipe.preset.id, aiRecommendedPresets]);
+
+  const [activeCategory, setActiveCategory] = useState<string>(RECOMMENDED_CAT_ID);
+
+  // Sync category tab only when user undoes/redoes into a preset not shown in the current tab
   useEffect(() => {
-    if (activePreset && categories.some((c) => c.id === activePreset.category)) {
+    if (!activePreset) return;
+    if (activeCategory === RECOMMENDED_CAT_ID) return;
+    if (activePreset.isDynamicAi) {
+      setActiveCategory(RECOMMENDED_CAT_ID);
+      return;
+    }
+    if (baseCategories.some((c) => c.id === activePreset.category) && activeCategory !== activePreset.category) {
       setActiveCategory(activePreset.category);
     }
-  }, [activePreset, categories]);
+  }, [activePreset, activeCategory, baseCategories]);
 
-  const categoryPresets = useMemo(
-    () => presetsForCategory(activeCategory),
+  // Build ordered cards for the Recommended tab:
+  //   AI Custom Presets (1..3) -> Scene-Matched Built-ins (top 3) -> [divider] -> Remaining Fixed Presets
+  const recommendedLayout = useMemo(() => {
+    const aiCards: DisplayPresetCard[] = aiRecommendedPresets.map((preset, idx) => ({
+      preset,
+      cornerBadge:
+        idx === 0
+          ? { text: preset.badge || '最佳', tone: 'best' }
+          : { text: preset.badge || 'AI', tone: 'ai' },
+      reason: preset.recommendReason,
+    }));
+
+    const matchedIds = new Set<string>();
+    const matchedBuiltinCards: DisplayPresetCard[] = [];
+    for (const rec of recommendedBuiltinIds) {
+      const p = findPreset(rec.id);
+      if (!p || matchedIds.has(p.id)) continue;
+      matchedIds.add(p.id);
+      matchedBuiltinCards.push({
+        preset: p,
+        cornerBadge: { text: '推荐', tone: 'match' },
+        reason: rec.reason,
+      });
+    }
+
+    const remainingFixedCards: DisplayPresetCard[] = BUILTIN_PRESETS.filter(
+      (p) => !matchedIds.has(p.id)
+    ).map((preset) => ({ preset }));
+
+    return { aiCards, matchedBuiltinCards, remainingFixedCards };
+  }, [aiRecommendedPresets, recommendedBuiltinIds]);
+
+  const categoryBuiltins = useMemo(
+    () => (activeCategory === RECOMMENDED_CAT_ID ? [] : presetsForCategory(activeCategory)),
     [activeCategory]
   );
+
+  const visiblePresets = useMemo<PresetItem[]>(() => {
+    if (activeCategory === RECOMMENDED_CAT_ID) {
+      return [
+        ...recommendedLayout.aiCards.map((c) => c.preset),
+        ...recommendedLayout.matchedBuiltinCards.map((c) => c.preset),
+        ...recommendedLayout.remainingFixedCards.map((c) => c.preset),
+      ];
+    }
+    return categoryBuiltins;
+  }, [activeCategory, recommendedLayout, categoryBuiltins]);
 
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
 
@@ -59,32 +136,36 @@ export const PresetsTab: React.FC = () => {
   const activePhotoThumbUrl = activePhoto?.thumbUrl ?? '';
   const activePhotoStats = activePhoto?.stats ?? null;
 
-  const allCategoryPresets = useMemo(
-    () => categories.flatMap((c) => presetsForCategory(c.id)),
-    [categories]
-  );
+  const allPresetsPool = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: PresetItem[] = [];
+    for (const p of [...aiRecommendedPresets, ...BUILTIN_PRESETS]) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      merged.push(p);
+    }
+    return merged;
+  }, [aiRecommendedPresets]);
 
-  // Lazily render live thumbnails for the active category first, then warm remaining categories.
-  // Depend only on stable identity/image/orientation fields so background AI/updatedAt ticks never cancel rendering.
+  // Lazily render live thumbnails for visible presets first (AI custom + matched first!),
+  // then warm remaining presets in the background.
   useEffect(() => {
     if (!activePhotoId || !activePhotoThumbUrl) return;
     let cancelled = false;
 
-    // Hydrate from synchronous memory cache first
     const initial: Record<string, string> = {};
     const origHit = sharedPresetThumbRenderer.getCached(activePhotoId, orient, ORIGINAL_THUMB_KEY);
     if (origHit) initial[ORIGINAL_THUMB_KEY] = origHit;
-    for (const p of allCategoryPresets) {
+    for (const p of allPresetsPool) {
       const hit = sharedPresetThumbRenderer.getCached(activePhotoId, orient, p.id);
       if (hit) initial[p.id] = hit;
     }
     setThumbs(initial);
 
-    // Prioritize visible category presets first, then pre-warm the remaining categories in the background
-    const activeIds = new Set(categoryPresets.map((p) => p.id));
+    const visibleIds = new Set(visiblePresets.map((p) => p.id));
     const orderedPresets = [
-      ...categoryPresets,
-      ...allCategoryPresets.filter((p) => !activeIds.has(p.id)),
+      ...visiblePresets,
+      ...allPresetsPool.filter((p) => !visibleIds.has(p.id)),
     ];
 
     void sharedPresetThumbRenderer.renderBatch({
@@ -103,11 +184,106 @@ export const PresetsTab: React.FC = () => {
       cancelled = true;
       sharedPresetThumbRenderer.cancel();
     };
-  }, [activePhotoId, activePhotoThumbUrl, activePhotoStats, orient, categoryPresets, allCategoryPresets]);
+  }, [activePhotoId, activePhotoThumbUrl, activePhotoStats, orient, visiblePresets, allPresetsPool]);
 
   const selectedId = recipe.preset.id;
   const intensity = selectedId ? recipe.preset.intensity : 0;
   const autoLoading = aiTaskLoading === 'autoRetouch' || aiTaskLoading === 'autoColor';
+
+  const selectedReason = useMemo(() => {
+    if (!selectedId) return null;
+    const aiMatch = aiRecommendedPresets.find((p) => p.id === selectedId);
+    if (aiMatch?.recommendReason) return aiMatch.recommendReason;
+    const builtinMatch = recommendedBuiltinIds.find((r) => r.id === selectedId);
+    if (builtinMatch?.reason) return builtinMatch.reason;
+    return null;
+  }, [selectedId, aiRecommendedPresets, recommendedBuiltinIds]);
+
+  const showAiSkeletons =
+    activeCategory === RECOMMENDED_CAT_ID &&
+    aiRecommendedPresets.length === 0 &&
+    (recStatus === 'loading' || recStatus === 'idle');
+
+  const hasRecommendationsSection =
+    recommendedLayout.aiCards.length > 0 ||
+    recommendedLayout.matchedBuiltinCards.length > 0 ||
+    showAiSkeletons;
+
+  const fallbackSrc = thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl;
+
+  const renderPresetCard = (card: DisplayPresetCard) => {
+    const { preset, cornerBadge } = card;
+    const isSelected = selectedId === preset.id;
+    const thumbSrc = thumbs[preset.id];
+    const badgeClass =
+      cornerBadge?.tone === 'best'
+        ? 'bg-[#FF8A65] text-[#0E0F12] font-semibold shadow-[0_1px_4px_rgba(0,0,0,0.45)]'
+        : cornerBadge?.tone === 'ai'
+          ? 'bg-[#0E0F12]/82 text-[#FFD5C6] border border-[#FF8A65]/55 font-medium'
+          : 'bg-black/72 text-[#FFD5C6] border border-white/18 font-medium';
+
+    return (
+      <button
+        key={preset.id}
+        type="button"
+        data-testid={`preset-card-${preset.id}`}
+        data-ai-recommended={cornerBadge ? 'true' : undefined}
+        onClick={() => selectPreset(preset.id)}
+        className="shrink-0 flex flex-col items-center gap-1.5 w-[64px] active:scale-95 transition-transform"
+      >
+        <div
+          className={`relative w-[62px] h-[62px] rounded-[12px] overflow-hidden transition-all ${
+            isSelected
+              ? 'ring-2 ring-[#FF8A65] ring-offset-2 ring-offset-[#0E0F12]'
+              : cornerBadge?.tone === 'best' || cornerBadge?.tone === 'ai'
+                ? 'border border-[#FF8A65]/40'
+                : 'border border-white/10'
+          }`}
+          style={{ background: preset.previewGradient }}
+        >
+          {thumbSrc ? (
+            <img
+              src={thumbSrc}
+              alt={preset.name}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <>
+              {fallbackSrc ? (
+                <img
+                  src={fallbackSrc}
+                  alt={preset.name}
+                  className="w-full h-full object-cover opacity-70"
+                />
+              ) : null}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/25 to-transparent ceivi-shimmer"
+              />
+            </>
+          )}
+          {cornerBadge && (
+            <span
+              className={`pointer-events-none absolute top-1 left-1 px-1.5 py-[1px] rounded-[5px] text-[9px] leading-[13px] tracking-tight ${badgeClass}`}
+            >
+              {cornerBadge.text}
+            </span>
+          )}
+        </div>
+        <span
+          className={`text-[12px] leading-tight truncate max-w-full ${
+            isSelected
+              ? 'text-[#FF8A65] font-medium'
+              : cornerBadge?.tone === 'best' || cornerBadge?.tone === 'ai'
+                ? 'text-[#FFD5C6]'
+                : 'text-[#9CA2B0]'
+          }`}
+        >
+          {preset.name}
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div data-testid="presets-tab" className="w-full pt-1 pb-2 flex flex-col gap-1">
@@ -119,7 +295,7 @@ export const PresetsTab: React.FC = () => {
             value={intensity}
             min={0}
             max={100}
-            defaultValue={80}
+            defaultValue={activePreset?.isDynamicAi ? 100 : 80}
             showInlineValue
             disabled={!selectedId}
             onChangeStart={beginTransaction}
@@ -145,28 +321,68 @@ export const PresetsTab: React.FC = () => {
         </button>
       </div>
 
-      {/* Category tabs: 人像 / 胶片 / 氛围 / 黑白 */}
-      <div className="flex items-center justify-center gap-6 px-4">
+      {/* Category tabs: 推荐 / 人像 / 胶片 / 氛围 / 黑白 */}
+      <div className="flex items-center justify-center gap-5 px-4">
         {categories.map((cat) => {
           const active = cat.id === activeCategory;
+          const isRecTab = cat.id === RECOMMENDED_CAT_ID;
           return (
             <button
               key={cat.id}
               type="button"
               data-testid={`preset-cat-${cat.id}`}
               onClick={() => setActiveCategory(cat.id)}
-              className={`min-h-[38px] px-1 text-[14px] transition-colors ${
+              className={`min-h-[34px] px-1 text-[14px] inline-flex items-center gap-1 transition-colors ${
                 active ? 'text-[#FF8A65] font-medium' : 'text-[#8E94A3]'
               }`}
             >
-              {cat.label}
+              {isRecTab && <Sparkles className="w-3 h-3" />}
+              <span>{cat.label}</span>
             </button>
           );
         })}
       </div>
 
+      {/* Compact AI scene diagnosis / recommendation reason bar on 推荐 tab */}
+      {activeCategory === RECOMMENDED_CAT_ID && (
+        <div
+          data-testid="preset-scene-bar"
+          className="px-4 flex items-center justify-between gap-2 text-[11px] leading-tight min-h-[16px]"
+        >
+          <span className="text-[#9CA2B0] truncate">
+            {selectedReason ? (
+              <>
+                <span className="text-[#FF8A65]">推荐理由</span> · {selectedReason}
+              </>
+            ) : sceneSummary ? (
+              <>
+                <span className="text-[#FFD5C6]">AI 识别：{sceneSummary}</span> · 专属推荐已置顶
+              </>
+            ) : recStatus === 'loading' || recStatus === 'idle' ? (
+              'AI 正在根据照片风格生成专属推荐…'
+            ) : (
+              '固定预设'
+            )}
+          </span>
+          {recStatus === 'error' && (
+            <button
+              type="button"
+              data-testid="preset-rec-retry-btn"
+              onClick={() => void fetchPresetRecommendations(true)}
+              className="shrink-0 inline-flex items-center gap-1 text-[#FF8A65] hover:text-[#FFD5C6]"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>重试推荐</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Horizontal thumbnail strip */}
-      <div className="flex items-start gap-2.5 overflow-x-auto no-scrollbar px-4 pt-1 pb-1">
+      <div
+        data-testid="preset-strip"
+        className="flex items-start gap-2.5 overflow-x-auto no-scrollbar px-4 pt-1 pb-1"
+      >
         {/* Original ("原图") card */}
         <button
           type="button"
@@ -181,9 +397,9 @@ export const PresetsTab: React.FC = () => {
                 : 'border border-white/10'
             }`}
           >
-            {thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl ? (
+            {fallbackSrc ? (
               <img
-                src={thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl}
+                src={fallbackSrc}
                 alt="原图"
                 className="w-full h-full object-cover"
               />
@@ -200,59 +416,44 @@ export const PresetsTab: React.FC = () => {
           </span>
         </button>
 
-        {/* Category preset cards */}
-        {categoryPresets.map((preset) => {
-          const isSelected = selectedId === preset.id;
-          const thumbSrc = thumbs[preset.id];
-          const fallbackSrc = thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              data-testid={`preset-card-${preset.id}`}
-              onClick={() => selectPreset(preset.id)}
-              className="shrink-0 flex flex-col items-center gap-1.5 w-[64px] active:scale-95 transition-transform"
-            >
+        {activeCategory === RECOMMENDED_CAT_ID ? (
+          <>
+            {/* 1. AI custom neural presets (or fixed-width shimmer placeholders while loading) */}
+            {showAiSkeletons
+              ? [0, 1, 2].map((idx) => (
+                  <div
+                    key={`ai-skel-${idx}`}
+                    data-testid="preset-ai-rec-skeleton"
+                    aria-hidden="true"
+                    className="shrink-0 flex flex-col items-center gap-1.5 w-[64px]"
+                  >
+                    <div className="relative w-[62px] h-[62px] rounded-[12px] overflow-hidden bg-[#1D1F26] border border-[#FF8A65]/25">
+                      <div className="absolute inset-0 bg-gradient-to-r from-transparent via-[#FF8A65]/18 to-transparent ceivi-shimmer" />
+                    </div>
+                    <span className="text-[11px] leading-tight text-[#7E8594]">AI 定制</span>
+                  </div>
+                ))
+              : recommendedLayout.aiCards.map(renderPresetCard)}
+
+            {/* 2. Top scene-matched built-in presets */}
+            {recommendedLayout.matchedBuiltinCards.map(renderPresetCard)}
+
+            {/* 3. Subtle divider between AI/recommended zone and remaining fixed presets */}
+            {hasRecommendationsSection && recommendedLayout.remainingFixedCards.length > 0 && (
               <div
-                className={`relative w-[62px] h-[62px] rounded-[12px] overflow-hidden transition-all ${
-                  isSelected
-                    ? 'ring-2 ring-[#FF8A65] ring-offset-2 ring-offset-[#0E0F12]'
-                    : 'border border-white/10'
-                }`}
-                style={{ background: preset.previewGradient }}
-              >
-                {thumbSrc ? (
-                  <img
-                    src={thumbSrc}
-                    alt={preset.name}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <>
-                    {fallbackSrc ? (
-                      <img
-                        src={fallbackSrc}
-                        alt={preset.name}
-                        className="w-full h-full object-cover opacity-70"
-                      />
-                    ) : null}
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/25 to-transparent ceivi-shimmer"
-                    />
-                  </>
-                )}
-              </div>
-              <span
-                className={`text-[12px] leading-tight truncate max-w-full ${
-                  isSelected ? 'text-[#FF8A65] font-medium' : 'text-[#9CA2B0]'
-                }`}
-              >
-                {preset.name}
-              </span>
-            </button>
-          );
-        })}
+                aria-hidden="true"
+                data-testid="preset-rec-divider"
+                className="shrink-0 w-[1px] h-[44px] mt-[9px] bg-white/12 rounded-full"
+              />
+            )}
+
+            {/* 4. Remaining fixed presets */}
+            {recommendedLayout.remainingFixedCards.map(renderPresetCard)}
+          </>
+        ) : (
+          /* Standard category view */
+          categoryBuiltins.map((preset) => renderPresetCard({ preset }))
+        )}
       </div>
     </div>
   );

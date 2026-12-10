@@ -77,6 +77,7 @@ import {
   createDefaultRecipe,
   type BackgroundMode,
   type BackgroundSettings,
+  type BuiltinPresetRecommendation,
   type ColorSettings,
   type CropRect,
   type CurveChannel,
@@ -87,7 +88,9 @@ import {
   type HslColor,
   type PhotoAiAssets,
   type PresetBeautyKey,
+  type PresetItem,
   type PresetNumericColorKey,
+  type RecommendedCustomPresetPayload,
   type ToastItem,
 } from '../types/recipe';
 import {
@@ -134,6 +137,12 @@ export interface ActivePhotoSession {
   serverOriginalUrl?: string;
   /** Set when opened inside the login-free /free single-photo trial flow (in-memory only). */
   freeTrial?: boolean;
+  /** Per-photo AI preset recommendations (AI custom neural presets + scene-ranked built-ins). */
+  presetRecStatus?: 'idle' | 'loading' | 'ready' | 'error';
+  sceneSummary?: string | null;
+  sceneTags?: string[];
+  aiRecommendedPresets?: PresetItem[];
+  recommendedBuiltinIds?: BuiltinPresetRecommendation[];
 }
 
 export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting' | 'deepRetouch';
@@ -241,6 +250,7 @@ interface EditorStoreState {
   // Actions: Presets
   selectPreset: (presetId: string | null) => void;
   setPresetIntensity: (intensity: number) => void;
+  fetchPresetRecommendations: (force?: boolean) => Promise<void>;
 
   // Actions: Beauty
   setBeautyToolValue: (tool: BeautyTool, value: number) => void;
@@ -305,9 +315,42 @@ let activeProxyBlob: Blob | null = null;
 let activeAnalysisBlobCache: { photoId: string; blob: Blob } | null = null;
 let portraitAbort: AbortController | null = null;
 let mattingAbort: AbortController | null = null;
+let presetRecAbort: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 let effectFeedbackSeq = 0;
+
+function mapRecommendedCustomPreset(item: RecommendedCustomPresetPayload): PresetItem {
+  return {
+    id: item.id,
+    name: item.name,
+    subtitle: item.subtitle,
+    category: 'portrait',
+    scope: 'all',
+    tags: ['AI定制'],
+    badge: item.badge || 'AI',
+    previewGradient: item.previewGradient,
+    aiLutDataUrl: item.aiLutDataUrl ?? null,
+    dualLut: Boolean(item.dualLut),
+    lutIntensity: item.lutIntensity ?? (item.aiLutDataUrl ? 100 : 0),
+    color: item.color ?? {},
+    beauty: item.beauty && Object.keys(item.beauty).length > 0 ? item.beauty : undefined,
+    // Neural sliders already reflect this exact photo's exposure/WB/tone — skip heuristic adaptive double-apply
+    adaptive: { exposure: 0, wb: 0, tone: 0 },
+    isDynamicAi: true,
+    recommendReason: item.reason,
+  };
+}
+
+function resolvePresetForPhoto(
+  presetId: string | null | undefined,
+  photo: ActivePhotoSession | null
+): PresetItem | undefined {
+  if (!presetId) return undefined;
+  const dynamicHit = photo?.aiRecommendedPresets?.find((p) => p.id === presetId);
+  if (dynamicHit) return dynamicHit;
+  return findPreset(presetId);
+}
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -665,8 +708,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     goHome() {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -735,8 +780,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     goProjectsHome() {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -816,8 +863,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     resetAccountWorkspace() {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -938,8 +987,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async openProject(id) {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1075,8 +1126,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async openTask(taskId) {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1164,6 +1217,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             /* non-fatal */
           }
         })();
+
+        // Kick off per-photo AI preset recommendations in parallel
+        void get().fetchPresetRecommendations();
 
         // Poll server worker automatically if the task is still queued/running
         if (detail.status === 'queued' || detail.status === 'running') {
@@ -1320,8 +1376,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async openFreeTrialPhoto(picked) {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1404,8 +1462,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           }
         })();
 
-        // Immediately run portrait analysis in guest mode (deepRetouch disabled for guests)
+        // Immediately run portrait analysis & AI preset recommendations in guest mode
         void get().analyzeCurrentPhoto({ deepRetouch: false });
+        void get().fetchPresetRecommendations();
       } catch (err) {
         const heic = err instanceof ImageDecodeError || isLikelyHeic(picked.name, picked.blob.type);
         get().addToast(
@@ -1423,8 +1482,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async openPhoto(id) {
       portraitAbort?.abort();
       mattingAbort?.abort();
+      presetRecAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
+      presetRecAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1511,9 +1572,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }
       })();
 
-      // Kick off lazy portrait analysis (face + parsing + ABPN, optional deep retouch)
+      // Kick off lazy portrait analysis & per-photo AI preset recommendations
       const wantDeep = Boolean(recipe.ai?.deepRetouch) && get().serverFeatures.deepRetouch;
       void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+      void get().fetchPresetRecommendations();
     },
 
     async deletePhoto(id) {
@@ -1672,16 +1734,17 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         get().triggerEffectFeedback('已还原原图');
         return;
       }
-      const preset = findPreset(presetId);
+      const preset = resolvePresetForPhoto(presetId, photo);
       if (!preset) return;
       get().mutateRecipe(
         (draft) => {
           const same = draft.preset.id === preset.id;
-          const targetIntensity = same ? draft.preset.intensity : 80;
+          const defaultIntensity = preset.isDynamicAi ? 100 : 80;
+          const targetIntensity = same ? draft.preset.intensity : defaultIntensity;
           syncPresetSlidersToRecipe(draft, preset, targetIntensity, photo?.stats);
         },
         true,
-        `预设 · ${preset.name}`
+        preset.isDynamicAi ? `AI 推荐 · ${preset.name}` : `预设 · ${preset.name}`
       );
       get().triggerEffectFeedback(`已应用 · ${preset.name}`);
     },
@@ -1690,13 +1753,60 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
       const photo = get().activePhoto;
       get().mutateRecipe((draft) => {
-        const preset = findPreset(draft.preset.id);
+        const preset = resolvePresetForPhoto(draft.preset.id, photo);
         if (!preset) {
           draft.preset.intensity = clamped;
           return;
         }
         syncPresetSlidersToRecipe(draft, preset, clamped, photo?.stats);
       }, false);
+    },
+
+    async fetchPresetRecommendations(force = false) {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      if (!force && (photo.presetRecStatus === 'loading' || photo.presetRecStatus === 'ready')) {
+        return;
+      }
+      presetRecAbort?.abort();
+      const ctrl = new AbortController();
+      presetRecAbort = ctrl;
+
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photo.id
+          ? { activePhoto: { ...s.activePhoto, presetRecStatus: 'loading' } }
+          : s
+      );
+
+      try {
+        const blob = await getAnalysisBlob(photo.id);
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+        const res = await aiClient.recommendPresets(blob, ctrl.signal);
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
+
+        const mappedPresets = (res.customPresets ?? []).map(mapRecommendedCustomPreset);
+        set((s) =>
+          s.activePhoto && s.activePhoto.id === photo.id
+            ? {
+                activePhoto: {
+                  ...s.activePhoto,
+                  presetRecStatus: 'ready',
+                  sceneSummary: res.sceneSummary || null,
+                  sceneTags: res.sceneTags ?? [],
+                  aiRecommendedPresets: mappedPresets,
+                  recommendedBuiltinIds: res.builtinRecommendations ?? [],
+                },
+              }
+            : s
+        );
+      } catch (err) {
+        if (isAbortError(err)) return;
+        set((s) =>
+          s.activePhoto && s.activePhoto.id === photo.id
+            ? { activePhoto: { ...s.activePhoto, presetRecStatus: 'error' } }
+            : s
+        );
+      }
     },
 
     // -----------------------------------------------------------------------
@@ -2497,8 +2607,10 @@ registerAccountResetHook(() => {
 export function resetStoreInternals(): void {
   portraitAbort?.abort();
   mattingAbort?.abort();
+  presetRecAbort?.abort();
   portraitAbort = null;
   mattingAbort = null;
+  presetRecAbort = null;
   if (saveTimer !== null) {
     clearTimeout(saveTimer);
     saveTimer = null;

@@ -392,3 +392,25 @@ export function composeLutStripsRgba(
   }
   return out;
 }
+
+/**
+ * Compose a dual FG/BG `1089x66` AI 3D LUT strip (top 33 rows = foreground/person,
+ * bottom 33 rows = background, matching ColorNet-Pro-Max) with a `1089x33` style LUT.
+ */
+export function composeDualLutStripsRgba(
+  aiDualRgba: Uint8Array | Uint8ClampedArray,
+  aiAlpha: number,
+  styleRgba: Uint8Array | Uint8ClampedArray,
+  styleAlpha: number,
+  size: number = LUT_3D_SIZE
+): Uint8Array {
+  const bandBytes = size * size * size * 4;
+  const fgBand = aiDualRgba.subarray(0, bandBytes);
+  const bgBand = aiDualRgba.subarray(bandBytes, bandBytes * 2);
+  const outFg = composeLutStripsRgba(fgBand, aiAlpha, styleRgba, styleAlpha, size);
+  const outBg = composeLutStripsRgba(bgBand, aiAlpha, styleRgba, styleAlpha, size);
+  const out = new Uint8Array(bandBytes * 2);
+  out.set(outFg, 0);
+  out.set(outBg, bandBytes);
+  return out;
+}

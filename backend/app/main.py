@@ -22,7 +22,11 @@ from fastapi.staticfiles import StaticFiles
 
 from app import accounts_repo
 from app.admission import AdmissionRejected, admission_controller
-from app.algorithms.color_ai import compute_auto_color, compute_best_auto_color
+from app.algorithms.color_ai import (
+    compute_auto_color,
+    compute_best_auto_color,
+    compute_preset_recommendations,
+)
 from app.algorithms.deltas import (
     generate_blemish_delta,
     generate_deep_retouch_delta,
@@ -1107,6 +1111,66 @@ def auto_color_endpoint(
             payload = {
                 "photoHash": photo_hash,
                 **params,
+                "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            cache_store.set_json(ns, payload)
+            return payload
+
+
+# 6. POST /api/recommend-presets
+@app.post("/api/recommend-presets")
+def recommend_presets_endpoint(
+    request: Request,
+    image: UploadFile = File(...),
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+
+    with admission_controller.byte_reservation() as res:
+        raw_bytes = admission_controller.read_bounded_upload(image, res)
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
+
+        active_styles = [
+            s for s in (0, 1, 2) if pro_model_manager.is_active("colornet_pro", style=s)
+        ]
+        use_pm_mask = (
+            bool(active_styles)
+            and DEVICE_INFO.device == "cuda"
+            and pro_model_manager.is_active("parsematte_pro")
+        )
+        style_sig = ",".join(str(s) for s in active_styles) if active_styles else "rule"
+        hash_prefix = f"rec_presets_v1_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode("utf-8")
+        photo_hash = sha256_bytes(hash_prefix, raw_bytes)
+        ns = f"{_cache_ns_prefix(request)}recpresets_{photo_hash}"
+        cached = cache_store.get_json(ns)
+        if cached is not None:
+            cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return cached
+
+        with admission_controller.heavy_slot():
+            try:
+                rgb_orig, _, _ = decode_image_bytes(raw_bytes)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
+
+            person_mask: Optional[np.ndarray] = None
+            if use_pm_mask:
+                try:
+                    from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+                    work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
+                    person_mask = run_parsematte_alpha(work_rgb)
+                except Exception as exc:
+                    logger.warning("ParseMatte-Pro mask for recommend-presets skipped: %s", exc)
+                    person_mask = None
+
+            rec = compute_preset_recommendations(rgb_orig, person_mask=person_mask)
+            payload = {
+                "photoHash": photo_hash,
+                **rec,
                 "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
             }
             cache_store.set_json(ns, payload)

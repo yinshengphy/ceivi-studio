@@ -7,6 +7,7 @@ import {
   type PhotoAiAssets,
   type PortraitAnalyzeResponse,
   type PortraitJobResponse,
+  type RecommendPresetsResponse,
 } from '../types/recipe';
 import { apiUrl, resolveAssetUrl } from './config';
 import { getAuthHeaders } from './accountClient';
@@ -241,6 +242,12 @@ export const aiClient = {
       fd.append('style', String(style));
     }
     return postForm<AutoColorResponse>(API_ENDPOINTS.AUTO_COLOR, fd, 60_000, signal);
+  },
+
+  async recommendPresets(image: Blob, signal?: AbortSignal): Promise<RecommendPresetsResponse> {
+    const fd = new FormData();
+    fd.append('image', image, 'source.jpg');
+    return postForm<RecommendPresetsResponse>(API_ENDPOINTS.RECOMMEND_PRESETS, fd, 45_000, signal);
   },
 
   async initFreeTrialSession(signal?: AbortSignal): Promise<{

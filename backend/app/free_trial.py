@@ -46,6 +46,7 @@ _ALLOWED_GUEST_POST_PATHS = frozenset(
         "/api/matting",
         "/api/inpaint",
         "/api/auto-color",
+        "/api/recommend-presets",
     }
 )
 

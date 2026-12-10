@@ -1,6 +1,6 @@
 import { CeiviEngine } from '../../engine/CeiviEngine';
 import { createDefaultRecipe, type EditRecipe, type PresetItem } from '../../types/recipe';
-import { composeRenderRecipe } from './compose';
+import { syncPresetSlidersToRecipe } from './compose';
 import type { ImageStatsLike } from './presetApi';
 
 /**
@@ -129,16 +129,15 @@ export class PresetThumbnailRenderer {
       await yieldFrame();
     }
 
-    // 2. Render each preset thumbnail lazily
+    // 2. Render each preset thumbnail lazily (supports both static built-ins and dynamic AI presets)
     for (const preset of pendingPresets) {
       if (token !== this.queueToken) return;
       const base = makeBaseRecipe();
-      base.preset = { id: preset.id, name: preset.name, intensity: 100, scope: 'color' };
-      const composed = composeRenderRecipe(base, stats);
-      engine.setRecipe(composed, { bypassEdits: false, showMaskOverlay: false, ignoreCrop: true });
+      syncPresetSlidersToRecipe(base, preset, 100, stats);
+      engine.setRecipe(base, { bypassEdits: false, showMaskOverlay: false, ignoreCrop: true });
       await engine.waitForPendingAssets();
       if (token !== this.queueToken) return;
-      engine.renderNow(composed, { bypassEdits: false, showMaskOverlay: false, ignoreCrop: true });
+      engine.renderNow(base, { bypassEdits: false, showMaskOverlay: false, ignoreCrop: true });
       const dataUrl = this.canvas.toDataURL('image/jpeg', 0.78);
       const key = this.cacheKey(photoId, orient, preset.id);
       this.putCache(key, dataUrl);

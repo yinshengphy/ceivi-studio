@@ -219,6 +219,23 @@ def lut3d_to_strip_png_data_url(lut_3d: np.ndarray) -> str:
     return f"data:image/png;base64,{b64}"
 
 
+def dual_lut3d_to_strip_png_data_url(lut_fg: np.ndarray, lut_bg: np.ndarray) -> str:
+    """Encode foreground + background 33^3 3D LUT tensors into a 1089x66 PNG Data URL.
+
+    Top 33 rows (`y in [0..32]`) store `lut_fg`, bottom 33 rows (`y in [33..65]`) store `lut_bg`,
+    matching `ColorNet-Pro-Max` Phase P1 and PASS4 WebGL2 dual-LUT shader layout bit-for-bit.
+    """
+    fg_strip = lut3d_to_strip_rgb(lut_fg)
+    bg_strip = lut3d_to_strip_rgb(lut_bg)
+    dual_rgb = np.concatenate([fg_strip, bg_strip], axis=0)  # (66, 1089, 3)
+    dual_bgr = cv2.cvtColor(dual_rgb, cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".png", dual_bgr)
+    if not ok:
+        raise RuntimeError("Failed to encode 1089x66 dual AI LUT strip PNG")
+    b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
 def compute_auto_color_pro(
     rgb: np.ndarray,
     *,
@@ -291,10 +308,16 @@ def compute_auto_color_pro(
     result["sceneLabel"] = rule_params["sceneLabel"]
     result["engine"] = "colornet_pro"
     result["style"] = resolved_style
-    if len(outs) >= 2:
+    if len(outs) >= 3:
+        # Forward-compatible with ColorNet-Pro-Max dual FG/BG 3D LUT outputs
+        result["aiLutDataUrl"] = dual_lut3d_to_strip_png_data_url(outs[1], outs[2])
+        result["dualLut"] = True
+    elif len(outs) >= 2:
         result["aiLutDataUrl"] = lut3d_to_strip_png_data_url(outs[1])
+        result["dualLut"] = False
     else:
         result["aiLutDataUrl"] = None
+        result["dualLut"] = False
     return result
 
 
@@ -319,3 +342,523 @@ def compute_best_auto_color(
     out = compute_auto_color(rgb)
     out["engine"] = "rule"
     return out
+
+
+# ---------------------------------------------------------------------------
+# Smart Per-Image Preset Recommendation (AI Custom Presets + Scene-Ranked Builtins)
+# ---------------------------------------------------------------------------
+
+_AI_STYLE_PROFILES: Dict[int, Dict[str, Any]] = {
+    0: {
+        "name": "AI 通透",
+        "subtitle": "AI 专属调色 · 清透平衡肤色与立体层次",
+        "reason": "通透清亮 · 肤色自然",
+        "previewGradient": "linear-gradient(135deg, #f3dfd2 0%, #d8a78c 55%, #5b4942 100%)",
+        "beauty": {
+            "skin.neutralGray": 36,
+            "skin.smooth": 20,
+            "skin.whiten": 14,
+            "blemish.acne": 44,
+            "blemish.darkCircles": 28,
+            "eyesTeeth.eyeBright": 18,
+        },
+    },
+    1: {
+        "name": "AI 暖润",
+        "subtitle": "AI 专属调色 · 柔和奶油暖调与细腻光感",
+        "reason": "暖润柔和 · 奶油肤感",
+        "previewGradient": "linear-gradient(135deg, #f8e4cf 0%, #e5b794 55%, #845e49 100%)",
+        "beauty": {
+            "skin.neutralGray": 44,
+            "skin.smooth": 26,
+            "skin.whiten": 18,
+            "blemish.acne": 48,
+            "blemish.darkCircles": 32,
+            "blemish.nasolabial": 18,
+            "eyesTeeth.eyeBright": 20,
+        },
+    },
+    2: {
+        "name": "AI 质感",
+        "subtitle": "AI 专属调色 · 饱满反差与胶片级通透光影",
+        "reason": "质感立体 · 层次分明",
+        "previewGradient": "linear-gradient(135deg, #e5d8cd 0%, #9b8c82 55%, #2f2c2d 100%)",
+        "beauty": {
+            "skin.neutralGray": 26,
+            "skin.smooth": 14,
+            "skin.whiten": 8,
+            "blemish.acne": 36,
+            "blemish.darkCircles": 22,
+            "eyesTeeth.eyeBright": 16,
+        },
+    },
+    # Forward-compatible metadata slots for ColorNet-Pro-Max (Phase P1)
+    3: {
+        "name": "AI 清透",
+        "subtitle": "Pro-Max 商业清透双 LUT · 人物背景分离精调",
+        "reason": "商业清透 · 零发灰",
+        "previewGradient": "linear-gradient(135deg, #f6ebe3 0%, #dfbfb0 55%, #7b6660 100%)",
+        "beauty": {
+            "skin.neutralGray": 38,
+            "skin.smooth": 22,
+            "skin.whiten": 16,
+            "blemish.acne": 46,
+            "blemish.darkCircles": 30,
+            "eyesTeeth.eyeBright": 20,
+        },
+    },
+    4: {
+        "name": "AI 胶片",
+        "subtitle": "Pro-Max 自然胶片双 LUT · 温润肤色与电影感环境",
+        "reason": "自然胶片 · 氛围浓郁",
+        "previewGradient": "linear-gradient(135deg, #f0d7b5 0%, #c4926c 55%, #4e4138 100%)",
+        "beauty": {
+            "skin.neutralGray": 28,
+            "skin.smooth": 16,
+            "blemish.acne": 38,
+            "blemish.darkCircles": 24,
+            "eyesTeeth.eyeBright": 16,
+        },
+    },
+}
+
+
+def analyze_scene_profile(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Extract fast lighting, color-distribution, and portrait-framing cues for preset recommendation."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 256.0 / max(h, w))
+    sw, sh = max(32, int(w * scale)), max(32, int(h * scale))
+    small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+    rgb_f = small.astype(np.float32) / 255.0
+    lab = _rgb_to_lab_f32(rgb_f)
+    L, A, B = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    chroma = np.hypot(A, B)
+
+    skin_mask = _detect_skin_mask(small, lab)
+    skin_ratio = float(np.mean(skin_mask))
+
+    if person_mask is not None and person_mask.size > 0:
+        pm_small = cv2.resize(
+            np.clip(person_mask.astype(np.float32), 0.0, 1.0),
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+        person_ratio = float(np.mean(pm_small > 0.35))
+        bg_mask = pm_small <= 0.25
+    else:
+        person_ratio = min(1.0, skin_ratio * 3.2)
+        bg_mask = ~skin_mask
+
+    has_portrait = person_ratio >= 0.08 or skin_ratio >= 0.025
+    is_closeup = skin_ratio >= 0.12 or person_ratio >= 0.38
+
+    p10, p25, p50, p75, p90, p98 = [float(x) for x in np.percentile(L, [10, 25, 50, 75, 90, 98])]
+    iqr = p75 - p25
+    med_chroma = float(np.median(chroma))
+
+    skin_l = float(np.median(L[skin_mask])) if np.count_nonzero(skin_mask) > 24 else p50
+    bg_l = float(np.median(L[bg_mask])) if np.count_nonzero(bg_mask) > 64 else p50
+    is_backlit = has_portrait and (bg_l - skin_l > 11.0 or (p90 > 82.0 and skin_l < 58.0))
+    is_low_light = p50 < 40.0
+    is_high_key = p50 > 64.0 and p10 > 24.0
+    is_monochrome = med_chroma < 4.5
+
+    # Hue distribution on non-skin / background pixels (OpenCV HSV H in 0..179 -> deg = H*2)
+    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
+    hue_deg = hsv[:, :, 0].astype(np.float32) * 2.0
+    sat = hsv[:, :, 1].astype(np.float32) / 255.0
+    val = hsv[:, :, 2].astype(np.float32) / 255.0
+    non_skin = ~skin_mask
+    non_skin_count = max(1, int(np.count_nonzero(non_skin)))
+
+    green_foliage = float(
+        np.count_nonzero(non_skin & (hue_deg >= 62.0) & (hue_deg <= 165.0) & (sat >= 0.18) & (val >= 0.14))
+    ) / non_skin_count
+    blue_cool = float(
+        np.count_nonzero(non_skin & (hue_deg >= 188.0) & (hue_deg <= 258.0) & (sat >= 0.16) & (val >= 0.15))
+    ) / non_skin_count
+    warm_gold = float(
+        np.count_nonzero(non_skin & (hue_deg >= 14.0) & (hue_deg <= 54.0) & (sat >= 0.24) & (val >= 0.28))
+    ) / non_skin_count
+    neon_accent = float(
+        np.count_nonzero(
+            (val >= 0.55) & (sat >= 0.48) & ((hue_deg >= 270.0) | (hue_deg <= 18.0) | ((hue_deg >= 175.0) & (hue_deg <= 235.0)))
+        )
+    ) / max(1, sw * sh)
+    is_night_neon = is_low_light and (neon_accent >= 0.025 or blue_cool >= 0.18)
+
+    neutral_mask = (L > 18.0) & (L < 93.0) & (chroma < np.percentile(chroma, 55)) & non_skin
+    cast_b = float(np.median(B[neutral_mask])) if np.count_nonzero(neutral_mask) > 48 else float(np.mean(B))
+
+    tags: list[str] = []
+    if has_portrait:
+        tags.append("人像特写" if is_closeup else "人像")
+    if is_backlit:
+        tags.append("逆光")
+    if is_night_neon:
+        tags.append("夜景氛围")
+    elif is_low_light:
+        tags.append("暗光")
+    elif is_high_key:
+        tags.append("高调明亮")
+    if green_foliage >= 0.16:
+        tags.append("户外森系")
+    elif warm_gold >= 0.18:
+        tags.append("暖阳光感")
+    elif blue_cool >= 0.20:
+        tags.append("冷调环境")
+    if is_monochrome:
+        tags.append("低饱和极简")
+
+    if is_monochrome:
+        summary = "极简光影人像" if has_portrait else "极简高反差影调"
+    elif is_backlit:
+        summary = "逆光暖调人像" if warm_gold >= 0.12 else "逆光人像"
+    elif is_night_neon:
+        summary = "夜景氛围人像" if has_portrait else "城市夜景光影"
+    elif green_foliage >= 0.16:
+        summary = "户外森系人像" if has_portrait else "森系自然风光"
+    elif warm_gold >= 0.18:
+        summary = "暖阳光感人像" if has_portrait else "日落暖调风光"
+    elif blue_cool >= 0.20 and p50 < 54.0:
+        summary = "蓝调冷色人像" if has_portrait else "蓝调冷色风光"
+    elif is_high_key and has_portrait:
+        summary = "清透高调人像"
+    elif is_low_light:
+        summary = "室内暗光人像" if has_portrait else "暗调氛围光影"
+    elif is_closeup:
+        summary = "质感人像特写"
+    elif has_portrait:
+        summary = "自然柔和人像"
+    else:
+        summary = "自然层次光影"
+
+    return {
+        "lumaMedian": round(p50, 1),
+        "lumaP10": round(p10, 1),
+        "lumaP90": round(p90, 1),
+        "lumaP98": round(p98, 1),
+        "iqr": round(iqr, 1),
+        "medChroma": round(med_chroma, 1),
+        "castB": round(cast_b, 2),
+        "skinRatio": round(skin_ratio, 4),
+        "personRatio": round(person_ratio, 4),
+        "hasPortrait": has_portrait,
+        "isCloseUp": is_closeup,
+        "isBacklit": is_backlit,
+        "isLowLight": is_low_light,
+        "isNightNeon": is_night_neon,
+        "isHighKey": is_high_key,
+        "isMonochrome": is_monochrome,
+        "greenFoliage": round(green_foliage, 4),
+        "blueCool": round(blue_cool, 4),
+        "warmGold": round(warm_gold, 4),
+        "sceneSummary": summary,
+        "sceneTags": tags[:4],
+    }
+
+
+def rank_builtin_presets(profile: Dict[str, Any], top_k: int = 3) -> list[Dict[str, Any]]:
+    """Score all 16 built-in presets against the scene profile and pick diverse top-K matches."""
+    has_p = bool(profile["hasPortrait"])
+    closeup = bool(profile["isCloseUp"])
+    backlit = bool(profile["isBacklit"])
+    low_light = bool(profile["isLowLight"])
+    night_neon = bool(profile["isNightNeon"])
+    high_key = bool(profile["isHighKey"])
+    mono = bool(profile["isMonochrome"])
+    green = float(profile["greenFoliage"])
+    blue = float(profile["blueCool"])
+    warm = float(profile["warmGold"])
+    iqr = float(profile["iqr"])
+    chroma = float(profile["medChroma"])
+    cast_b = float(profile["castB"])
+
+    # (preset_id, category, score, reason)
+    scored: list[tuple[str, str, float, str]] = [
+        (
+            "portrait-natural",
+            "portrait",
+            0.52 + (0.20 if has_p else -0.18) + (0.08 if not low_light and not backlit else 0.0),
+            "保留原生质感",
+        ),
+        (
+            "portrait-cream",
+            "portrait",
+            0.46
+            + (0.28 if closeup else (0.18 if has_p else -0.28))
+            + (0.14 if backlit or warm > 0.12 else 0.0)
+            + (0.08 if iqr < 42 else 0.0),
+            "柔光奶油肤质" if closeup else "柔和提亮人像",
+        ),
+        (
+            "portrait-coolwhite",
+            "portrait",
+            0.40
+            + (0.24 if has_p else -0.25)
+            + (0.24 if high_key else 0.0)
+            + (0.12 if cast_b > 5.0 else 0.0)
+            - (0.18 if low_light else 0.0),
+            "清透提亮冷白",
+        ),
+        (
+            "portrait-jfresh",
+            "portrait",
+            0.44
+            + (0.18 if has_p else -0.05)
+            + (0.26 if green > 0.14 else 0.0)
+            + (0.22 if high_key else 0.0)
+            + (0.12 if blue > 0.14 else 0.0)
+            - (0.18 if low_light else 0.0),
+            "适配清新空气感" if green > 0.14 or high_key else "日系清透通透",
+        ),
+        (
+            "portrait-kmag",
+            "portrait",
+            0.42 + (0.26 if closeup else (0.14 if has_p else -0.25)) + (0.14 if high_key else 0.0),
+            "精致杂志柔焦",
+        ),
+        (
+            "film-portra400",
+            "film",
+            0.50
+            + (0.16 if has_p else 0.08)
+            + (0.20 if backlit or warm > 0.14 else 0.0)
+            + (0.10 if 40 <= float(profile["lumaMedian"]) <= 68 else 0.0),
+            "适配暖调人像胶片" if has_p else "经典柯达负片",
+        ),
+        (
+            "film-fuji400h",
+            "film",
+            0.44
+            + (0.28 if green > 0.14 else 0.0)
+            + (0.14 if high_key else 0.0)
+            + (0.10 if has_p else 0.06),
+            "适配户外青绿胶片",
+        ),
+        (
+            "film-classicchrome",
+            "film",
+            0.42
+            + (0.22 if not has_p else 0.02)
+            + (0.18 if chroma < 16.0 else 0.0)
+            + (0.14 if iqr > 44.0 else 0.0),
+            "适配纪实质感影调",
+        ),
+        (
+            "film-cinestill800t",
+            "film",
+            0.34
+            + (0.48 if night_neon else (0.34 if low_light else -0.10))
+            + (0.12 if blue > 0.14 else 0.0),
+            "适配夜景电影灯光",
+        ),
+        (
+            "mood-hkwarm",
+            "mood",
+            0.38
+            + (0.26 if low_light else 0.0)
+            + (0.22 if warm > 0.14 else 0.0)
+            + (0.10 if has_p else 0.05),
+            "适配复古暖调氛围",
+        ),
+        (
+            "mood-sunsetgold",
+            "mood",
+            0.38
+            + (0.36 if warm > 0.16 else 0.0)
+            + (0.26 if backlit else 0.0)
+            + (0.08 if not low_light else -0.08),
+            "适配逆光日落暖阳",
+        ),
+        (
+            "mood-darkforest",
+            "mood",
+            0.32
+            + (0.46 if green > 0.16 else (-0.12 if green < 0.05 else 0.0))
+            + (0.12 if not high_key else -0.06),
+            "适配森系深绿环境",
+        ),
+        (
+            "mood-bluehour",
+            "mood",
+            0.34
+            + (0.38 if blue > 0.18 else 0.0)
+            + (0.24 if low_light or night_neon else 0.0),
+            "适配蓝调冷色氛围",
+        ),
+        (
+            "bw-soft",
+            "bw",
+            0.28 + (0.42 if mono else 0.0) + (0.14 if closeup and iqr < 38 else 0.0),
+            "适配柔和黑白人像",
+        ),
+        (
+            "bw-contrast",
+            "bw",
+            0.26 + (0.46 if mono else 0.0) + (0.22 if iqr > 48 else 0.0) + (0.10 if low_light else 0.0),
+            "适配高反差戏剧光影",
+        ),
+        (
+            "bw-silver",
+            "bw",
+            0.26 + (0.40 if mono else 0.0) + (0.16 if not has_p and chroma < 14 else 0.0),
+            "适配银盐纪实颗粒",
+        ),
+    ]
+
+    # Pick top_k with gentle category diversity so recommendations offer varied looks
+    remaining = list(scored)
+    picked: list[Dict[str, Any]] = []
+    used_cats: Dict[str, int] = {}
+
+    while remaining and len(picked) < max(1, top_k):
+        best_idx = 0
+        best_eff = -1e9
+        for idx, (_pid, cat, base_score, _reason) in enumerate(remaining):
+            penalty = used_cats.get(cat, 0) * 0.14
+            eff = base_score - penalty
+            if eff > best_eff:
+                best_eff = eff
+                best_idx = idx
+        pid, cat, base_score, reason = remaining.pop(best_idx)
+        used_cats[cat] = used_cats.get(cat, 0) + 1
+        picked.append(
+            {
+                "id": pid,
+                "score": round(max(0.0, min(1.0, base_score)), 3),
+                "reason": reason,
+            }
+        )
+    return picked
+
+
+def _rank_ai_styles_for_profile(
+    styles: list[int],
+    profile: Dict[str, Any],
+) -> list[int]:
+    """Order available neural styles so the best-fitting style for this photo appears first."""
+    has_p = bool(profile["hasPortrait"])
+    closeup = bool(profile["isCloseUp"])
+    backlit = bool(profile["isBacklit"])
+    low_light = bool(profile["isLowLight"])
+    high_key = bool(profile["isHighKey"])
+    warm = float(profile["warmGold"])
+    iqr = float(profile["iqr"])
+
+    def score_style(s: int) -> float:
+        if s == 3:  # Pro-Max Pure Translucent (primary commercial portrait)
+            return 0.95 + (0.10 if has_p else -0.05) + (0.05 if high_key or backlit else 0.0)
+        if s == 4:  # Pro-Max Film
+            return 0.86 + (0.14 if warm > 0.15 or low_light else 0.0)
+        if s == 0:  # ColorNet-Pro Expert A (balanced luminous)
+            return 0.88 + (0.08 if backlit or high_key else 0.0)
+        if s == 1:  # ColorNet-Pro Expert B (soft warm)
+            return 0.84 + (0.12 if closeup or warm > 0.14 else 0.0)
+        if s == 2:  # ColorNet-Pro Expert C (crisp dimensional)
+            return 0.82 + (0.12 if (not has_p) or iqr < 34.0 or low_light else 0.0)
+        return 0.5
+
+    return sorted(styles, key=score_style, reverse=True)
+
+
+def compute_preset_recommendations(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Generate per-image AI custom presets + scene-ranked built-in preset recommendations."""
+    from core.pro_models import pro_model_manager
+
+    profile = analyze_scene_profile(rgb, person_mask=person_mask)
+    has_portrait = bool(profile["hasPortrait"])
+    builtin_recs = rank_builtin_presets(profile, top_k=3)
+
+    active_styles = [
+        s for s in (0, 1, 2) if pro_model_manager.is_active("colornet_pro", style=s)
+    ]
+    ordered_styles = _rank_ai_styles_for_profile(active_styles, profile)
+
+    custom_presets: list[Dict[str, Any]] = []
+    engine_used = "rule"
+
+    if ordered_styles:
+        engine_used = "colornet_pro"
+        for rank_idx, style_id in enumerate(ordered_styles):
+            res = compute_auto_color_pro(rgb, person_mask=person_mask, style=style_id)
+            meta = _AI_STYLE_PROFILES.get(style_id, _AI_STYLE_PROFILES[0])
+            color_dict = {name: res[name] for name in _COLORNET_SLIDER_NAMES if name in res}
+            custom_presets.append(
+                {
+                    "id": f"ai-rec-s{style_id}",
+                    "name": meta["name"],
+                    "subtitle": f"{meta['subtitle']}（{res['sceneLabel']}）",
+                    "reason": res["sceneLabel"] if rank_idx == 0 else meta["reason"],
+                    "badge": "最佳" if rank_idx == 0 else "AI",
+                    "style": style_id,
+                    "engine": res.get("engine", "colornet_pro"),
+                    "dualLut": bool(res.get("dualLut", False)),
+                    "previewGradient": meta["previewGradient"],
+                    "color": color_dict,
+                    "aiLutDataUrl": res.get("aiLutDataUrl"),
+                    "lutIntensity": 100,
+                    "beauty": dict(meta["beauty"]) if has_portrait else {},
+                }
+            )
+    else:
+        # Clean rule-based fallback when Pro weights are absent (e.g., CPU/test mode)
+        base = compute_auto_color(rgb)
+        base_color = {name: base[name] for name in _COLORNET_SLIDER_NAMES if name in base}
+        warm_color = {
+            **base_color,
+            "temp": round(float(np.clip(float(base_color["temp"]) + 7.0, -45.0, 45.0)), 1),
+            "contrast": round(float(np.clip(float(base_color["contrast"]) - 4.0, -30.0, 30.0)), 1),
+            "shadows": round(float(np.clip(float(base_color["shadows"]) + 6.0, -30.0, 50.0)), 1),
+        }
+        custom_presets.append(
+            {
+                "id": "ai-rec-rule-0",
+                "name": "AI 通透",
+                "subtitle": f"智能光影校正 · {base['sceneLabel']}",
+                "reason": str(base["sceneLabel"]),
+                "badge": "最佳",
+                "style": 0,
+                "engine": "rule",
+                "dualLut": False,
+                "previewGradient": _AI_STYLE_PROFILES[0]["previewGradient"],
+                "color": base_color,
+                "aiLutDataUrl": None,
+                "lutIntensity": 0,
+                "beauty": dict(_AI_STYLE_PROFILES[0]["beauty"]) if has_portrait else {},
+            }
+        )
+        custom_presets.append(
+            {
+                "id": "ai-rec-rule-1",
+                "name": "AI 暖润",
+                "subtitle": f"柔和暖调光影 · {base['sceneLabel']}",
+                "reason": "暖润柔和 · 层次自然",
+                "badge": "AI",
+                "style": 1,
+                "engine": "rule",
+                "dualLut": False,
+                "previewGradient": _AI_STYLE_PROFILES[1]["previewGradient"],
+                "color": warm_color,
+                "aiLutDataUrl": None,
+                "lutIntensity": 0,
+                "beauty": dict(_AI_STYLE_PROFILES[1]["beauty"]) if has_portrait else {},
+            }
+        )
+
+    return {
+        "sceneSummary": profile["sceneSummary"],
+        "sceneTags": profile["sceneTags"],
+        "hasPortrait": has_portrait,
+        "engine": engine_used,
+        "customPresets": custom_presets,
+        "builtinRecommendations": builtin_recs,
+    }

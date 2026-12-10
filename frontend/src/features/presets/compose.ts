@@ -99,7 +99,11 @@ export function isIdentityCurvePoints(pts: CurvePoint[] | undefined): boolean {
 
 export function hasLinkedPresetSnapshot(preset: EditRecipe['preset'] | undefined): boolean {
   if (!preset) return false;
-  return preset.appliedColor !== undefined || preset.appliedBeauty !== undefined;
+  return (
+    preset.appliedColor !== undefined ||
+    preset.appliedBeauty !== undefined ||
+    preset.appliedAiLut !== undefined
+  );
 }
 
 /**
@@ -135,7 +139,7 @@ export function stripPresetColorFromRecipe(draft: EditRecipe): void {
     draft.color.bw = false;
   }
 
-  // Clear LUT owned by the previous preset
+  // Clear static LUT owned by the previous preset
   const prevPreset = findPreset(draft.preset.id);
   if (prevPreset?.lutStyleId && draft.color.lutId === prevPreset.lutStyleId) {
     draft.color.lutId = null;
@@ -144,9 +148,16 @@ export function stripPresetColorFromRecipe(draft: EditRecipe): void {
     draft.color.lutIntensity = 0;
   }
 
+  // Clear dynamic AI LUT owned by a previous AI recommended preset
+  if (draft.preset.appliedAiLut) {
+    draft.color.aiLutDataUrl = null;
+    draft.color.aiLutIntensity = 0;
+  }
+
   draft.preset.appliedColor = undefined;
   draft.preset.appliedHsl = undefined;
   draft.preset.appliedBw = undefined;
+  draft.preset.appliedAiLut = undefined;
 }
 
 export function stripPresetBeautyFromRecipe(draft: EditRecipe): void {
@@ -191,6 +202,7 @@ export function syncPresetSlidersToRecipe(
   const appliedHsl: Partial<Record<HslColor, Partial<HslChannelVal>>> = {};
   const appliedBeauty: PresetBeautyOffsets = {};
   let appliedBw = false;
+  let appliedAiLut = false;
 
   if (t > 0) {
     // 2. Apply scaled color offsets (adaptive base + preset tone) directly onto recipe.color
@@ -228,17 +240,23 @@ export function syncPresetSlidersToRecipe(
       }
     }
 
-    // 4. Monochrome & 3D LUT strip
+    // 4. Monochrome & 3D LUT strip (dynamic AI neural LUT or static shipped LUT)
     if (preset.color.bw && !draft.color.bw) {
       draft.color.bw = true;
       appliedBw = true;
     }
-    const lutUrl = preset.lutStyleId ? getLutStripForStyle(preset.lutStyleId) : null;
-    if (preset.lutStyleId && lutUrl) {
-      draft.color.lutId = preset.lutStyleId;
-      draft.color.lutName = preset.name;
-      draft.color.lutDataUrl = lutUrl;
-      draft.color.lutIntensity = Math.round(clamp((preset.lutIntensity ?? 100) * t, [0, 100]));
+    if (preset.aiLutDataUrl) {
+      draft.color.aiLutDataUrl = preset.aiLutDataUrl;
+      draft.color.aiLutIntensity = Math.round(clamp((preset.lutIntensity ?? 100) * t, [0, 100]));
+      appliedAiLut = true;
+    } else {
+      const lutUrl = preset.lutStyleId ? getLutStripForStyle(preset.lutStyleId) : null;
+      if (preset.lutStyleId && lutUrl) {
+        draft.color.lutId = preset.lutStyleId;
+        draft.color.lutName = preset.name;
+        draft.color.lutDataUrl = lutUrl;
+        draft.color.lutIntensity = Math.round(clamp((preset.lutIntensity ?? 100) * t, [0, 100]));
+      }
     }
 
     // 5. Apply curated beauty offsets directly onto recipe.portrait.global (links 美颜 tab sliders!)
@@ -265,6 +283,7 @@ export function syncPresetSlidersToRecipe(
     appliedHsl: Object.keys(appliedHsl).length > 0 ? appliedHsl : undefined,
     appliedBeauty,
     appliedBw,
+    appliedAiLut: appliedAiLut ? true : undefined,
   };
 }
 

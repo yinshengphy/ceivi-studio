@@ -365,6 +365,8 @@ export interface EditRecipe {
     appliedHsl?: Partial<Record<HslColor, Partial<HslChannelVal>>>;
     appliedBeauty?: PresetBeautyOffsets;
     appliedBw?: boolean;
+    /** True when the active preset itself wrote color.aiLutDataUrl (e.g. AI custom recommended preset). */
+    appliedAiLut?: boolean;
   };
   geometry: GeometrySettings;
   color: ColorSettings;
@@ -464,6 +466,10 @@ export interface PresetItem {
   previewGradient: string;
   /** Shipped 33³ LUT strip id (see `presets/luts.ts`). */
   lutStyleId?: string;
+  /** Dynamic per-image neural 3D LUT PNG Data URL (1089x33 single or 1089x66 FG/BG dual LUT). */
+  aiLutDataUrl?: string | null;
+  /** True when `aiLutDataUrl` is a 1089x66 dual FG/BG LUT strip (ColorNet-Pro-Max). */
+  dualLut?: boolean;
   /** LUT strength (0 ~ 100) at preset intensity 100. */
   lutIntensity?: number;
   /** Relative color offsets (scaled by intensity and synced to 调整 tab sliders). */
@@ -472,6 +478,10 @@ export interface PresetItem {
   beauty?: PresetBeautyOffsets;
   /** Adaptive-base weights; defaults to full (1/1/1) when omitted. */
   adaptive?: Partial<PresetAdaptiveWeights>;
+  /** True when dynamically generated for the current photo by the AI recommender. */
+  isDynamicAi?: boolean;
+  /** Short Chinese explanation for why this preset fits the current photo. */
+  recommendReason?: string;
 }
 
 // ----------------------------------------------------------------------------
@@ -500,6 +510,7 @@ export const API_ENDPOINTS = {
   MATTING: '/api/matting',
   INPAINT: '/api/inpaint',
   AUTO_COLOR: '/api/auto-color',
+  RECOMMEND_PRESETS: '/api/recommend-presets',
 } as const;
 
 export type FaceRole =
@@ -610,8 +621,42 @@ export interface AutoColorResponse {
   clarity?: number;
   sceneLabel?: string;
   aiLutDataUrl?: string | null;
+  dualLut?: boolean;
   engine?: string;
   style?: number;
+  timingMs: number;
+}
+
+export interface RecommendedCustomPresetPayload {
+  id: string;
+  name: string;
+  subtitle: string;
+  reason?: string;
+  badge?: string;
+  style: number;
+  engine: string;
+  dualLut?: boolean;
+  previewGradient: string;
+  color: PresetColorOffsets;
+  aiLutDataUrl?: string | null;
+  lutIntensity?: number;
+  beauty?: PresetBeautyOffsets;
+}
+
+export interface BuiltinPresetRecommendation {
+  id: string;
+  score: number;
+  reason: string;
+}
+
+export interface RecommendPresetsResponse {
+  photoHash: string;
+  sceneSummary: string;
+  sceneTags: string[];
+  hasPortrait: boolean;
+  engine: string;
+  customPresets: RecommendedCustomPresetPayload[];
+  builtinRecommendations: BuiltinPresetRecommendation[];
   timingMs: number;
 }
 

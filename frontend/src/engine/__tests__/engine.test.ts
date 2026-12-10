@@ -12,6 +12,7 @@ import {
 } from '../../types/recipe';
 import {
   buildCurveLut256,
+  composeDualLutStripsRgba,
   composeLutStripsRgba,
   computeLut3DSampleCoords,
   createIdentityLutStripRgba,
@@ -257,6 +258,46 @@ describe('3D LUT Strip (1089x33) Coordinate Mapping & Trilinear Sampling', () =>
     expect(hr).toBeCloseTo(0.375, 2);
     expect(hg).toBeCloseTo(0.375, 2);
     expect(hb).toBeCloseTo(0.5, 2);
+  });
+
+  it('composes 1089x66 dual FG/BG AI LUT strips independently without cross-band bleed', () => {
+    const bandBytes = LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 4;
+    const dualAi = new Uint8Array(bandBytes * 2);
+    const identityStyle = createIdentityLutStripRgba();
+
+    for (let g = 0; g < 33; g++) {
+      for (let b = 0; b < 33; b++) {
+        for (let r = 0; r < 33; r++) {
+          const { x, y } = lut3DIndexToPixel(r, g, b);
+          const idx = (y * LUT_STRIP_WIDTH + x) * 4;
+          const rn = r / 32;
+          const gn = g / 32;
+          const bn = b / 32;
+          // FG band (top 33 rows): warm lift on R (+0.20)
+          dualAi[idx] = Math.round(Math.min(1, rn + 0.2) * 255);
+          dualAi[idx + 1] = Math.round(gn * 255);
+          dualAi[idx + 2] = Math.round(bn * 255);
+          dualAi[idx + 3] = 255;
+          // BG band (bottom 33 rows): cool lift on B (+0.20)
+          const bgIdx = bandBytes + idx;
+          dualAi[bgIdx] = Math.round(rn * 255);
+          dualAi[bgIdx + 1] = Math.round(gn * 255);
+          dualAi[bgIdx + 2] = Math.round(Math.min(1, bn + 0.2) * 255);
+          dualAi[bgIdx + 3] = 255;
+        }
+      }
+    }
+
+    const composedDual = composeDualLutStripsRgba(dualAi, 1.0, identityStyle, 0.0);
+    expect(composedDual.length).toBe(bandBytes * 2);
+    const [fgR, fgG, fgB] = sampleLutStripTrilinear(composedDual.subarray(0, bandBytes), 0.4, 0.4, 0.4);
+    const [bgR, bgG, bgB] = sampleLutStripTrilinear(composedDual.subarray(bandBytes), 0.4, 0.4, 0.4);
+    expect(fgR).toBeCloseTo(0.6, 2);
+    expect(fgB).toBeCloseTo(0.4, 2);
+    expect(bgR).toBeCloseTo(0.4, 2);
+    expect(bgB).toBeCloseTo(0.6, 2);
+    expect(fgG).toBeCloseTo(0.4, 2);
+    expect(bgG).toBeCloseTo(0.4, 2);
   });
 });
 

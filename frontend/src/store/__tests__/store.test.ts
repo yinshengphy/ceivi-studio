@@ -717,4 +717,130 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       await photoStore.delete(rec.id);
     }
   });
+
+  it('fetches per-photo AI recommended presets, applies dynamic AI LUT + sliders, scales with intensity, and cleans up on preset switch', async () => {
+    const fakeAiLut =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const recSpy = vi.spyOn(aiClient, 'recommendPresets').mockResolvedValue({
+      photoHash: 'h_rec_1',
+      sceneSummary: '逆光暖调人像',
+      sceneTags: ['人像', '逆光'],
+      hasPortrait: true,
+      engine: 'colornet_pro',
+      customPresets: [
+        {
+          id: 'ai-rec-s0',
+          name: 'AI 通透',
+          subtitle: 'AI 专属调色 · 清透平衡',
+          reason: '逆光提亮 · 肤色校正',
+          badge: '最佳',
+          style: 0,
+          engine: 'colornet_pro',
+          dualLut: false,
+          previewGradient: 'linear-gradient(135deg, #f3dfd2 0%, #5b4942 100%)',
+          color: { exposure: 0.3, shadows: 20, highlights: -14, temp: -4 },
+          aiLutDataUrl: fakeAiLut,
+          lutIntensity: 100,
+          beauty: { 'skin.neutralGray': 36, 'blemish.acne': 44 },
+        },
+      ],
+      builtinRecommendations: [
+        { id: 'mood-sunsetgold', score: 0.91, reason: '适配逆光日落暖阳' },
+        { id: 'portrait-cream', score: 0.85, reason: '柔和提亮人像' },
+      ],
+      timingMs: 38,
+    });
+
+    const rec = {
+      id: 'photo_rec_1',
+      name: 'backlit.jpg',
+      width: 1000,
+      height: 1500,
+      proxyWidth: 1000,
+      proxyHeight: 1500,
+      mimeType: 'image/jpeg',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recipe: createDefaultRecipe(),
+    };
+    const fakeJpg = new Blob([new Uint8Array(64)], { type: 'image/jpeg' });
+    await photoStore.put(rec);
+    await photoStore.putBlob(rec.id, 'proxy', fakeJpg);
+
+    const origBmp = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = vi.fn().mockResolvedValue({
+      width: 800,
+      height: 1000,
+      close: vi.fn(),
+    });
+
+    try {
+      useEditorStore.setState({
+        route: 'editor',
+        history: createHistory(createDefaultRecipe(), '原图'),
+        activePhoto: {
+          id: rec.id,
+          name: rec.name,
+          width: 1000,
+          height: 1500,
+          proxyWidth: 1000,
+          proxyHeight: 1500,
+          mimeType: 'image/jpeg',
+          proxyUrl: 'blob:proxy-rec',
+          thumbUrl: 'blob:thumb-rec',
+          createdAt: 1000,
+          updatedAt: 1000,
+          stats: null,
+          aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+          mattingStatus: 'idle',
+          deepRetouchApplied: false,
+        },
+      });
+
+      await useEditorStore.getState().fetchPresetRecommendations();
+      expect(recSpy).toHaveBeenCalledTimes(1);
+
+      let st = useEditorStore.getState();
+      expect(st.activePhoto?.presetRecStatus).toBe('ready');
+      expect(st.activePhoto?.sceneSummary).toBe('逆光暖调人像');
+      expect(st.activePhoto?.aiRecommendedPresets?.length).toBe(1);
+      expect(st.activePhoto?.recommendedBuiltinIds?.[0]?.id).toBe('mood-sunsetgold');
+
+      // Select dynamic AI custom preset -> defaults to 100% intensity, applies sliders + AI LUT + beauty
+      st.selectPreset('ai-rec-s0');
+      st = useEditorStore.getState();
+      expect(st.history.presentMeta?.label).toBe('AI 推荐 · AI 通透');
+      expect(st.history.present.preset.id).toBe('ai-rec-s0');
+      expect(st.history.present.preset.intensity).toBe(100);
+      expect(st.history.present.preset.appliedAiLut).toBe(true);
+      expect(st.history.present.color.exposure).toBe(0.3);
+      expect(st.history.present.color.aiLutDataUrl).toBe(fakeAiLut);
+      expect(st.history.present.color.aiLutIntensity).toBe(100);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(36);
+
+      // Drag intensity to 50% -> scales sliders, AI LUT intensity, and beauty proportionally
+      st.setPresetIntensity(50);
+      st = useEditorStore.getState();
+      expect(st.history.present.color.exposure).toBe(0.15);
+      expect(st.history.present.color.aiLutIntensity).toBe(50);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(18);
+
+      // Switch to a built-in preset -> strips dynamic AI LUT & old sliders cleanly
+      st.selectPreset('portrait-cream');
+      st = useEditorStore.getState();
+      expect(st.history.present.preset.id).toBe('portrait-cream');
+      expect(st.history.present.color.aiLutDataUrl).toBeNull();
+      expect(st.history.present.color.aiLutIntensity).toBe(0);
+      expect(st.history.present.color.lutId).toBe('cream');
+
+      // Undo restores dynamic AI preset cleanly
+      st.undo();
+      st = useEditorStore.getState();
+      expect(st.history.present.preset.id).toBe('ai-rec-s0');
+      expect(st.history.present.color.aiLutDataUrl).toBe(fakeAiLut);
+    } finally {
+      globalThis.createImageBitmap = origBmp;
+      await photoStore.delete(rec.id);
+    }
+  });
 });

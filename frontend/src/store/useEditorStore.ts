@@ -321,12 +321,13 @@ let toastSeq = 0;
 let effectFeedbackSeq = 0;
 
 function mapRecommendedCustomPreset(item: RecommendedCustomPresetPayload): PresetItem {
+  const hasBeauty = Boolean(item.beauty && Object.keys(item.beauty).length > 0);
   return {
     id: item.id,
     name: item.name,
     subtitle: item.subtitle,
     category: 'portrait',
-    scope: 'all',
+    scope: hasBeauty ? 'all' : 'color',
     tags: ['AI定制'],
     badge: item.badge || 'AI',
     previewGradient: item.previewGradient,
@@ -334,7 +335,7 @@ function mapRecommendedCustomPreset(item: RecommendedCustomPresetPayload): Prese
     dualLut: Boolean(item.dualLut),
     lutIntensity: item.lutIntensity ?? (item.aiLutDataUrl ? 100 : 0),
     color: item.color ?? {},
-    beauty: item.beauty && Object.keys(item.beauty).length > 0 ? item.beauty : undefined,
+    beauty: hasBeauty ? item.beauty : undefined,
     // Neural sliders already reflect this exact photo's exposure/WB/tone — skip heuristic adaptive double-apply
     adaptive: { exposure: 0, wb: 0, tone: 0 },
     isDynamicAi: true,
@@ -2598,11 +2599,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return activeOriginalBlob ?? activeProxyBlob;
       }
       if (photo.serverOriginalUrl) {
-        try {
-          return await fetchAuthorizedBlob(photo.serverOriginalUrl);
-        } catch {
-          return activeProxyBlob;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            return await fetchAuthorizedBlob(photo.serverOriginalUrl);
+          } catch (err) {
+            lastErr = err;
+            if (attempt === 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 450));
+            }
+          }
         }
+        throw new Error(
+          lastErr instanceof Error && lastErr.message
+            ? `原图下载失败（${lastErr.message}），请重试导出`
+            : '原图下载失败，请检查网络后重试导出'
+        );
       }
       return (await photoStore.getBlob(photo.id, 'original')) ?? activeProxyBlob;
     },

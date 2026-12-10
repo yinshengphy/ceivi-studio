@@ -843,4 +843,42 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       await photoStore.delete(rec.id);
     }
   });
+
+  it('exposes only non-overlapping style categories (film/mood/bw) and refuses silent proxy downgrade on server original failure', async () => {
+    const { getPresetCategories, findPreset } = await import('../../features/presets/presetApi');
+    expect(getPresetCategories().map((c) => c.id)).toEqual(['film', 'mood', 'bw']);
+    // Legacy portrait presets still resolve for backward compatibility with saved recipes
+    expect(findPreset('portrait-cream')?.id).toBe('portrait-cream');
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockRejectedValue(new Error('network timeout')) as unknown as typeof fetch;
+    try {
+      useEditorStore.setState({
+        route: 'editor',
+        activePhoto: {
+          id: 'tsk_orig_fail',
+          name: 'dslr.jpg',
+          width: 6000,
+          height: 4000,
+          proxyWidth: 2048,
+          proxyHeight: 1365,
+          mimeType: 'image/jpeg',
+          proxyUrl: 'blob:proxy-2k',
+          thumbUrl: 'blob:thumb',
+          createdAt: 1000,
+          updatedAt: 1000,
+          stats: null,
+          aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+          mattingStatus: 'idle',
+          deepRetouchApplied: false,
+          serverTaskId: 'tsk_orig_fail',
+          serverProjectId: 'prj_1',
+          serverOriginalUrl: '/api/tasks/tsk_orig_fail/files/original',
+        },
+      });
+      await expect(useEditorStore.getState().getActiveOriginalBlob()).rejects.toThrow(/原图下载失败/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -256,15 +256,21 @@ void main() {
     aiDenoise > 0.005 ||
     uEnhanceDetail > 0.005;
 
+  vec3 baseOrig = uHasInpaint > 0.5 ? texture(uInpaintTex, vUv).rgb : orig;
   vec3 fineBlur = col;
   vec3 medBlur = col;
   if (needBilateral) {
+    // Resolution-adaptive radius so 1024px previews and 6000px full-res exports keep identical skin-scale filtering
+    float longEdgePx = 1.0 / max(min(uTexelSize.x, uTexelSize.y), 1e-6);
+    float resScale = clamp(longEdgePx / 2048.0, 0.55, 2.5);
+    float fineR = 1.6 * resScale;
+    float medR = 5.0 * resScale;
     if (uHasInpaint > 0.5) {
-      fineBlur = bilateralBlur(uInpaintTex, vUv, col, 1.8, 0.10);
-      medBlur  = bilateralBlur(uInpaintTex, vUv, col, 4.8, 0.16);
+      fineBlur = bilateralBlur(uInpaintTex, vUv, baseOrig, fineR, 0.065);
+      medBlur  = bilateralBlur(uInpaintTex, vUv, baseOrig, medR, 0.105);
     } else {
-      fineBlur = bilateralBlur(uBaseTex, vUv, col, 1.8, 0.10);
-      medBlur  = bilateralBlur(uBaseTex, vUv, col, 4.8, 0.16);
+      fineBlur = bilateralBlur(uBaseTex, vUv, baseOrig, fineR, 0.065);
+      medBlur  = bilateralBlur(uBaseTex, vUv, baseOrig, medR, 0.105);
     }
   }
 
@@ -326,18 +332,22 @@ void main() {
       col = mix(col, soft, neutralGray * protect);
     } else {
       // Pure GPU 2-scale frequency separation fallback (smooth blotches, preserve pores)
-      vec3 highFreq = col - fineBlur;
-      vec3 equalized = mix(fineBlur, medBlur, 0.65) + highFreq * (0.55 + texturePreserve * 0.42);
-      col = mix(col, clamp(equalized, 0.0, 1.0), neutralGray * cleanSkinM * 0.75 * protect);
+      vec3 highFreq = baseOrig - fineBlur;
+      vec3 equalized = mix(fineBlur, medBlur, 0.58) + highFreq * mix(0.68, 1.0, texturePreserve);
+      col = mix(col, clamp(equalized, 0.0, 1.0), neutralGray * cleanSkinM * 0.65 * protect);
     }
   }
 
-  // 5. GPU Texture-Preserving Bilateral Skin Smoothing (preserves velvety pores, never plastic!)
+  // 5. GPU Pore-Preserving Frequency-Separation Skin Smoothing (evens blotches without erasing pores or neural repairs!)
   if (smoothAmt > 0.005) {
-    vec3 highFreq = col - fineBlur;
-    float poreRetention = mix(0.42, 0.94, texturePreserve);
-    vec3 smoothed = clamp(medBlur + highFreq * poreRetention, 0.0, 1.0);
-    col = mix(col, smoothed, smoothAmt * cleanSkinM * 0.62 * protect);
+    vec3 microPores = baseOrig - fineBlur;
+    vec3 midBlotch = fineBlur - medBlur;
+    float blotchRemove = 1.0 - mix(0.28, 0.72, texturePreserve);
+    float microAtten = mix(0.22, 0.0, texturePreserve);
+    // Keep bright cheek highlights crisp instead of melting specular pores into wax
+    float hiKeep = mix(0.45, 1.0, smoothstep(0.95, 0.66, getLuma(col)));
+    vec3 smoothed = clamp(col - midBlotch * blotchRemove - microPores * microAtten, 0.0, 1.0);
+    col = mix(col, smoothed, smoothAmt * cleanSkinM * 0.52 * hiKeep * protect);
   }
 
   // 6. Skin Tone Adjustments (highlight-protected porcelain lift — preserves 3D cheek/nose shading!)
@@ -363,15 +373,15 @@ void main() {
       sCol = mix(sCol, idealSkin, toneUnify * 0.24);
     }
 
-    // Whiten: highlight-protected porcelain lift (smooth shoulder roll-off prevents blown-out wax faces!)
+    // Whiten: highlight-protected porcelain lift (early shoulder roll-off prevents blown-out sunlit cheeks!)
     if (whiten > 0.005) {
       float lum = getLuma(sCol);
-      float hiProtect = smoothstep(0.95, 0.36, lum) * smoothstep(0.03, 0.22, lum);
-      float lift = whiten * 0.145 * hiProtect;
+      float hiProtect = smoothstep(0.88, 0.34, lum) * smoothstep(0.03, 0.22, lum);
+      float lift = whiten * 0.135 * hiProtect;
       sCol += vec3(lift * 0.95, lift * 1.00, lift * 1.08);
       float newLum = getLuma(sCol);
       // Gentle olive/yellow cast neutralization while keeping warm healthy flesh tone
-      sCol = mix(sCol, vec3(newLum), whiten * 0.075 * hiProtect);
+      sCol = mix(sCol, vec3(newLum), whiten * 0.065 * hiProtect);
     }
 
     // Clarity: gentle translucent midtone airiness with strict highlight roll-off
@@ -1078,33 +1088,63 @@ void main() {
   float saturation = uToneD.x;
   float bwMode     = uToneD.y;
 
-  // Exposure in linear-aware space
+  // Exposure in linear-aware space (retain HDR headroom > 1.0 so Highlights can recover
+  // bright cheeks, white clothing, and backlit sky instead of flattening hard-clipped white!)
+  bool hasHdrHeadroom = false;
   if (abs(exposure) > 1e-4) {
     vec3 lin = pow(max(col, vec3(0.0)), vec3(2.2));
     lin *= pow(2.0, exposure);
-    // Gentle highlight rolloff above 1.0 so bright skin doesn't harshly clip
-    lin = lin / (1.0 + max(lin - 0.95, vec3(0.0)) * 0.25);
-    col = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+    col = pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2));
+    hasHdrHeadroom = exposure > 1e-4;
   }
 
-  // Ceivi Studio Brightness (midtone-centered lift without crushing shadows)
+  // Ceivi Studio Brightness (midtone-centered lift without crushing shadows or clipping HDR headroom)
   if (abs(brightness) > 1e-4) {
     float gammaExp = pow(2.0, -brightness * 0.65);
-    col = pow(clamp(col, 0.0, 1.0), vec3(gammaExp));
+    col = pow(max(col, vec3(0.0)), vec3(gammaExp));
+    if (!hasHdrHeadroom) {
+      col = min(col, vec3(1.0));
+    }
   }
 
-  // Highlights & Shadows
+  // Highlights & Shadows (operates directly on unclipped HDR headroom from Exposure)
   if (abs(highlights) > 1e-4 || abs(shadows) > 1e-4) {
     float lum = getLuma(col);
-    float hiW = smoothstep(0.42, 0.96, lum);
+    float hiW = smoothstep(0.42, 0.96, min(lum, 1.0));
+    if (highlights < 0.0) {
+      // Keep full recovery for HDR excess (>1.0), while gently protecting pure SDR white point
+      // so white clothing & sky bokeh never turn muddy gray when pulling highlights down.
+      float specPreserve = 1.0 - 0.35 * smoothstep(0.92, 1.0, lum) * (1.0 - smoothstep(1.0, 1.18, lum));
+      hiW *= specPreserve;
+    }
     float shW = 1.0 - smoothstep(0.04, 0.56, lum);
     float delta = highlights * hiW * 0.34 + shadows * shW * 0.38;
     // Scale proportionally in midtones/highlights to preserve chroma, but bound the ratio and
     // fade to additive lift near black so JPEG compression noise in deep shadows never explodes.
-    float targetLum = clamp(lum + delta, 0.0, 1.0);
+    float maxLum = hasHdrHeadroom ? max(1.0, lum) : 1.0;
+    float targetLum = clamp(lum + delta, 0.0, maxLum);
     float safeRatio = clamp(targetLum / max(lum, 0.025), 0.0, 2.5);
     float propW = smoothstep(0.015, 0.14, lum) * 0.65;
-    col = mix(col + vec3(delta), col * safeRatio, propW);
+    col = max(mix(col + vec3(delta), col * safeRatio, propW), vec3(0.0));
+    if (!hasHdrHeadroom) {
+      col = min(col, vec3(1.0));
+    }
+  }
+
+  // Chroma-preserving C1-smooth filmic highlight shoulder for residual HDR headroom > 0.84:
+  // midtones/shadows (<= 0.84) stay bit-exact, while bright skin/whites roll smoothly into [0.84, 1.0)
+  // without harsh RGB channel clipping or hue twist.
+  if (hasHdrHeadroom) {
+    const float KNEE = 0.84;
+    const float HEADROOM = 1.0 - KNEE;
+    float maxC = max(col.r, max(col.g, col.b));
+    if (maxC > KNEE) {
+      float t = min((maxC - KNEE) / HEADROOM, 12.0);
+      float e = exp(-2.0 * t);
+      float th = (1.0 - e) / (1.0 + e); // overflow-free exact tanh(t)
+      float compressed = KNEE + HEADROOM * th;
+      col *= compressed / max(maxC, 1e-5);
+    }
     col = clamp(col, 0.0, 1.0);
   }
 

@@ -28,9 +28,8 @@ const mod = presetsModule as unknown as Record<string, unknown>;
 
 export const BUILTIN_PRESETS: PresetItem[] = (mod.BUILTIN_PRESETS as PresetItem[]) ?? [];
 
-/** Mobile category order from the contract; labels come from the presets module when present. */
+/** Visible stylistic category order (portrait fixed presets retired in favor of per-image AI looks). */
 const CONTRACT_CATEGORIES: PresetCategoryOption[] = [
-  { id: 'portrait', label: '人像' },
   { id: 'film', label: '胶片' },
   { id: 'mood', label: '氛围' },
   { id: 'bw', label: '黑白' },
@@ -38,7 +37,7 @@ const CONTRACT_CATEGORIES: PresetCategoryOption[] = [
 
 export function getPresetCategories(): PresetCategoryOption[] {
   const metas = (mod.PRESET_CATEGORIES as Array<{ id: string; label: string; shortLabel?: string }>) ?? [];
-  const usable = metas.filter((m) => m.id !== 'all' && m.id !== 'custom');
+  const usable = metas.filter((m) => m.id !== 'all' && m.id !== 'custom' && m.id !== 'portrait');
   const hasContract = usable.some((m) => CONTRACT_CATEGORIES.some((c) => c.id === m.id));
   if (hasContract) {
     return CONTRACT_CATEGORIES.map((c) => {
@@ -46,7 +45,7 @@ export function getPresetCategories(): PresetCategoryOption[] {
       return { id: c.id, label: meta?.shortLabel ?? meta?.label ?? c.label };
     }).filter((c) => BUILTIN_PRESETS.some((p) => p.category === c.id));
   }
-  // TODO(presets-agent): legacy categories until the new taxonomy lands.
+  // Fallback categories if taxonomy changes
   return usable
     .filter((m) => BUILTIN_PRESETS.some((p) => p.category === m.id))
     .map((m) => ({ id: m.id, label: m.shortLabel ?? m.label }));

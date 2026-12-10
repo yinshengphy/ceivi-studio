@@ -39,6 +39,9 @@ export const ExportSheet: React.FC = () => {
     setExporting(action);
     try {
       const originalBlob = await getActiveOriginalBlob();
+      if (sizeChoice === 'original' && !originalBlob) {
+        throw new Error('原图暂不可用，请重新打开照片后再导出');
+      }
       const renderRecipe = composeRenderRecipe(recipe, activePhoto.stats);
       const res = await exportPhotoWithMetadata(
         {

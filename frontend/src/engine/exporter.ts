@@ -198,7 +198,7 @@ export async function exportPhotoWithMetadata(
       nat.height,
       recipe,
       options.maxEdge || 0,
-      MAX_SAFE_CANVAS_PIXELS,
+      limits.maxPixels,
       limits.maxEdge
     );
 

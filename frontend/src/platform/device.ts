@@ -69,18 +69,34 @@ export function thumbSize(w: number, h: number): { width: number; height: number
   return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
 }
 
+export const MAX_PHONE_EXPORT_PIXELS = 16_777_216;
+export const MAX_TABLET_EXPORT_PIXELS = 33_554_432;
+export const MAX_DESKTOP_EXPORT_PIXELS = 67_108_864;
+
 export interface ExportLimits {
   /** Max long edge of the working texture (GPU limit). */
   maxEdge: number;
-  /** Max working pixels (memory / iOS ~16.7MP canvas area limit). */
+  /** Max working & output canvas pixels (device-tier safe memory cap). */
   maxPixels: number;
 }
 
 export function getExportLimits(deviceClass: DeviceClass, maxTextureSize: number): ExportLimits {
   const tex = maxTextureSize > 0 ? maxTextureSize : 4096;
+  if (deviceClass === 'phone') {
+    return {
+      maxEdge: Math.min(tex, 8192),
+      maxPixels: MAX_PHONE_EXPORT_PIXELS,
+    };
+  }
+  if (deviceClass === 'tablet') {
+    return {
+      maxEdge: Math.min(tex, 8192),
+      maxPixels: MAX_TABLET_EXPORT_PIXELS,
+    };
+  }
   return {
-    maxEdge: Math.min(tex, 8192),
-    maxPixels: deviceClass === 'phone' ? 12_000_000 : 16_777_216,
+    maxEdge: Math.min(tex, 16384),
+    maxPixels: MAX_DESKTOP_EXPORT_PIXELS,
   };
 }
 

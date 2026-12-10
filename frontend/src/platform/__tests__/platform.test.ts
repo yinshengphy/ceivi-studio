@@ -50,13 +50,22 @@ describe('platform/device — device class, proxy sizing & export limits', () =>
     expect(thumbSize(4000, 1000)).toEqual({ width: 512, height: 128 });
   });
 
-  it('caps working export scale for phone 12MP and desktop 16.7MP limits', () => {
+  it('preserves full-res 24MP/50MP originals on desktop and caps phones safely at 16.7MP', () => {
     const phoneLimits = getExportLimits('phone', 4096);
-    const big = computeExportScale(6000, 4000, phoneLimits, 0, 6000);
-    expect(big.capped).toBe(true);
-    expect(Math.round(6000 * big.scale) * Math.round(4000 * big.scale)).toBeLessThanOrEqual(
+    const bigPhone = computeExportScale(6000, 4000, phoneLimits, 0, 6000);
+    expect(bigPhone.capped).toBe(true);
+    expect(Math.round(6000 * bigPhone.scale) * Math.round(4000 * bigPhone.scale)).toBeLessThanOrEqual(
       phoneLimits.maxPixels + 10_000
     );
+
+    const desktopLimits = getExportLimits('desktop', 16384);
+    const full24Mp = computeExportScale(6000, 4000, desktopLimits, 0, 6000);
+    expect(full24Mp.capped).toBe(false);
+    expect(full24Mp.scale).toBe(1);
+
+    const full50Mp = computeExportScale(8192, 6144, desktopLimits, 0, 8192);
+    expect(full50Mp.capped).toBe(false);
+    expect(full50Mp.scale).toBe(1);
 
     const small = computeExportScale(2000, 1500, phoneLimits, 1080, 2000);
     expect(small.capped).toBe(false);

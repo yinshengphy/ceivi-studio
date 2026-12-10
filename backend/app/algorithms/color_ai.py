@@ -236,6 +236,83 @@ def dual_lut3d_to_strip_png_data_url(lut_fg: np.ndarray, lut_bg: np.ndarray) -> 
     return f"data:image/png;base64,{b64}"
 
 
+def _guard_colornet_pro_sliders(
+    result: Dict[str, Any],
+    small_rgb: np.ndarray,
+    person_mask: Optional[np.ndarray],
+    *,
+    dual_lut: bool = False,
+) -> Dict[str, Any]:
+    """Prevent Stage 1b ColorNet-Pro from blowing out bright skin, flattening facial relief,
+    or turning white highlights/skin chalky gray-white on bright backlit portraits.
+    """
+    lab = _rgb_to_lab_f32(small_rgb.astype(np.float32) / 255.0)
+    L, A, B = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    chroma = np.hypot(A, B)
+
+    skin_mask = _detect_skin_mask(small_rgb, lab)
+    if person_mask is not None and person_mask.size > 0:
+        sh, sw = small_rgb.shape[:2]
+        pm = cv2.resize(
+            np.clip(person_mask.astype(np.float32), 0.0, 1.0),
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+        person_skin = skin_mask & (pm > 0.30)
+        if np.count_nonzero(person_skin) >= 24:
+            skin_mask = person_skin
+
+    has_skin = int(np.count_nonzero(skin_mask)) >= 24
+    p95, p98 = [float(x) for x in np.percentile(L, [95, 98])]
+    med_chroma = float(np.median(chroma))
+
+    skin_l50 = 50.0
+    skin_l90 = 70.0
+    skin_iqr = 20.0
+    skin_chroma = med_chroma
+    if has_skin:
+        sL = L[skin_mask]
+        skin_l25, skin_l50, skin_l75, skin_l90 = [
+            float(x) for x in np.percentile(sL, [25, 50, 75, 90])
+        ]
+        skin_iqr = skin_l75 - skin_l25
+        skin_chroma = float(np.median(chroma[skin_mask]))
+
+    # 1. Bright-skin & bright-scene positive exposure headroom guard (primarily for single-LUT Stage 1b)
+    exp = float(result.get("exposure", 0.0))
+    if exp > 0.0 and not dual_lut:
+        cap = exp
+        if has_skin and (skin_l50 >= 58.0 or skin_l90 >= 74.0):
+            ev_by_p90 = max(0.08, (88.0 - skin_l90) / 24.0)
+            ev_by_p50 = max(0.12, (74.0 - skin_l50) / 18.0)
+            cap = min(cap, ev_by_p90, ev_by_p50)
+        if p95 >= 84.0 and (not has_skin or skin_l50 >= 52.0):
+            ev_by_scene = max(0.22, (96.0 - p95) / 18.0)
+            cap = min(cap, ev_by_scene)
+        result["exposure"] = round(min(exp, cap), 2)
+
+    # 2. Avoid muddy gray-white ceiling from extreme negative highlights + negative whites
+    hl = float(result.get("highlights", 0.0))
+    wh = float(result.get("whites", 0.0))
+    if hl < -28.0 and float(result["exposure"]) <= 0.35:
+        floor_hl = -35.0 if p98 > 95.0 else -28.0
+        result["highlights"] = round(max(hl, floor_hl), 1)
+    if float(result.get("highlights", 0.0)) < -15.0 and wh < -10.0:
+        result["whites"] = round(max(wh, -10.0), 1)
+
+    # 3. Prevent negative vibrance from draining skin into chalky pale gray-white
+    vb = float(result.get("vibrance", 0.0))
+    if has_skin and vb < -3.5 and skin_chroma < 28.0 and med_chroma < 30.0:
+        result["vibrance"] = -3.5
+
+    # 4. Prevent negative contrast from flattening soft-lit facial 3D relief
+    ct = float(result.get("contrast", 0.0))
+    if has_skin and ct < -4.0 and skin_iqr < 14.0:
+        result["contrast"] = -4.0
+
+    return result
+
+
 def compute_auto_color_pro(
     rgb: np.ndarray,
     *,
@@ -305,10 +382,13 @@ def compute_auto_color_pro(
                 val = float(rule_params[name])
             result[name] = round(val, 2 if name == "exposure" else 1)
 
+    dual_lut = len(outs) >= 3
+    _guard_colornet_pro_sliders(result, small, person_mask, dual_lut=dual_lut)
+
     result["sceneLabel"] = rule_params["sceneLabel"]
     result["engine"] = "colornet_pro"
     result["style"] = resolved_style
-    if len(outs) >= 3:
+    if dual_lut:
         # Forward-compatible with ColorNet-Pro-Max dual FG/BG 3D LUT outputs
         result["aiLutDataUrl"] = dual_lut3d_to_strip_png_data_url(outs[1], outs[2])
         result["dualLut"] = True
@@ -348,49 +428,30 @@ def compute_best_auto_color(
 # Smart Per-Image Preset Recommendation (AI Custom Presets + Scene-Ranked Builtins)
 # ---------------------------------------------------------------------------
 
+# AI custom presets are pure neural color-grading looks (zero hidden smoothing or whitening):
+# applying beauty before PASS4 double-brightens skin and blurs pores that ColorNet never saw.
+# Beauty stays explicitly controlled via 美颜 tab or the dedicated "AI 一键精修" action.
 _AI_STYLE_PROFILES: Dict[int, Dict[str, Any]] = {
     0: {
         "name": "AI 通透",
         "subtitle": "AI 专属调色 · 清透平衡肤色与立体层次",
         "reason": "通透清亮 · 肤色自然",
         "previewGradient": "linear-gradient(135deg, #f3dfd2 0%, #d8a78c 55%, #5b4942 100%)",
-        "beauty": {
-            "skin.neutralGray": 36,
-            "skin.smooth": 20,
-            "skin.whiten": 14,
-            "blemish.acne": 44,
-            "blemish.darkCircles": 28,
-            "eyesTeeth.eyeBright": 18,
-        },
+        "beauty": {},
     },
     1: {
         "name": "AI 暖润",
         "subtitle": "AI 专属调色 · 柔和奶油暖调与细腻光感",
-        "reason": "暖润柔和 · 奶油肤感",
+        "reason": "暖润柔和 · 奶油光感",
         "previewGradient": "linear-gradient(135deg, #f8e4cf 0%, #e5b794 55%, #845e49 100%)",
-        "beauty": {
-            "skin.neutralGray": 44,
-            "skin.smooth": 26,
-            "skin.whiten": 18,
-            "blemish.acne": 48,
-            "blemish.darkCircles": 32,
-            "blemish.nasolabial": 18,
-            "eyesTeeth.eyeBright": 20,
-        },
+        "beauty": {},
     },
     2: {
         "name": "AI 质感",
         "subtitle": "AI 专属调色 · 饱满反差与胶片级通透光影",
         "reason": "质感立体 · 层次分明",
         "previewGradient": "linear-gradient(135deg, #e5d8cd 0%, #9b8c82 55%, #2f2c2d 100%)",
-        "beauty": {
-            "skin.neutralGray": 26,
-            "skin.smooth": 14,
-            "skin.whiten": 8,
-            "blemish.acne": 36,
-            "blemish.darkCircles": 22,
-            "eyesTeeth.eyeBright": 16,
-        },
+        "beauty": {},
     },
     # Forward-compatible metadata slots for ColorNet-Pro-Max (Phase P1)
     3: {
@@ -398,27 +459,14 @@ _AI_STYLE_PROFILES: Dict[int, Dict[str, Any]] = {
         "subtitle": "Pro-Max 商业清透双 LUT · 人物背景分离精调",
         "reason": "商业清透 · 零发灰",
         "previewGradient": "linear-gradient(135deg, #f6ebe3 0%, #dfbfb0 55%, #7b6660 100%)",
-        "beauty": {
-            "skin.neutralGray": 38,
-            "skin.smooth": 22,
-            "skin.whiten": 16,
-            "blemish.acne": 46,
-            "blemish.darkCircles": 30,
-            "eyesTeeth.eyeBright": 20,
-        },
+        "beauty": {},
     },
     4: {
         "name": "AI 胶片",
         "subtitle": "Pro-Max 自然胶片双 LUT · 温润肤色与电影感环境",
         "reason": "自然胶片 · 氛围浓郁",
         "previewGradient": "linear-gradient(135deg, #f0d7b5 0%, #c4926c 55%, #4e4138 100%)",
-        "beauty": {
-            "skin.neutralGray": 28,
-            "skin.smooth": 16,
-            "blemish.acne": 38,
-            "blemish.darkCircles": 24,
-            "eyesTeeth.eyeBright": 16,
-        },
+        "beauty": {},
     },
 }
 
@@ -562,8 +610,10 @@ def analyze_scene_profile(
     }
 
 
-def rank_builtin_presets(profile: Dict[str, Any], top_k: int = 3) -> list[Dict[str, Any]]:
-    """Score all 16 built-in presets against the scene profile and pick diverse top-K matches."""
+def rank_builtin_presets(profile: Dict[str, Any], top_k: int = 2) -> list[Dict[str, Any]]:
+    """Score non-overlapping stylistic built-in presets (film/mood/bw) against the scene profile
+    and pick diverse top-K complements so recommended fixed filters never duplicate AI portrait looks.
+    """
     has_p = bool(profile["hasPortrait"])
     closeup = bool(profile["isCloseUp"])
     backlit = bool(profile["isBacklit"])
@@ -576,52 +626,9 @@ def rank_builtin_presets(profile: Dict[str, Any], top_k: int = 3) -> list[Dict[s
     warm = float(profile["warmGold"])
     iqr = float(profile["iqr"])
     chroma = float(profile["medChroma"])
-    cast_b = float(profile["castB"])
 
-    # (preset_id, category, score, reason)
+    # (preset_id, category, score, reason) — stylistic complements only (film / mood / bw)
     scored: list[tuple[str, str, float, str]] = [
-        (
-            "portrait-natural",
-            "portrait",
-            0.52 + (0.20 if has_p else -0.18) + (0.08 if not low_light and not backlit else 0.0),
-            "保留原生质感",
-        ),
-        (
-            "portrait-cream",
-            "portrait",
-            0.46
-            + (0.28 if closeup else (0.18 if has_p else -0.28))
-            + (0.14 if backlit or warm > 0.12 else 0.0)
-            + (0.08 if iqr < 42 else 0.0),
-            "柔光奶油肤质" if closeup else "柔和提亮人像",
-        ),
-        (
-            "portrait-coolwhite",
-            "portrait",
-            0.40
-            + (0.24 if has_p else -0.25)
-            + (0.24 if high_key else 0.0)
-            + (0.12 if cast_b > 5.0 else 0.0)
-            - (0.18 if low_light else 0.0),
-            "清透提亮冷白",
-        ),
-        (
-            "portrait-jfresh",
-            "portrait",
-            0.44
-            + (0.18 if has_p else -0.05)
-            + (0.26 if green > 0.14 else 0.0)
-            + (0.22 if high_key else 0.0)
-            + (0.12 if blue > 0.14 else 0.0)
-            - (0.18 if low_light else 0.0),
-            "适配清新空气感" if green > 0.14 or high_key else "日系清透通透",
-        ),
-        (
-            "portrait-kmag",
-            "portrait",
-            0.42 + (0.26 if closeup else (0.14 if has_p else -0.25)) + (0.14 if high_key else 0.0),
-            "精致杂志柔焦",
-        ),
         (
             "film-portra400",
             "film",
@@ -771,12 +778,12 @@ def compute_preset_recommendations(
     *,
     person_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Generate per-image AI custom presets + scene-ranked built-in preset recommendations."""
+    """Generate per-image AI custom presets + scene-ranked stylistic built-in complements."""
     from core.pro_models import pro_model_manager
 
     profile = analyze_scene_profile(rgb, person_mask=person_mask)
     has_portrait = bool(profile["hasPortrait"])
-    builtin_recs = rank_builtin_presets(profile, top_k=3)
+    builtin_recs = rank_builtin_presets(profile, top_k=2)
 
     active_styles = [
         s for s in (0, 1, 2) if pro_model_manager.is_active("colornet_pro", style=s)

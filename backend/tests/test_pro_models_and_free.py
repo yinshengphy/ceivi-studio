@@ -505,19 +505,48 @@ def test_dual_lut3d_encoding_and_scene_preset_ranking():
     np.testing.assert_array_equal(decoded[:33], lut3d_to_strip_rgb(lut_fg))
     np.testing.assert_array_equal(decoded[33:], lut3d_to_strip_rgb(lut_bg))
 
-    # 2. Scene profile + built-in ranking differentiates forest vs night-neon vs warm-portrait scenes
+    # 2. Scene profile + built-in ranking differentiates forest vs night-neon and excludes overlapping portrait-* presets
     forest = np.full((128, 128, 3), (46, 118, 54), dtype=np.uint8)
     forest_prof = analyze_scene_profile(forest)
     assert forest_prof["greenFoliage"] > 0.5
-    forest_ids = [r["id"] for r in rank_builtin_presets(forest_prof, top_k=3)]
-    assert any(pid in forest_ids for pid in ("mood-darkforest", "film-fuji400h", "portrait-jfresh"))
+    forest_ids = [r["id"] for r in rank_builtin_presets(forest_prof, top_k=2)]
+    assert len(forest_ids) == 2
+    assert all(not pid.startswith("portrait-") for pid in forest_ids)
+    assert any(pid in forest_ids for pid in ("mood-darkforest", "film-fuji400h"))
 
     night = np.full((128, 128, 3), (18, 24, 52), dtype=np.uint8)
     night[10:28, 10:36] = (230, 45, 195)  # neon sign accent
     night_prof = analyze_scene_profile(night)
     assert night_prof["isLowLight"] is True
-    night_ids = [r["id"] for r in rank_builtin_presets(night_prof, top_k=3)]
+    night_ids = [r["id"] for r in rank_builtin_presets(night_prof, top_k=2)]
+    assert len(night_ids) == 2
+    assert all(not pid.startswith("portrait-") for pid in night_ids)
     assert any(pid in night_ids for pid in ("film-cinestill800t", "mood-bluehour"))
+
+    # 3. Bright-skin highlight/vibrance/contrast guardrail protects sunlit portraits without throttling dark photos
+    from app.algorithms.color_ai import _guard_colornet_pro_sliders
+
+    bright_face = np.full((128, 128, 3), (235, 225, 180), dtype=np.uint8)
+    bright_face[24:104, 24:104] = (212, 174, 158)  # bright soft-lit skin (L* ~ 74, IQR ~ 0)
+    raw_bright = {
+        "exposure": 0.85,
+        "contrast": -11.5,
+        "highlights": -42.0,
+        "whites": -18.0,
+        "vibrance": -12.0,
+    }
+    guarded = _guard_colornet_pro_sliders(dict(raw_bright), bright_face, None, dual_lut=False)
+    assert guarded["exposure"] < 0.35
+    assert guarded["highlights"] >= -28.0
+    assert guarded["whites"] >= -10.0
+    assert guarded["vibrance"] >= -3.5
+    assert guarded["contrast"] >= -4.0
+
+    dark_face = np.full((128, 128, 3), (38, 42, 48), dtype=np.uint8)
+    dark_face[24:104, 24:104] = (115, 86, 74)  # genuinely dark skin (L* ~ 40)
+    raw_dark = {"exposure": 0.75, "contrast": 5.0, "highlights": -10.0, "whites": 8.0, "vibrance": 4.0}
+    guarded_dark = _guard_colornet_pro_sliders(dict(raw_dark), dark_face, None, dual_lut=False)
+    assert guarded_dark["exposure"] == 0.75
 
 
 def test_recommend_presets_endpoint_guest_and_rule_or_pro(tmp_path, monkeypatch):
@@ -544,10 +573,13 @@ def test_recommend_presets_endpoint_guest_and_rule_or_pro(tmp_path, monkeypatch)
         data = resp.json()
         assert data["sceneSummary"]
         assert len(data["customPresets"]) >= 2
-        assert len(data["builtinRecommendations"]) == 3
+        assert len(data["builtinRecommendations"]) == 2
+        assert all(not r["id"].startswith("portrait-") for r in data["builtinRecommendations"])
         first = data["customPresets"][0]
         assert first["badge"] == "最佳"
         assert "exposure" in first["color"]
+        # Pure AI color grading: no hidden destructive smooth or whiten injected before PASS4
+        assert first["beauty"] == {}
         if data["engine"] == "colornet_pro":
             assert first["aiLutDataUrl"].startswith("data:image/png;base64,")
             lut_img = Image.open(io.BytesIO(base64.b64decode(first["aiLutDataUrl"].split(",", 1)[1])))

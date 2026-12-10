@@ -73,8 +73,9 @@ export const PresetsTab: React.FC = () => {
     }
   }, [activePreset, activeCategory, baseCategories]);
 
-  // Build ordered cards for the Recommended tab:
-  //   AI Custom Presets (1..3) -> Scene-Matched Built-ins (top 3) -> [divider] -> Remaining Fixed Presets
+  // Build focused cards for the Recommended tab:
+  //   AI Custom Presets (1..3) -> [divider] -> Top 1..2 Non-Overlapping Style Complements (film/mood/bw)
+  // (Other style filters live cleanly under 胶片 / 氛围 / 黑白 tabs — no redundant 16-card dump!)
   const recommendedLayout = useMemo(() => {
     const aiCards: DisplayPresetCard[] = aiRecommendedPresets.map((preset, idx) => ({
       preset,
@@ -86,24 +87,34 @@ export const PresetsTab: React.FC = () => {
     }));
 
     const matchedIds = new Set<string>();
-    const matchedBuiltinCards: DisplayPresetCard[] = [];
+    const styleComplementCards: DisplayPresetCard[] = [];
     for (const rec of recommendedBuiltinIds) {
       const p = findPreset(rec.id);
-      if (!p || matchedIds.has(p.id)) continue;
+      if (!p || p.category === 'portrait' || matchedIds.has(p.id)) continue;
       matchedIds.add(p.id);
-      matchedBuiltinCards.push({
+      styleComplementCards.push({
         preset: p,
-        cornerBadge: { text: '推荐', tone: 'match' },
+        cornerBadge: { text: '风格', tone: 'match' },
         reason: rec.reason,
       });
+      if (styleComplementCards.length >= 2) break;
     }
 
-    const remainingFixedCards: DisplayPresetCard[] = BUILTIN_PRESETS.filter(
-      (p) => !matchedIds.has(p.id)
-    ).map((preset) => ({ preset }));
+    // Graceful fallback if recommendation API failed so the default tab is never blank
+    if (aiCards.length === 0 && styleComplementCards.length === 0 && recStatus === 'error') {
+      for (const fallbackId of ['film-portra400', 'mood-sunsetgold', 'bw-soft']) {
+        const p = findPreset(fallbackId);
+        if (p) {
+          styleComplementCards.push({
+            preset: p,
+            cornerBadge: { text: '风格', tone: 'match' },
+          });
+        }
+      }
+    }
 
-    return { aiCards, matchedBuiltinCards, remainingFixedCards };
-  }, [aiRecommendedPresets, recommendedBuiltinIds]);
+    return { aiCards, styleComplementCards };
+  }, [aiRecommendedPresets, recommendedBuiltinIds, recStatus]);
 
   const categoryBuiltins = useMemo(
     () => (activeCategory === RECOMMENDED_CAT_ID ? [] : presetsForCategory(activeCategory)),
@@ -114,8 +125,7 @@ export const PresetsTab: React.FC = () => {
     if (activeCategory === RECOMMENDED_CAT_ID) {
       return [
         ...recommendedLayout.aiCards.map((c) => c.preset),
-        ...recommendedLayout.matchedBuiltinCards.map((c) => c.preset),
-        ...recommendedLayout.remainingFixedCards.map((c) => c.preset),
+        ...recommendedLayout.styleComplementCards.map((c) => c.preset),
       ];
     }
     return categoryBuiltins;
@@ -139,7 +149,8 @@ export const PresetsTab: React.FC = () => {
   const allPresetsPool = useMemo(() => {
     const seen = new Set<string>();
     const merged: PresetItem[] = [];
-    for (const p of [...aiRecommendedPresets, ...BUILTIN_PRESETS]) {
+    const activeBuiltins = BUILTIN_PRESETS.filter((p) => p.category !== 'portrait');
+    for (const p of [...aiRecommendedPresets, ...activeBuiltins]) {
       if (seen.has(p.id)) continue;
       seen.add(p.id);
       merged.push(p);
@@ -204,10 +215,7 @@ export const PresetsTab: React.FC = () => {
     aiRecommendedPresets.length === 0 &&
     (recStatus === 'loading' || recStatus === 'idle');
 
-  const hasRecommendationsSection =
-    recommendedLayout.aiCards.length > 0 ||
-    recommendedLayout.matchedBuiltinCards.length > 0 ||
-    showAiSkeletons;
+  const hasAiSection = recommendedLayout.aiCards.length > 0 || showAiSkeletons;
 
   const fallbackSrc = thumbs[ORIGINAL_THUMB_KEY] || activePhotoThumbUrl;
 
@@ -321,7 +329,7 @@ export const PresetsTab: React.FC = () => {
         </button>
       </div>
 
-      {/* Category tabs: 推荐 / 人像 / 胶片 / 氛围 / 黑白 */}
+      {/* Category tabs: 推荐 / 胶片 / 氛围 / 黑白 */}
       <div className="flex items-center justify-center gap-5 px-4">
         {categories.map((cat) => {
           const active = cat.id === activeCategory;
@@ -356,12 +364,12 @@ export const PresetsTab: React.FC = () => {
               </>
             ) : sceneSummary ? (
               <>
-                <span className="text-[#FFD5C6]">AI 识别：{sceneSummary}</span> · 专属推荐已置顶
+                <span className="text-[#FFD5C6]">AI 识别：{sceneSummary}</span> · 专属调色已置顶
               </>
             ) : recStatus === 'loading' || recStatus === 'idle' ? (
-              'AI 正在根据照片风格生成专属推荐…'
+              'AI 正在根据照片风格生成专属调色…'
             ) : (
-              '固定预设'
+              '精选风格滤镜'
             )}
           </span>
           {recStatus === 'error' && (
@@ -435,11 +443,8 @@ export const PresetsTab: React.FC = () => {
                 ))
               : recommendedLayout.aiCards.map(renderPresetCard)}
 
-            {/* 2. Top scene-matched built-in presets */}
-            {recommendedLayout.matchedBuiltinCards.map(renderPresetCard)}
-
-            {/* 3. Subtle divider between AI/recommended zone and remaining fixed presets */}
-            {hasRecommendationsSection && recommendedLayout.remainingFixedCards.length > 0 && (
+            {/* 2. Subtle divider between AI custom looks and stylistic filter complements */}
+            {hasAiSection && recommendedLayout.styleComplementCards.length > 0 && (
               <div
                 aria-hidden="true"
                 data-testid="preset-rec-divider"
@@ -447,11 +452,11 @@ export const PresetsTab: React.FC = () => {
               />
             )}
 
-            {/* 4. Remaining fixed presets */}
-            {recommendedLayout.remainingFixedCards.map(renderPresetCard)}
+            {/* 3. Top 1..2 non-overlapping stylistic complements (film / mood / bw) */}
+            {recommendedLayout.styleComplementCards.map(renderPresetCard)}
           </>
         ) : (
-          /* Standard category view */
+          /* Stylistic category view: 胶片 / 氛围 / 黑白 */
           categoryBuiltins.map((preset) => renderPresetCard({ preset }))
         )}
       </div>

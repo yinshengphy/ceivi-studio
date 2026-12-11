@@ -68,47 +68,49 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
 FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
 USER root
 ARG CEIVI_PRO_WEIGHTS_REF=dfe1e82
-RUN rm -rf /app/backend/pro_weights \
-    && install -d -o 10001 -g 10001 /app/backend/pro_weights \
-    && fetch_part() { \
-         part="$1"; sha="$2"; out="$3"; ok=0; \
-         for base in \
-           "https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
-           "https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
-           "https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
-           "https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_PRO_WEIGHTS_REF}"; do \
-           if curl -fsSL --retry 2 --connect-timeout 12 --speed-limit 16384 --speed-time 15 --max-time 240 \
-                -o "${out}.tmp" "${base}/${part}" \
-              && echo "${sha}  ${out}.tmp" | sha256sum -c -; then \
-             mv "${out}.tmp" "${out}"; ok=1; break; \
-           fi; \
-           rm -f "${out}.tmp"; \
-         done; \
-         test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; exit 1; }; \
-       } \
-    && fetch_part "colornet_promax_multistyle_4ch.fp16.onnx" \
-         "6f6b2cfc39c1987e4f78fd2951c8b60d42d226ebe072bec2e9529f47a83b9782" \
-         "/app/backend/pro_weights/colornet_promax_multistyle_4ch.fp16.onnx" \
-    && fetch_part "parse_promax_small_512.fp16.onnx.part00" \
-         "0bb84ce61ae9188cd8ebb42e0f5b5a089dff431d111e9df067ce978bb563846c" \
-         "/tmp/parse.part00" \
-    && fetch_part "parse_promax_small_512.fp16.onnx.part01" \
-         "11038c2ec2c4ec8708fc7ccbd6ac502a1c46b146b4523de87a66953a60846f6e" \
-         "/tmp/parse.part01" \
-    && cat /tmp/parse.part00 /tmp/parse.part01 > /app/backend/pro_weights/parse_promax_small_512.fp16.onnx \
-    && rm -f /tmp/parse.part00 /tmp/parse.part01 \
-    && echo "8d2e11b83fe2b65dfdc103281b8c3d830a34ead14437158173607a58a42e7742  /app/backend/pro_weights/parse_promax_small_512.fp16.onnx" | sha256sum -c - \
-    && fetch_part "retouchnet_promax_768.fp16.onnx.part00" \
-         "d90e201bf224e13cd2989fc86c15ca2dde110e0a381bf9bbcb1310d248b47c90" \
-         "/tmp/retouch.part00" \
-    && fetch_part "retouchnet_promax_768.fp16.onnx.part01" \
-         "05cdaa1f97f032bf65e35ce2d60550714ed4360bb7160315052193e11ee4da51" \
-         "/tmp/retouch.part01" \
-    && cat /tmp/retouch.part00 /tmp/retouch.part01 > /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx \
-    && rm -f /tmp/retouch.part00 /tmp/retouch.part01 \
-    && echo "38c792bd2a6095793ea62a66684279b992f8a01e4a4f701dc980dd8047af42d9  /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx" | sha256sum -c - \
-    && chown 10001:10001 /app/backend/pro_weights/*.onnx \
-    && chmod 644 /app/backend/pro_weights/*.onnx
+RUN set -eu; \
+    rm -rf /app/backend/pro_weights; \
+    install -d -o 10001 -g 10001 /app/backend/pro_weights; \
+    fetch_part() { \
+      part="$1"; sha="$2"; out="$3"; ok=0; \
+      for base in \
+        "https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+        "https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+        "https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_PRO_WEIGHTS_REF}" \
+        "https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_PRO_WEIGHTS_REF}"; do \
+        if curl -fsSL --retry 1 --connect-timeout 8 --speed-limit 8192 --speed-time 25 --max-time 600 \
+             -o "${out}.tmp" "${base}/${part}" \
+           && echo "${sha}  ${out}.tmp" | sha256sum -c -; then \
+          mv "${out}.tmp" "${out}"; ok=1; break; \
+        fi; \
+        rm -f "${out}.tmp"; \
+      done; \
+      test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; return 1; }; \
+    }; \
+    fetch_part "colornet_promax_multistyle_4ch.fp16.onnx" \
+      "6f6b2cfc39c1987e4f78fd2951c8b60d42d226ebe072bec2e9529f47a83b9782" \
+      "/app/backend/pro_weights/colornet_promax_multistyle_4ch.fp16.onnx" & p1=$!; \
+    fetch_part "parse_promax_small_512.fp16.onnx.part00" \
+      "0bb84ce61ae9188cd8ebb42e0f5b5a089dff431d111e9df067ce978bb563846c" \
+      "/tmp/parse.part00" & p2=$!; \
+    fetch_part "parse_promax_small_512.fp16.onnx.part01" \
+      "11038c2ec2c4ec8708fc7ccbd6ac502a1c46b146b4523de87a66953a60846f6e" \
+      "/tmp/parse.part01" & p3=$!; \
+    fetch_part "retouchnet_promax_768.fp16.onnx.part00" \
+      "d90e201bf224e13cd2989fc86c15ca2dde110e0a381bf9bbcb1310d248b47c90" \
+      "/tmp/retouch.part00" & p4=$!; \
+    fetch_part "retouchnet_promax_768.fp16.onnx.part01" \
+      "05cdaa1f97f032bf65e35ce2d60550714ed4360bb7160315052193e11ee4da51" \
+      "/tmp/retouch.part01" & p5=$!; \
+    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
+    cat /tmp/parse.part00 /tmp/parse.part01 > /app/backend/pro_weights/parse_promax_small_512.fp16.onnx; \
+    rm -f /tmp/parse.part00 /tmp/parse.part01; \
+    echo "8d2e11b83fe2b65dfdc103281b8c3d830a34ead14437158173607a58a42e7742  /app/backend/pro_weights/parse_promax_small_512.fp16.onnx" | sha256sum -c -; \
+    cat /tmp/retouch.part00 /tmp/retouch.part01 > /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx; \
+    rm -f /tmp/retouch.part00 /tmp/retouch.part01; \
+    echo "38c792bd2a6095793ea62a66684279b992f8a01e4a4f701dc980dd8047af42d9  /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx" | sha256sum -c -; \
+    chown 10001:10001 /app/backend/pro_weights/*.onnx; \
+    chmod 644 /app/backend/pro_weights/*.onnx
 RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core

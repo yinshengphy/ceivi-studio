@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from app.image_utils import feather_mask
+from app.image_utils import fast_guided_filter, feather_mask
 from core.model_manager import StrictModelUnavailableError
 from core.pro_models import pro_model_manager
 
@@ -126,6 +126,46 @@ def postprocess_alpha_and_glasses_np(
     return alpha_safe.astype(np.float32), m_frame, m_lens, skin_w
 
 
+def postprocess_parse_promax_np(
+    rgb_01: np.ndarray,
+    probs_512: np.ndarray,
+    glasses_512: np.ndarray,
+    erode_px: int = 7,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Postprocess Phase P2 Parse-Pro-Max (2 outputs: 11-class parsing + native 2ch [frame, lens]).
+
+    Matches `training/models/parse_promax.py:compute_native_skin_weight` 1:1 and snaps foreground
+    person contour edges with a lightweight guided filter for clean dual-LUT FG/BG blending.
+    """
+    fg_prob = np.clip(1.0 - probs_512[0], 0.0, 1.0).astype(np.float32)
+    k = 2 * int(erode_px) + 1
+    interior_fg = cv2.erode(
+        fg_prob,
+        np.ones((k, k), dtype=np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=1.0,
+    )
+    interior_solid = np.clip((interior_fg - 0.5) * 2.0, 0.0, 1.0)
+    person_base = np.maximum(fg_prob, interior_solid)
+    person_guided = fast_guided_filter(rgb_01, person_base, radius=4, eps=5e-4, subsample=1)
+    fringe = np.clip(4.0 * person_base * (1.0 - person_base), 0.0, 1.0)
+    person_safe = np.clip(
+        person_base * (1.0 - 0.35 * fringe) + person_guided * (0.35 * fringe),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    m_frame = np.clip(glasses_512[0], 0.0, 1.0).astype(np.float32)
+    if glasses_512.shape[0] >= 2:
+        m_lens = np.clip(glasses_512[1] * (1.0 - m_frame), 0.0, 1.0).astype(np.float32)
+    else:
+        m_lens = np.zeros_like(m_frame, dtype=np.float32)
+
+    face_skin = np.clip(probs_512[1], 0.0, 1.0).astype(np.float32)
+    skin_w = np.clip(face_skin * (1.0 - m_frame) * (1.0 - 0.5 * m_lens), 0.0, 1.0).astype(np.float32)
+    return person_safe, m_frame, m_lens, skin_w
+
+
 def _resize_map(m: np.ndarray, w: int, h: int) -> np.ndarray:
     if m.shape[:2] == (h, w):
         return np.clip(m, 0.0, 1.0).astype(np.float32)
@@ -135,7 +175,7 @@ def _resize_map(m: np.ndarray, w: int, h: int) -> np.ndarray:
 
 
 def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Dict[str, np.ndarray]:
-    """Run one 512x512 forward pass of ParseMatte-Pro on an RGB uint8 image/crop."""
+    """Run one 512x512 forward pass of Parse-Pro-Max (2 outputs) or ParseMatte-Pro (3 outputs)."""
     ch, cw = crop_rgb.shape[:2]
     rgb_512 = cv2.resize(crop_rgb, (size, size), interpolation=cv2.INTER_AREA)
     rgb_01 = rgb_512.astype(np.float32) / 255.0
@@ -145,12 +185,11 @@ def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Di
     with pro_model_manager.lock_for("parsematte_pro"):
         outs = sess.run(None, {input_name: inp})
 
-    if len(outs) < 3:
-        raise StrictModelUnavailableError("parsematte_pro", f"Expected 3 outputs, got {len(outs)}")
+    if len(outs) < 2:
+        raise StrictModelUnavailableError("parsematte_pro", f"Expected 2 or 3 outputs, got {len(outs)}")
 
     parsing_raw = np.asarray(outs[0][0], dtype=np.float32)  # (11, 256, 256)
     glasses_raw = np.asarray(outs[1][0], dtype=np.float32)  # (2, 256, 256)
-    alpha_raw = np.asarray(outs[2][0, 0], dtype=np.float32)  # (512, 512)
 
     probs_512 = np.stack(
         [cv2.resize(parsing_raw[c], (size, size), interpolation=cv2.INTER_LINEAR) for c in range(parsing_raw.shape[0])],
@@ -160,15 +199,22 @@ def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Di
         [cv2.resize(glasses_raw[c], (size, size), interpolation=cv2.INTER_LINEAR) for c in range(glasses_raw.shape[0])],
         axis=0,
     )
-    alpha_512 = (
-        cv2.resize(alpha_raw, (size, size), interpolation=cv2.INTER_LINEAR)
-        if alpha_raw.shape[:2] != (size, size)
-        else alpha_raw
-    )
 
-    alpha_safe, m_frame, m_lens, skin_w = postprocess_alpha_and_glasses_np(
-        rgb_01, probs_512, glasses_512, alpha_512, erode_px=7
-    )
+    if len(outs) >= 3:
+        alpha_raw = np.asarray(outs[2][0, 0], dtype=np.float32)  # (512, 512)
+        alpha_512 = (
+            cv2.resize(alpha_raw, (size, size), interpolation=cv2.INTER_LINEAR)
+            if alpha_raw.shape[:2] != (size, size)
+            else alpha_raw
+        )
+        alpha_safe, m_frame, m_lens, skin_w = postprocess_alpha_and_glasses_np(
+            rgb_01, probs_512, glasses_512, alpha_512, erode_px=7
+        )
+    else:
+        # Phase P2 Parse-Pro-Max: native 2-channel [frame, lens] glasses, no alpha branch
+        alpha_safe, m_frame, m_lens, skin_w = postprocess_parse_promax_np(
+            rgb_01, probs_512, glasses_512, erode_px=7
+        )
 
     out: Dict[str, np.ndarray] = {
         "bg": _resize_map(probs_512[0], cw, ch),

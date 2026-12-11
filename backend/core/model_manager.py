@@ -306,6 +306,20 @@ class ModelManager:
         ) and pro_model_manager.is_active("retouchnet_pro"):
             return False
 
+        # On 6GB CUDA GPUs running Pro-Max (Parse-Pro-Max has no alpha head, so BiRefNet-Matting serves /api/matting),
+        # keep heavy 1.65GB BiRefNet-Matting on-demand rather than resident at startup to preserve >3.3GB VRAM headroom.
+        if (
+            name == "birefnet_matting"
+            and self.device_info.device == "cuda"
+            and not self.resident_all_enabled()
+            and self.device_info.vram_limit_mb < 6500
+            and (
+                pro_model_manager.is_active("parsematte_pro")
+                or pro_model_manager.is_active("retouchnet_pro")
+            )
+        ):
+            return False
+
         # Never treat an inactive matting engine as resident (e.g. skip BiRefNet when MODNet is selected).
         if name in ("birefnet_matting", "ben2_matting", "birefnet_lite_matting", "modnet_portrait_matting"):
             if name not in required_model_names_for_device(self.device_info):

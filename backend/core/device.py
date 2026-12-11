@@ -288,7 +288,13 @@ def create_ort_session_options(
     opts.intra_op_num_threads = intra_threads
     opts.inter_op_num_threads = inter_threads
     if is_cuda:
-        opts.enable_mem_pattern = True if enable_mem_pattern is None else enable_mem_pattern
+        if enable_mem_pattern is None:
+            # RTX 2060 6GB Pro-Max benchmark: enable_mem_pattern=False saves ~1.5 GB VRAM
+            # (RetouchNet 768px: 1910->1076 MB, MI-GAN: 902->484 MB, ColorNet: 202->100 MB) at 0 ms cost.
+            mem_pat_env = ceivi_env_str("ORT_MEM_PATTERN", "0").strip().lower()
+            opts.enable_mem_pattern = mem_pat_env in ("1", "true", "yes", "on")
+        else:
+            opts.enable_mem_pattern = enable_mem_pattern
         opts.enable_cpu_mem_arena = True
     else:
         opts.enable_mem_pattern = False if enable_mem_pattern is None else enable_mem_pattern

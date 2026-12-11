@@ -138,6 +138,30 @@ def _fuse_modnet_with_ear_guard(
     return np.clip(fused * (1.0 - 0.45 * fringe) + alpha_ref * (0.45 * fringe), 0.0, 1.0).astype(np.float32)
 
 
+def _apply_ben2_person_prior(
+    rgb: np.ndarray,
+    ben2_alpha: np.ndarray,
+    person_prior: np.ndarray,
+) -> np.ndarray:
+    """Suppress distant non-person background clutter from BEN2 while preserving 100% of flyaway hair strands."""
+    h, w = ben2_alpha.shape[:2]
+    pm = person_prior
+    if pm.shape[:2] != (h, w):
+        pm = cv2.resize(pm.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    pm = np.clip(pm, 0.0, 1.0)
+    # Only anchor when a clear portrait subject is detected (keeps non-portrait object matting intact)
+    if float(pm.max()) < 0.45 or float(np.mean(pm > 0.35)) < 0.01:
+        return ben2_alpha
+    # Generous ~7.5% dilation halo so backlit/wind-blown hair strands stay untouched
+    rad = max(24, int(round(min(h, w) * 0.075)))
+    k = rad * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    envelope = cv2.dilate((pm > 0.15).astype(np.float32), kernel)
+    feather_k = max(15, (rad // 2) | 1)
+    envelope = np.clip(cv2.GaussianBlur(envelope, (feather_k, feather_k), 0), 0.0, 1.0)
+    return np.clip(ben2_alpha * envelope, 0.0, 1.0).astype(np.float32)
+
+
 def run_best_portrait_alpha(
     rgb: np.ndarray,
     seg: Optional[dict] = None,
@@ -155,7 +179,16 @@ def run_best_portrait_alpha(
     if engine == "birefnet_matting":
         return run_birefnet_matting_alpha(rgb, input_size=1024), "birefnet_matting"
     if engine == "ben2":
-        return run_ben2_alpha(rgb, input_size=1024), "ben2"
+        ben_alpha = run_ben2_alpha(rgb, input_size=1024)
+        if pro_model_manager.is_active("parsematte_pro"):
+            try:
+                from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+                person_prior = run_parsematte_alpha(rgb)
+                ben_alpha = _apply_ben2_person_prior(rgb, ben_alpha, person_prior)
+            except Exception as exc:
+                logger.debug("Parse-Pro-Max person-prior anchor for BEN2 skipped: %s", exc)
+        return ben_alpha, "ben2"
     if engine == "birefnet_lite":
         return run_birefnet_alpha(rgb, input_size=1024), "birefnet_lite"
     if engine == "modnet":

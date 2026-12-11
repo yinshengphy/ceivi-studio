@@ -597,3 +597,163 @@ def test_recommend_presets_endpoint_guest_and_rule_or_pro(tmp_path, monkeypatch)
         free_trial_guard.reset()
         db.close()
         _reset_pro_manager()
+
+
+# ---------------------------------------------------------------------------
+# 5. Pro-Max (P1 Multi-Style Dual LUT + P2 Parse-Small-512 + P3 RetouchNet-768)
+# ---------------------------------------------------------------------------
+
+REAL_PROMAX_WEIGHTS_DIR = Path("/tmp/ceivi_promax_weights")
+
+
+def test_promax_cuda_mem_pattern_and_native_glasses_postprocess(monkeypatch):
+    from app.algorithms.parsematte_pro import postprocess_parse_promax_np
+    from core.device import create_ort_session_options
+
+    monkeypatch.delenv("CEIVI_ORT_MEM_PATTERN", raising=False)
+    opts_default = create_ort_session_options(is_cuda=True)
+    assert opts_default.enable_mem_pattern is False
+
+    monkeypatch.setenv("CEIVI_ORT_MEM_PATTERN", "1")
+    opts_enabled = create_ort_session_options(is_cuda=True)
+    assert opts_enabled.enable_mem_pattern is True
+
+    # Native 2-channel [frame, lens] glasses postprocess (Phase P2 Parse-Pro-Max, no alpha head)
+    h, w = 96, 96
+    rgb01 = np.full((h, w, 3), 0.70, dtype=np.float32)
+    probs = np.zeros((11, h, w), dtype=np.float32)
+    probs[0] = 1.0
+    probs[0, 20:76, 20:76] = 0.0
+    probs[1, 20:76, 20:76] = 1.0  # faceSkin
+
+    glasses = np.zeros((2, h, w), dtype=np.float32)
+    glasses[0, 35:39, 30:66] = 1.0  # native frame -> 0% smooth
+    glasses[1, 39:52, 32:64] = 1.0  # native lens -> 50% smooth
+
+    person_safe, m_frame, m_lens, skin_w = postprocess_parse_promax_np(rgb01, probs, glasses, erode_px=5)
+    assert float(person_safe[48, 48]) == pytest.approx(1.0, abs=1e-3)
+    assert float(person_safe[5, 5]) == pytest.approx(0.0, abs=1e-3)
+    assert float(m_frame[37, 48]) == pytest.approx(1.0, abs=1e-4)
+    assert float(m_lens[45, 48]) == pytest.approx(1.0, abs=1e-4)
+    assert float(skin_w[37, 48]) < 0.05  # frame completely protected
+    assert float(skin_w[45, 48]) == pytest.approx(0.5, abs=0.05)  # lens 50% damped
+    assert float(skin_w[62, 48]) == pytest.approx(1.0, abs=0.05)  # bare cheek 100% editable
+
+
+@pytest.mark.skipif(
+    not (REAL_PROMAX_WEIGHTS_DIR / "colornet_promax_multistyle_4ch.fp16.onnx").exists()
+    or not (REAL_PROMAX_WEIGHTS_DIR / "parse_promax_small_512.fp16.onnx").exists()
+    or not (REAL_PROMAX_WEIGHTS_DIR / "retouchnet_promax_768.fp16.onnx").exists(),
+    reason="Real trained Pro-Max FP16 ONNX weights not staged in /tmp/ceivi_promax_weights",
+)
+def test_real_promax_onnx_end_to_end_pipeline(tmp_path, monkeypatch):
+    from core.pro_models import default_color_style
+
+    _reset_pro_manager()
+    monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(REAL_PROMAX_WEIGHTS_DIR))
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "off")
+    monkeypatch.delenv("CEIVI_PRO_COLOR_STYLE", raising=False)
+    monkeypatch.setattr(cache_store, "cache_dir", tmp_path / "cache")
+    cache_store.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_store._memory.clear()
+
+    photo_bytes = (
+        REAL_PORTRAIT_PHOTO.read_bytes() if REAL_PORTRAIT_PHOTO.exists() else _make_sample_jpeg(1280, 1600)
+    )
+
+    try:
+        # 1. Verify all 3 Pro-Max weights pass SHA-256 and activate automatically
+        assert pro_model_manager.is_colornet_multistyle_active() is True
+        assert default_color_style() == 3
+        assert pro_model_manager.available_color_styles() == [3, 4, 0]
+        assert pro_model_manager.is_active("colornet_pro", style=3)
+        assert pro_model_manager.is_active("colornet_pro", style=4)
+        assert pro_model_manager.is_active("colornet_pro", style=0)
+        assert pro_model_manager.is_active("parsematte_pro")
+        assert pro_model_manager.is_active("retouchnet_pro")
+        # Parse-Pro-Max has NO alpha head -> matting MUST delegate to dedicated 1024px engine
+        assert pro_model_manager.is_matting_active() is False
+
+        with TestClient(app) as client:
+            # 2. /api/health reports Pro-Max engines & metadata accurately
+            h = client.get("/api/health")
+            assert h.status_code == 200
+            hd = h.json()
+            assert hd["active_engines"]["color"] == "colornet_promax"
+            assert hd["active_engines"]["parsing"] == "parse_promax"
+            assert hd["active_engines"]["retouch"] == "retouchnet_promax"
+            assert hd["active_engines"]["matting"] == model_manager.device_info.matting_engine
+            assert hd["pro_models"]["colornet_pro"]["multistyle"] is True
+            assert hd["pro_models"]["colornet_pro"]["dualLut"] is True
+            assert hd["pro_models"]["colornet_pro"]["defaultStyle"] == 3
+            assert hd["pro_models"]["colornet_pro"]["availableStyles"] == [3, 4, 0]
+            assert hd["pro_models"]["parsematte_pro"]["hasAlpha"] is False
+            assert hd["pro_models"]["parsematte_pro"]["mattingActive"] is False
+            assert hd["pro_models"]["parsematte_pro"]["nativeGlasses2ch"] is True
+            assert hd["pro_models"]["retouchnet_pro"]["inputSize"] == 768
+
+            # 3. /api/auto-color defaults to Style 3 (AI 清透) and serves 3, 4, 0 via ONE shared session
+            r3 = client.post(
+                "/api/auto-color",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert r3.status_code == 200, r3.text
+            d3 = r3.json()
+            assert d3["engine"] == "colornet_promax"
+            assert d3["style"] == 3
+            assert d3["dualLut"] is True
+            lut3 = Image.open(io.BytesIO(base64.b64decode(d3["aiLutDataUrl"].split(",", 1)[1])))
+            assert lut3.size == (1089, 66)
+
+            r4 = client.post(
+                "/api/auto-color",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+                data={"style": "4"},
+            )
+            assert r4.status_code == 200, r4.text
+            d4 = r4.json()
+            assert d4["engine"] == "colornet_promax"
+            assert d4["style"] == 4
+            assert d4["dualLut"] is True
+            assert d4["aiLutDataUrl"] != d3["aiLutDataUrl"]
+
+            # Confirm strictly ONE shared ColorNet-Pro-Max session was loaded
+            colornet_keys = [k for k in pro_model_manager._sessions if k.startswith("colornet_pro")]
+            assert colornet_keys == ["colornet_pro:multistyle"]
+
+            # 4. /api/recommend-presets returns all 3 Pro-Max dual-LUT looks (AI 清透 / AI 胶片 / AI 通透)
+            rr = client.post(
+                "/api/recommend-presets",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rr.status_code == 200, rr.text
+            dr = rr.json()
+            assert dr["engine"] == "colornet_promax"
+            assert len(dr["customPresets"]) == 3
+            assert {p["style"] for p in dr["customPresets"]} == {3, 4, 0}
+            assert {p["name"] for p in dr["customPresets"]} == {"AI 清透", "AI 胶片", "AI 通透"}
+            for p in dr["customPresets"]:
+                assert p["dualLut"] is True
+                assert p["beauty"] == {}
+                lut_im = Image.open(io.BytesIO(base64.b64decode(p["aiLutDataUrl"].split(",", 1)[1])))
+                assert lut_im.size == (1089, 66)
+
+            # 5. /api/analyze/portrait runs Parse-Pro-Max 512px + RetouchNet-Pro-Max 768px (with high-res crop)
+            rp = client.post(
+                "/api/analyze/portrait",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rp.status_code == 200, rp.text
+            dp = rp.json()
+            assert len(dp["masks"]) == 15
+            assert dp["deltas"]["neutralGrayDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["blemishDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["wrinkleDelta"].startswith("/api/cache/")
+            ng_res = client.get(dp["deltas"]["neutralGrayDelta"])
+            assert ng_res.status_code == 200
+            ng_arr = np.array(Image.open(io.BytesIO(ng_res.content)))
+            assert np.all(np.abs(np.asarray(ng_arr[0, 0], dtype=np.int32) - 128) <= 2)
+    finally:
+        _reset_pro_manager()
+

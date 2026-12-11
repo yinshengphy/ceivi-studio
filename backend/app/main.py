@@ -496,10 +496,20 @@ def _resolve_deep_request(deep_strength: Optional[float]) -> tuple:
 
 def _portrait_hash(raw_bytes: bytes, deep_strength: Optional[float] = None) -> str:
     # v7: lazy analysis (no matting / pose / clean-bg plate in the analysis payload)
-    use_pm = pro_model_manager.is_active("parsematte_pro")
-    use_rn = pro_model_manager.is_active("retouchnet_pro")
-    parsing_tag = "parsematte_pro_v2" if use_pm else DEVICE_INFO.face_parsing_engine
-    retouch_tag = "_retouchnet_v2" if use_rn else ""
+    parse_eng = pro_model_manager.active_variant_engine_name("parsematte_pro")
+    retouch_eng = pro_model_manager.active_variant_engine_name("retouchnet_pro")
+    if parse_eng == "parsematte_pro":
+        parsing_tag = "parsematte_pro_v2"
+    elif parse_eng:
+        parsing_tag = f"{parse_eng}_v1"
+    else:
+        parsing_tag = DEVICE_INFO.face_parsing_engine
+    if retouch_eng == "retouchnet_pro":
+        retouch_tag = "_retouchnet_v2"
+    elif retouch_eng:
+        retouch_tag = f"_{retouch_eng}_v1"
+    else:
+        retouch_tag = ""
     prefix = f"analyze_v7_lazy_{parsing_tag}{retouch_tag}"
     if deep_strength is not None:
         prefix += f"_deep_v1_s{deep_strength:.2f}"
@@ -517,8 +527,8 @@ def _run_portrait_analysis_pipeline(
 ) -> Dict[str, Any]:
     """Lazy portrait analysis: face landmarks + semantic parsing + retouch (+ optional deep retouch).
 
-    When self-trained Pro weights (`parsematte_pro` / `retouchnet_pro`) are present and verified,
-    automatically routes parsing/retouching through the unified FP16 ONNX Pro stack.
+    When self-trained Pro/Pro-Max weights (`parsematte_pro` / `retouchnet_pro`) are present and
+    verified, automatically routes parsing/retouching through the unified FP16 ONNX Pro stack.
     Hair-level matting is computed on demand by `/api/matting` when the background tool is opened.
     """
     t0 = time.perf_counter()
@@ -544,7 +554,12 @@ def _run_portrait_analysis_pipeline(
     if pro_model_manager.is_active("parsematte_pro"):
         from app.algorithms.parsematte_pro import refine_parsematte_small_faces, run_parsematte_full
 
-        _step("segmentation", "Ceivi-ParseMatte-Pro 全身解析与发丝分割…", 26)
+        parse_label = (
+            "Ceivi-Parse-Pro-Max 512px 精细人像解析…"
+            if pro_model_manager.active_variant_engine_name("parsematte_pro") == "parse_promax"
+            else "Ceivi-ParseMatte-Pro 全身解析与发丝分割…"
+        )
+        _step("segmentation", parse_label, 26)
         pm_full = run_parsematte_full(work_rgb)
 
         _step("landmarks", "478 点人脸关键点识别…", 42)
@@ -554,7 +569,7 @@ def _run_portrait_analysis_pipeline(
             face_skin_mask=pm_full.get("faceSkinRaw", pm_full["faceSkin"]),
         )
 
-        _step("face_parsing", "ParseMatte-Pro 精细五官与眼镜保护解析…", 54)
+        _step("face_parsing", "Pro-Max 精细五官与眼镜保护解析…", 54)
         pm_refined = refine_parsematte_small_faces(work_rgb, pm_full, faces)
         masks_f = build_semantic_masks_parsematte(work_rgb, faces, pm_refined)
         glasses_frame = pm_refined.get("glassesFrame")
@@ -572,13 +587,19 @@ def _run_portrait_analysis_pipeline(
     if pro_model_manager.is_active("retouchnet_pro"):
         from app.algorithms.retouchnet_pro import run_retouchnet_pro
 
-        _step("abpn_skin", "Ceivi-RetouchNet-Pro 神经皮肤精修…", 72)
+        retouch_label = (
+            "Ceivi-RetouchNet-Pro-Max 768px 商业级精修…"
+            if pro_model_manager.active_variant_engine_name("retouchnet_pro") == "retouchnet_promax"
+            else "Ceivi-RetouchNet-Pro 神经皮肤精修…"
+        )
+        _step("abpn_skin", retouch_label, 72)
         rn_res = run_retouchnet_pro(
             work_rgb,
             masks_f,
             faces,
             glasses_frame=glasses_frame,
             glasses_lens=glasses_lens,
+            source_rgb=rgb_orig,
         )
         neutral_gray = rn_res.neutral_gray_u8
         blemish_rgb = rn_res.blemish_rgb_u8
@@ -919,10 +940,19 @@ def matting_endpoint(
             _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
 
         use_parsematte = pro_model_manager.is_matting_active()
+        use_ben2_prior = (
+            not use_parsematte
+            and DEVICE_INFO.matting_engine == "ben2"
+            and pro_model_manager.is_active("parsematte_pro")
+        )
         prefix = (
             b"matting_v5_parsematte_pro:"
             if use_parsematte
-            else f"matting_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
+            else (
+                b"matting_v5_ben2_pm:"
+                if use_ben2_prior
+                else f"matting_v4_{DEVICE_INFO.matting_engine}:".encode("utf-8")
+            )
         )
         photo_hash = sha256_bytes(prefix, raw_bytes)
         ns = f"{_cache_ns_prefix(request)}matting_{photo_hash}"
@@ -939,7 +969,14 @@ def matting_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
             work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
-            seg = None if use_parsematte else segment_selfie_multiclass(work_rgb)
+            seg = None
+            if not use_parsematte and DEVICE_INFO.matting_engine == "modnet":
+                if pro_model_manager.is_active("parsematte_pro"):
+                    from app.algorithms.parsematte_pro import run_parsematte_full
+
+                    seg = run_parsematte_full(work_rgb)
+                else:
+                    seg = segment_selfie_multiclass(work_rgb)
             alpha_u8, decontam_rgb = compute_portrait_matting(work_rgb, seg=seg)
 
             if task_row is not None and owner_uid:
@@ -1055,10 +1092,11 @@ def auto_color_endpoint(
     t0 = time.perf_counter()
     is_guest = _is_guest_request(request)
     raw_style = style if style is not None else request.query_params.get("style")
-    if raw_style is not None and str(raw_style).strip() in ("0", "1", "2"):
+    default_style = default_color_style()
+    if raw_style is not None and str(raw_style).strip() in ("0", "1", "2", "3", "4"):
         style_idx = int(str(raw_style).strip())
     else:
-        style_idx = default_color_style()
+        style_idx = default_style
 
     with admission_controller.byte_reservation() as res:
         raw_bytes = admission_controller.read_bounded_upload(image, res)
@@ -1068,18 +1106,25 @@ def auto_color_endpoint(
             _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
 
         effective_style: Optional[int] = None
-        if pro_model_manager.is_active("colornet_pro", style=style_idx):
-            effective_style = style_idx
-        elif pro_model_manager.is_active("colornet_pro", style=0):
-            effective_style = 0
+        for cand_style in (style_idx, default_style, 0):
+            if pro_model_manager.is_active("colornet_pro", style=cand_style):
+                effective_style = cand_style
+                break
 
+        color_engine_tag = (
+            pro_model_manager.active_variant_engine_name("colornet_pro", style=effective_style)
+            if effective_style is not None
+            else None
+        )
         use_pm_mask = (
             effective_style is not None
             and DEVICE_INFO.device == "cuda"
             and pro_model_manager.is_active("parsematte_pro")
         )
         hash_prefix = (
-            f"autocolor_v4_colornet_pro_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode("utf-8")
+            f"autocolor_v5_{color_engine_tag or 'colornet_pro'}_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode(
+                "utf-8"
+            )
             if effective_style is not None
             else b"autocolor_v3:"
         )
@@ -1104,7 +1149,7 @@ def auto_color_endpoint(
                     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
                     person_mask = run_parsematte_alpha(work_rgb)
                 except Exception as exc:
-                    logger.warning("ParseMatte-Pro HRP mask for auto-color skipped: %s", exc)
+                    logger.warning("Parse-Pro-Max person mask for auto-color skipped: %s", exc)
                     person_mask = None
 
             params = compute_best_auto_color(rgb_orig, person_mask=person_mask, style=effective_style)
@@ -1133,16 +1178,21 @@ def recommend_presets_endpoint(
         if is_guest:
             _enforce_guest_guard(request, raw_bytes=raw_bytes, consume_daily=False)
 
-        active_styles = [
-            s for s in (0, 1, 2) if pro_model_manager.is_active("colornet_pro", style=s)
-        ]
+        active_styles = pro_model_manager.available_color_styles()
+        color_engine_tag = (
+            pro_model_manager.active_variant_engine_name("colornet_pro")
+            if active_styles
+            else "rule"
+        ) or "rule"
         use_pm_mask = (
             bool(active_styles)
             and DEVICE_INFO.device == "cuda"
             and pro_model_manager.is_active("parsematte_pro")
         )
         style_sig = ",".join(str(s) for s in active_styles) if active_styles else "rule"
-        hash_prefix = f"rec_presets_v1_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode("utf-8")
+        hash_prefix = f"rec_presets_v2_{color_engine_tag}_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode(
+            "utf-8"
+        )
         photo_hash = sha256_bytes(hash_prefix, raw_bytes)
         ns = f"{_cache_ns_prefix(request)}recpresets_{photo_hash}"
         cached = cache_store.get_json(ns)
@@ -1164,7 +1214,7 @@ def recommend_presets_endpoint(
                     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
                     person_mask = run_parsematte_alpha(work_rgb)
                 except Exception as exc:
-                    logger.warning("ParseMatte-Pro mask for recommend-presets skipped: %s", exc)
+                    logger.warning("Parse-Pro-Max mask for recommend-presets skipped: %s", exc)
                     person_mask = None
 
             rec = compute_preset_recommendations(rgb_orig, person_mask=person_mask)

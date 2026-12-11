@@ -313,28 +313,11 @@ def _guard_colornet_pro_sliders(
     return result
 
 
-def compute_auto_color_pro(
+def _build_colornet_feeds(
+    sess: Any,
     rgb: np.ndarray,
-    *,
-    person_mask: Optional[np.ndarray] = None,
-    style: Optional[int] = None,
-    session: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Run Stage 1b Ceivi-ColorNet-Pro (9 learned sliders + rule clarity + 33^3 residual 3D LUT)."""
-    from core.model_manager import StrictModelUnavailableError
-    from core.pro_models import default_color_style, pro_model_manager
-
-    resolved_style = default_color_style() if style is None else int(style)
-    if resolved_style not in (0, 1, 2):
-        resolved_style = 0
-
-    sess = (
-        session
-        if session is not None
-        else pro_model_manager.require_session("colornet_pro", style=resolved_style)
-    )
-    rule_params = compute_auto_color(rgb)
-
+    person_mask: Optional[np.ndarray],
+) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
     small = cv2.resize(
         rgb, (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), interpolation=cv2.INTER_AREA
     )
@@ -345,7 +328,12 @@ def compute_auto_color_pro(
     in_names = [inp.name for inp in sess.get_inputs()]
     feeds: Dict[str, np.ndarray] = {in_names[0]: img_nchw}
     if len(in_names) >= 3:
-        if person_mask is not None and person_mask.size > 0:
+        use_mask = (
+            person_mask is not None
+            and person_mask.size > 0
+            and float(np.mean(person_mask > 0.2)) >= 0.005
+        )
+        if use_mask and person_mask is not None:
             m_256 = cv2.resize(
                 np.clip(person_mask.astype(np.float32), 0.0, 1.0),
                 (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE),
@@ -358,23 +346,32 @@ def compute_auto_color_pro(
                 (1, 1, _COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), dtype=np.float32
             )
             feeds[in_names[2]] = np.zeros((1, 1), dtype=np.float32)
+    return small, feeds
 
-    try:
-        with pro_model_manager.lock_for("colornet_pro", style=resolved_style):
-            outs = sess.run(None, feeds)
-    except Exception as exc:
-        raise StrictModelUnavailableError("colornet_pro", f"ONNX inference failed: {exc}") from exc
 
-    sliders = np.asarray(outs[0][0], dtype=np.float32).reshape(-1)
+def _build_colornet_style_result(
+    sliders_vec: np.ndarray,
+    *,
+    small_rgb: np.ndarray,
+    person_mask: Optional[np.ndarray],
+    rule_params: Dict[str, Any],
+    style_id: int,
+    lut_fg: Optional[np.ndarray],
+    lut_bg: Optional[np.ndarray],
+    engine_name: str,
+) -> Dict[str, Any]:
+    from core.model_manager import StrictModelUnavailableError
+
+    sliders = np.asarray(sliders_vec, dtype=np.float32).reshape(-1)
     if sliders.size < len(_COLORNET_SLIDER_NAMES):
         raise StrictModelUnavailableError(
-            "colornet_pro", f"Expected 10 sliders, got shape {outs[0].shape}"
+            "colornet_pro", f"Expected 10 sliders, got shape {sliders.shape}"
         )
 
     result: Dict[str, Any] = {}
     for idx, name in enumerate(_COLORNET_SLIDER_NAMES):
         if idx == _COLORNET_CLARITY_INDEX:
-            # Stage 1a/1b deliberately keeps resolution-dependent clarity from rule analysis
+            # Keep resolution-dependent clarity from rule analysis
             result[name] = rule_params[name]
         else:
             val = float(sliders[idx])
@@ -382,23 +379,138 @@ def compute_auto_color_pro(
                 val = float(rule_params[name])
             result[name] = round(val, 2 if name == "exposure" else 1)
 
-    dual_lut = len(outs) >= 3
-    _guard_colornet_pro_sliders(result, small, person_mask, dual_lut=dual_lut)
+    dual_lut = lut_fg is not None and lut_bg is not None
+    _guard_colornet_pro_sliders(result, small_rgb, person_mask, dual_lut=dual_lut)
 
     result["sceneLabel"] = rule_params["sceneLabel"]
-    result["engine"] = "colornet_pro"
-    result["style"] = resolved_style
-    if dual_lut:
-        # Forward-compatible with ColorNet-Pro-Max dual FG/BG 3D LUT outputs
-        result["aiLutDataUrl"] = dual_lut3d_to_strip_png_data_url(outs[1], outs[2])
+    result["engine"] = engine_name
+    result["style"] = int(style_id)
+    if dual_lut and lut_fg is not None and lut_bg is not None:
+        result["aiLutDataUrl"] = dual_lut3d_to_strip_png_data_url(lut_fg, lut_bg)
         result["dualLut"] = True
-    elif len(outs) >= 2:
-        result["aiLutDataUrl"] = lut3d_to_strip_png_data_url(outs[1])
+    elif lut_fg is not None:
+        result["aiLutDataUrl"] = lut3d_to_strip_png_data_url(lut_fg)
         result["dualLut"] = False
     else:
         result["aiLutDataUrl"] = None
         result["dualLut"] = False
     return result
+
+
+def compute_auto_color_promax_multistyle(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+    session: Optional[Any] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """Run unified ColorNet-Pro-Max Multi-Style ONCE and return all styles ({3, 4, 0}) with dual FG/BG LUTs."""
+    from core.model_manager import StrictModelUnavailableError
+    from core.pro_models import pro_model_manager
+
+    styles_order = pro_model_manager.colornet_multistyle_order()
+    primary_style = styles_order[0]
+    sess = (
+        session
+        if session is not None
+        else pro_model_manager.require_session("colornet_pro", style=primary_style)
+    )
+    rule_params = compute_auto_color(rgb)
+    small, feeds = _build_colornet_feeds(sess, rgb, person_mask)
+
+    try:
+        with pro_model_manager.lock_for("colornet_pro", style=primary_style):
+            outs = sess.run(None, feeds)
+    except Exception as exc:
+        raise StrictModelUnavailableError("colornet_pro", f"ONNX inference failed: {exc}") from exc
+
+    sliders_all = np.asarray(outs[0], dtype=np.float32)
+    if sliders_all.ndim != 3 or len(outs) < 3:
+        raise StrictModelUnavailableError(
+            "colornet_pro",
+            f"Expected multi-style outputs (sliders [B,S,10], lut_fg, lut_bg), got {len(outs)} outputs with shape {sliders_all.shape}",
+        )
+
+    lut_fg_all = np.asarray(outs[1], dtype=np.float32)  # (B, S, 3, 33, 33, 33)
+    lut_bg_all = np.asarray(outs[2], dtype=np.float32)  # (B, S, 3, 33, 33, 33)
+    num_slots = int(sliders_all.shape[1])
+
+    results: Dict[int, Dict[str, Any]] = {}
+    for slot_idx, style_id in enumerate(styles_order):
+        if slot_idx >= num_slots:
+            break
+        results[int(style_id)] = _build_colornet_style_result(
+            sliders_all[0, slot_idx],
+            small_rgb=small,
+            person_mask=person_mask,
+            rule_params=rule_params,
+            style_id=int(style_id),
+            lut_fg=lut_fg_all[0, slot_idx],
+            lut_bg=lut_bg_all[0, slot_idx],
+            engine_name="colornet_promax",
+        )
+    return results
+
+
+def compute_auto_color_pro(
+    rgb: np.ndarray,
+    *,
+    person_mask: Optional[np.ndarray] = None,
+    style: Optional[int] = None,
+    session: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run ColorNet-Pro-Max (dual FG/BG 3D LUT, multi-style or single-style) or Stage 1b ColorNet-Pro."""
+    from core.model_manager import StrictModelUnavailableError
+    from core.pro_models import default_color_style, pro_model_manager
+
+    resolved_style = default_color_style() if style is None else int(style)
+    if resolved_style not in (0, 1, 2, 3, 4):
+        resolved_style = default_color_style()
+
+    sess = (
+        session
+        if session is not None
+        else pro_model_manager.require_session("colornet_pro", style=resolved_style)
+    )
+    rule_params = compute_auto_color(rgb)
+    small, feeds = _build_colornet_feeds(sess, rgb, person_mask)
+
+    try:
+        with pro_model_manager.lock_for("colornet_pro", style=resolved_style):
+            outs = sess.run(None, feeds)
+    except Exception as exc:
+        raise StrictModelUnavailableError("colornet_pro", f"ONNX inference failed: {exc}") from exc
+
+    raw_sliders = np.asarray(outs[0], dtype=np.float32)
+    if raw_sliders.ndim == 3 and len(outs) >= 3:
+        # ColorNet-Pro-Max Multi-Style output: (B, S, 10), (B, S, 3, 33, 33, 33), (B, S, 3, 33, 33, 33), (B, 768)
+        styles_order = pro_model_manager.colornet_multistyle_order()
+        if resolved_style in styles_order:
+            slot_idx = styles_order.index(resolved_style)
+        else:
+            slot_idx = 0
+            resolved_style = styles_order[0]
+        return _build_colornet_style_result(
+            raw_sliders[0, slot_idx],
+            small_rgb=small,
+            person_mask=person_mask,
+            rule_params=rule_params,
+            style_id=resolved_style,
+            lut_fg=np.asarray(outs[1], dtype=np.float32)[0, slot_idx],
+            lut_bg=np.asarray(outs[2], dtype=np.float32)[0, slot_idx],
+            engine_name="colornet_promax",
+        )
+
+    dual_lut = len(outs) >= 3
+    return _build_colornet_style_result(
+        raw_sliders[0],
+        small_rgb=small,
+        person_mask=person_mask,
+        rule_params=rule_params,
+        style_id=resolved_style,
+        lut_fg=outs[1] if len(outs) >= 2 else None,
+        lut_bg=outs[2] if dual_lut else None,
+        engine_name="colornet_promax" if dual_lut else "colornet_pro",
+    )
 
 
 def compute_best_auto_color(
@@ -407,18 +519,20 @@ def compute_best_auto_color(
     person_mask: Optional[np.ndarray] = None,
     style: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Use Stage 1b Ceivi-ColorNet-Pro when active, else rule-based portrait-aware auto-color."""
+    """Use ColorNet-Pro-Max / Stage 1b ColorNet-Pro when active, else rule-based portrait-aware auto-color."""
     from core.pro_models import default_color_style, pro_model_manager
 
-    resolved_style = default_color_style() if style is None else int(style)
-    if resolved_style not in (0, 1, 2):
-        resolved_style = 0
+    fallback_style = default_color_style()
+    resolved_style = fallback_style if style is None else int(style)
+    if resolved_style not in (0, 1, 2, 3, 4):
+        resolved_style = fallback_style
 
     if pro_model_manager.is_active("colornet_pro", style=resolved_style):
         return compute_auto_color_pro(rgb, person_mask=person_mask, style=resolved_style)
-    # Fall back to style 0 if caller requested a style whose weight isn't installed in auto mode
-    if style is not None and resolved_style != 0 and pro_model_manager.is_active("colornet_pro", style=0):
-        return compute_auto_color_pro(rgb, person_mask=person_mask, style=0)
+    # Fall back to default style (or 0) if caller requested a style whose weight isn't installed in auto mode
+    for cand_style in (fallback_style, 0):
+        if cand_style != resolved_style and pro_model_manager.is_active("colornet_pro", style=cand_style):
+            return compute_auto_color_pro(rgb, person_mask=person_mask, style=cand_style)
     out = compute_auto_color(rgb)
     out["engine"] = "rule"
     return out
@@ -785,18 +899,26 @@ def compute_preset_recommendations(
     has_portrait = bool(profile["hasPortrait"])
     builtin_recs = rank_builtin_presets(profile, top_k=2)
 
-    active_styles = [
-        s for s in (0, 1, 2) if pro_model_manager.is_active("colornet_pro", style=s)
-    ]
+    active_styles = pro_model_manager.available_color_styles()
     ordered_styles = _rank_ai_styles_for_profile(active_styles, profile)
 
     custom_presets: list[Dict[str, Any]] = []
     engine_used = "rule"
 
     if ordered_styles:
-        engine_used = "colornet_pro"
+        use_multistyle = pro_model_manager.is_colornet_multistyle_active()
+        precomputed: Dict[int, Dict[str, Any]] = (
+            compute_auto_color_promax_multistyle(rgb, person_mask=person_mask)
+            if use_multistyle
+            else {}
+        )
+        engine_used = "colornet_promax" if use_multistyle else "colornet_pro"
         for rank_idx, style_id in enumerate(ordered_styles):
-            res = compute_auto_color_pro(rgb, person_mask=person_mask, style=style_id)
+            res = (
+                precomputed[style_id]
+                if style_id in precomputed
+                else compute_auto_color_pro(rgb, person_mask=person_mask, style=style_id)
+            )
             meta = _AI_STYLE_PROFILES.get(style_id, _AI_STYLE_PROFILES[0])
             color_dict = {name: res[name] for name in _COLORNET_SLIDER_NAMES if name in res}
             custom_presets.append(
@@ -807,7 +929,7 @@ def compute_preset_recommendations(
                     "reason": res["sceneLabel"] if rank_idx == 0 else meta["reason"],
                     "badge": "最佳" if rank_idx == 0 else "AI",
                     "style": style_id,
-                    "engine": res.get("engine", "colornet_pro"),
+                    "engine": res.get("engine", engine_used),
                     "dualLut": bool(res.get("dualLut", False)),
                     "previewGradient": meta["previewGradient"],
                     "color": color_dict,

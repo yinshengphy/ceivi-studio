@@ -58,7 +58,25 @@ def _gen_diffuse_mask(size: int = INPUT_SIZE, border_ratio: float = 0.08) -> np.
     return mask
 
 
-_DIFFUSE_512 = _gen_diffuse_mask(INPUT_SIZE, 0.08)
+_DIFFUSE_CACHE: Dict[int, np.ndarray] = {INPUT_SIZE: _gen_diffuse_mask(INPUT_SIZE, 0.08)}
+
+
+def _get_diffuse_mask(size: int) -> np.ndarray:
+    mask = _DIFFUSE_CACHE.get(size)
+    if mask is None:
+        mask = _gen_diffuse_mask(size, 0.08)
+        _DIFFUSE_CACHE[size] = mask
+    return mask
+
+
+def _session_input_size(sess: Any) -> int:
+    try:
+        shape = sess.get_inputs()[0].shape
+        if len(shape) >= 4 and isinstance(shape[-1], int) and shape[-1] >= 128:
+            return int(shape[-1])
+    except Exception:
+        pass
+    return INPUT_SIZE
 
 
 def _compute_square_face_box(
@@ -120,9 +138,10 @@ def run_retouchnet_pro(
     *,
     glasses_frame: Optional[np.ndarray] = None,
     glasses_lens: Optional[np.ndarray] = None,
+    source_rgb: Optional[np.ndarray] = None,
     session: Optional[Any] = None,
 ) -> RetouchNetProResult:
-    """Run Stage 2 v2 RetouchNet-Pro in a single forward pass per face -> decoupled WebGL2 delta maps."""
+    """Run RetouchNet-Pro-Max (768px) or legacy Stage 2 v2 (512px) in one forward pass per face."""
     from app.algorithms.deltas import generate_wrinkle_delta
 
     h, w = rgb.shape[:2]
@@ -137,6 +156,16 @@ def run_retouchnet_pro(
 
     sess = session if session is not None else pro_model_manager.require_session("retouchnet_pro")
     input_name = sess.get_inputs()[0].name
+    in_size = _session_input_size(sess)
+    diffuse_mask = _get_diffuse_mask(in_size)
+
+    use_hi_src = (
+        source_rgb is not None
+        and source_rgb.ndim == 3
+        and source_rgb.shape[2] == 3
+        and (source_rgb.shape[0] > h or source_rgb.shape[1] > w)
+    )
+    src_h, src_w = source_rgb.shape[:2] if use_hi_src else (h, w)
 
     protect, skin_gate, edit_gate_full = _build_protect_and_edit_masks(
         masks, h, w, glasses_frame=glasses_frame, glasses_lens=glasses_lens
@@ -154,19 +183,29 @@ def run_retouchnet_pro(
         if box is None:
             continue
         top, bottom, left, right = box
-        roi = rgb[top:bottom, left:right]
-        roi_h, roi_w = roi.shape[:2]
+        roi_h, roi_w = bottom - top, right - left
 
-        crop_512 = cv2.resize(roi, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
-        edit_512 = cv2.resize(
+        if use_hi_src and source_rgb is not None:
+            s_top = int(np.clip(round(top * src_h / h), 0, src_h - 1))
+            s_bot = int(np.clip(round(bottom * src_h / h), s_top + 1, src_h))
+            s_left = int(np.clip(round(left * src_w / w), 0, src_w - 1))
+            s_right = int(np.clip(round(right * src_w / w), s_left + 1, src_w))
+            roi_src = source_rgb[s_top:s_bot, s_left:s_right]
+        else:
+            roi_src = rgb[top:bottom, left:right]
+
+        crop_interp = cv2.INTER_AREA if min(roi_src.shape[:2]) >= in_size else cv2.INTER_CUBIC
+        crop_in = cv2.resize(roi_src, (in_size, in_size), interpolation=crop_interp)
+        edit_interp = cv2.INTER_AREA if min(roi_h, roi_w) >= in_size else cv2.INTER_LINEAR
+        edit_in = cv2.resize(
             edit_gate_full[top:bottom, left:right],
-            (INPUT_SIZE, INPUT_SIZE),
-            interpolation=cv2.INTER_AREA,
+            (in_size, in_size),
+            interpolation=edit_interp,
         )
-        edit_512 = np.clip(edit_512, 0.0, 1.0).astype(np.float32)
+        edit_in = np.clip(edit_in, 0.0, 1.0).astype(np.float32)
 
-        x_rgb = np.transpose(crop_512.astype(np.float32) / 255.0, (2, 0, 1))  # (3, 512, 512)
-        face_rgbm = np.concatenate([x_rgb, edit_512[None, :, :]], axis=0)[None, :, :, :].astype(np.float32)
+        x_rgb = np.transpose(crop_in.astype(np.float32) / 255.0, (2, 0, 1))  # (3, S, S)
+        face_rgbm = np.concatenate([x_rgb, edit_in[None, :, :]], axis=0)[None, :, :, :].astype(np.float32)
 
         try:
             with pro_model_manager.lock_for("retouchnet_pro"):
@@ -177,19 +216,20 @@ def run_retouchnet_pro(
         if len(outs) < 4:
             raise StrictModelUnavailableError("retouchnet_pro", f"Expected 4 outputs, got {len(outs)}")
 
-        ng_512 = np.clip(np.asarray(outs[0][0, 0], dtype=np.float32), 0.0, 1.0)
-        blem_512 = np.clip(np.transpose(np.asarray(outs[1][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
-        wrin_512 = np.clip(np.transpose(np.asarray(outs[2][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
-        imp_512 = np.clip(np.asarray(outs[3][0, 0], dtype=np.float32), 0.0, 1.0)
+        ng_out = np.clip(np.asarray(outs[0][0, 0], dtype=np.float32), 0.0, 1.0)
+        blem_out = np.clip(np.transpose(np.asarray(outs[1][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
+        wrin_out = np.clip(np.transpose(np.asarray(outs[2][0], dtype=np.float32), (1, 2, 0)), -0.25, 0.25)
+        imp_out = np.clip(np.asarray(outs[3][0, 0], dtype=np.float32), 0.0, 1.0)
 
-        # Gate discrete blemish residual in 512px space before stitching so non-blemish pixels stay exact 0
-        blem_gated_512 = blem_512 * imp_512[:, :, None]
+        # Gate discrete blemish residual in native network space before stitching so non-blemish pixels stay exact 0
+        blem_gated = blem_out * imp_out[:, :, None]
 
-        ng_roi = cv2.resize(ng_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
-        blem_roi = cv2.resize(blem_gated_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
-        wrin_roi = cv2.resize(wrin_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
-        imp_roi = cv2.resize(imp_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
-        w_roi = cv2.resize(_DIFFUSE_512, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
+        stitch_interp = cv2.INTER_AREA if max(roi_w, roi_h) < in_size else cv2.INTER_LINEAR
+        ng_roi = cv2.resize(ng_out, (roi_w, roi_h), interpolation=stitch_interp)
+        blem_roi = cv2.resize(blem_gated, (roi_w, roi_h), interpolation=stitch_interp)
+        wrin_roi = cv2.resize(wrin_out, (roi_w, roi_h), interpolation=stitch_interp)
+        imp_roi = cv2.resize(imp_out, (roi_w, roi_h), interpolation=stitch_interp)
+        w_roi = cv2.resize(diffuse_mask, (roi_w, roi_h), interpolation=cv2.INTER_LINEAR)
 
         ng_acc[top:bottom, left:right] += (ng_roi - 0.5) * w_roi
         blem_acc[top:bottom, left:right] += blem_roi * w_roi[:, :, None]

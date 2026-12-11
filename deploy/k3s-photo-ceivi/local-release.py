@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,9 @@ APPLIED = STATE / "applied.json"
 PENDING = STATE / "pending.json"
 FAILED = STATE / "failed.json"
 BUILD_ENV = ("PATH=/usr/local/bin:/usr/bin:/bin", "VITE_DISABLE_DEMO_ASSETS=1", "GIT_TERMINAL_PROMPT=0")
+BUILD_PROXY_HOST = "127.0.0.1"
+BUILD_PROXY_PORT = 7890
+BUILD_NO_PROXY = "127.0.0.1,localhost,::1,.local,.svc,.cluster.local"
 REGISTRY = "127.0.0.1:18463"
 GIT = ("git", "-c", "http.version=HTTP/1.1", "-c", "http.lowSpeedLimit=512",
        "-c", "http.lowSpeedTime=5")
@@ -42,9 +46,46 @@ def run(*args, timeout=35, capture=True):
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
-def build(*args, cwd=SOURCE, timeout=600, capture=True):
+def host_proxy_url():
+    """Return local Mihomo proxy URL when listening on 127.0.0.1:7890, else None."""
+    try:
+        with socket.create_connection((BUILD_PROXY_HOST, BUILD_PROXY_PORT), timeout=0.5):
+            return f"http://{BUILD_PROXY_HOST}:{BUILD_PROXY_PORT}"
+    except OSError:
+        return None
+
+
+def build_proxy_env():
+    proxy = host_proxy_url()
+    if not proxy:
+        return ()
+    return (
+        f"http_proxy={proxy}",
+        f"https_proxy={proxy}",
+        f"HTTP_PROXY={proxy}",
+        f"HTTPS_PROXY={proxy}",
+        f"no_proxy={BUILD_NO_PROXY}",
+        f"NO_PROXY={BUILD_NO_PROXY}",
+    )
+
+
+def build_proxy_args():
+    proxy = host_proxy_url()
+    if not proxy:
+        return ()
+    return (
+        "--build-arg", f"http_proxy={proxy}",
+        "--build-arg", f"https_proxy={proxy}",
+        "--build-arg", f"HTTP_PROXY={proxy}",
+        "--build-arg", f"HTTPS_PROXY={proxy}",
+        "--build-arg", f"no_proxy={BUILD_NO_PROXY}",
+        "--build-arg", f"NO_PROXY={BUILD_NO_PROXY}",
+    )
+
+
+def build(*args, cwd=SOURCE, timeout=600, capture=True, extra_env=()):
     return run("/usr/sbin/runuser", "-u", "ceivi-build", "--", "/usr/bin/env", "-i",
-               f"HOME={BUILDER}", "USER=ceivi-build", *BUILD_ENV, SOURCE_SSH, "/bin/sh", "-c",
+               f"HOME={BUILDER}", "USER=ceivi-build", *BUILD_ENV, *extra_env, SOURCE_SSH, "/bin/sh", "-c",
                'cd "$1" || exit; shift; exec "$@"', "ceivi-build", str(cwd), *args,
                timeout=timeout, capture=capture)
 
@@ -137,7 +178,7 @@ def build_web():
     inputs = hashlib.sha256((frontend / "package-lock.json").read_bytes()).hexdigest()
     lock = STATE / "npm-lock"
     if not lock.exists() or lock.read_text() != inputs or not (frontend / "node_modules/.bin/vite").is_file():
-        build("npm", "ci", "--no-audit", "--no-fund", cwd=frontend, capture=False)
+        build("npm", "ci", "--no-audit", "--no-fund", cwd=frontend, capture=False, extra_env=build_proxy_env())
         lock.write_text(inputs)
     build("npm", "test", cwd=frontend, capture=False)
     build("npm", "run", "build", cwd=frontend, capture=False)
@@ -215,22 +256,26 @@ def cuda_base_name(revision):
 def build_backend(revision, device):
     image = f"{REGISTRY}/ceivi-backend:sha-{revision}"
     base = f"localhost/ceivi-runtime:{runtime_key(revision)}"
+    proxy_args = build_proxy_args()
+    proxy_env = build_proxy_env()
     if not image_cached(base):
         build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker", "--pull=missing",
-              "--target", "runtime-base", "--tag", base, ".", timeout=1500, capture=False)
+              *proxy_args, "--target", "runtime-base", "--tag", base, ".", timeout=1500, capture=False,
+              extra_env=proxy_env)
     dockerfile, base_arg = "Dockerfile", "CEIVI_RUNTIME_BASE"
     if device == "cuda":
         cuda_base = cuda_base_name(revision)
         if not image_cached(cuda_base):
             build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
                   "--pull=never", "-f", "Dockerfile.cuda", "--target", "cuda-runtime-base",
-                  "--build-arg", f"CEIVI_CUDA_BASE={base}", "--build-arg", "CEIVI_CUDA_REUSE_SYSTEM=1",
-                  "--tag", cuda_base, ".", timeout=1800, capture=False)
+                  *proxy_args, "--build-arg", f"CEIVI_CUDA_BASE={base}", "--build-arg", "CEIVI_CUDA_REUSE_SYSTEM=1",
+                  "--tag", cuda_base, ".", timeout=1800, capture=False, extra_env=proxy_env)
         dockerfile, base_arg, base = "Dockerfile.cuda", "CEIVI_CUDA_RUNTIME", cuda_base
     build("buildah", "bud", "--isolation", "chroot", "--layers", "--format", "docker",
-          "--pull=never", "-f", dockerfile, "--target", "backend-runtime", "--build-arg", f"{base_arg}={base}",
+          "--pull=never", "-f", dockerfile, "--target", "backend-runtime", *proxy_args,
+          "--build-arg", f"{base_arg}={base}",
           "--build-arg", f"CEIVI_SOURCE_REVISION={revision}",
-          "--tag", image, ".", timeout=1500, capture=False)
+          "--tag", image, ".", timeout=1500, capture=False, extra_env=proxy_env)
     build("buildah", "push", "--format", "oci", "--tls-verify=false", image, f"docker://{image}",
           timeout=300, capture=False)
     manifest = run("/usr/bin/curl", "-fsS", "-H", "Accept: application/vnd.oci.image.manifest.v1+json",

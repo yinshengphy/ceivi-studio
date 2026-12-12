@@ -783,6 +783,47 @@ def test_tri_lut3d_encoding_and_parsematte_zones_contract():
     np.testing.assert_array_equal(decoded[33:66], lut3d_to_strip_rgb(lut_cloth))
     np.testing.assert_array_equal(decoded[66:], lut3d_to_strip_rgb(lut_bg))
 
+    # ColorNet v4 highlight/white-clothing headroom guard: protects bright scenes without harming filmic vibrance/clarity or dark photos
+    from app.algorithms.color_ai import _guard_colornet_v4_highlights
+
+    white_sweater = np.full((128, 128, 3), (235, 232, 226), dtype=np.uint8)
+    white_sweater[16:64, 36:92] = (218, 184, 168)  # bright sunlit face + white clothing
+    raw_v4 = {
+        "temp": -30.0,
+        "tint": -18.0,
+        "exposure": 0.55,
+        "contrast": 16.0,
+        "highlights": 5.0,
+        "shadows": -12.0,
+        "whites": 29.5,
+        "blacks": 20.0,
+        "vibrance": -12.0,
+        "clarity": 5.2,
+    }
+    guarded_hi = _guard_colornet_v4_highlights(dict(raw_v4), white_sweater, None)
+    assert guarded_hi["exposure"] <= 0.30
+    assert guarded_hi["whites"] <= 4.0
+    assert guarded_hi["highlights"] <= 0.0
+    # Filmic learned vibrance, clarity, temp, tint, contrast, shadows remain untouched!
+    assert guarded_hi["vibrance"] == -12.0
+    assert guarded_hi["clarity"] == 5.2
+    assert guarded_hi["temp"] == -30.0
+    assert guarded_hi["contrast"] == 16.0
+
+    dark_scene = np.full((128, 128, 3), (42, 46, 54), dtype=np.uint8)
+    dark_scene[24:88, 32:96] = (108, 82, 70)
+    raw_dark = {
+        "exposure": 0.72,
+        "highlights": 4.0,
+        "whites": 26.0,
+        "vibrance": -9.0,
+        "clarity": 4.5,
+    }
+    guarded_lo = _guard_colornet_v4_highlights(dict(raw_dark), dark_scene, None)
+    assert guarded_lo["exposure"] == 0.72
+    assert guarded_lo["whites"] == 26.0
+    assert guarded_lo["highlights"] == 4.0
+
 
 @pytest.mark.skipif(
     not (REAL_PROMAX_V4_WEIGHTS_DIR / "colornet_promax_v4_multistyle_3zone.fp16.onnx").exists()

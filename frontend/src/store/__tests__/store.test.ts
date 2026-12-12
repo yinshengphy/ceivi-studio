@@ -712,6 +712,56 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       const afterClearPast = st.history.past.length;
       useEditorStore.getState().clearBeauty();
       expect(useEditorStore.getState().history.past.length).toBe(afterClearPast);
+
+      // Case D (Regression): AI 一键精修 -> switching to an AI preset MUST NOT double-stack exposure/whites!
+      const s1Lut = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      useEditorStore.setState((s) => ({
+        history: createHistory(createDefaultRecipe(), '原图'),
+        activePhoto: s.activePhoto
+          ? {
+              ...s.activePhoto,
+              aiRecommendedPresets: [
+                {
+                  id: 'ai-rec-s1',
+                  name: 'AI 富士负片',
+                  subtitle: '富士经典负片',
+                  category: 'portrait',
+                  scope: 'color',
+                  tags: ['AI定制'],
+                  previewGradient: '',
+                  aiLutDataUrl: s1Lut,
+                  lutZones: 3,
+                  lutIntensity: 100,
+                  color: { exposure: 0.35, whites: 10, contrast: 12, vibrance: -10 },
+                  adaptive: { exposure: 0, wb: 0, tone: 0 },
+                  isDynamicAi: true,
+                },
+              ],
+            }
+          : null,
+      }));
+      await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
+      expect(useEditorStore.getState().history.present.color.exposure).toBe(0.22);
+      expect(useEditorStore.getState().history.present.color.whites).toBe(4);
+      expect(useEditorStore.getState().history.present.preset.appliedColor?.exposure).toBe(0.22);
+      expect(useEditorStore.getState().history.present.preset.appliedAiLut).toBe(true);
+
+      // Switching to AI 富士负片 replaces AI 一键精修's sliders cleanly (0.35, NOT 0.22 + 0.35 = 0.57!)
+      useEditorStore.getState().selectPreset('ai-rec-s1');
+      const afterS1 = useEditorStore.getState().history.present;
+      expect(afterS1.color.exposure).toBeCloseTo(0.35, 2);
+      expect(afterS1.color.whites).toBe(10);
+      expect(afterS1.color.contrast).toBe(12);
+      expect(afterS1.color.aiLutDataUrl).toBe(s1Lut);
+
+      // Reverting to 原图 after AI 一键精修 clears AI color sliders & LUT cleanly while preserving manual tweaks
+      await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
+      useEditorStore.getState().setColorField('exposure', 0.32, true); // +0.10 manual tweak on top of 0.22
+      useEditorStore.getState().selectPreset(null);
+      const afterOrigAuto = useEditorStore.getState().history.present;
+      expect(afterOrigAuto.color.exposure).toBeCloseTo(0.1, 2);
+      expect(afterOrigAuto.color.whites).toBe(0);
+      expect(afterOrigAuto.color.aiLutDataUrl).toBeNull();
     } finally {
       globalThis.createImageBitmap = origBmp;
       await photoStore.delete(rec.id);

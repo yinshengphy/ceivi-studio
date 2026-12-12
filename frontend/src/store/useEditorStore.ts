@@ -1976,18 +1976,41 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
               }
             }
             const def = createDefaultColorSettings();
-            draft.color.temp = Math.round(res.temp ?? def.temp);
-            draft.color.tint = Math.round(res.tint ?? def.tint);
-            draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
-            draft.color.contrast = Math.round(res.contrast ?? def.contrast);
-            draft.color.highlights = Math.round(res.highlights ?? def.highlights);
-            draft.color.shadows = Math.round(res.shadows ?? def.shadows);
-            draft.color.whites = Math.round(res.whites ?? def.whites);
-            draft.color.blacks = Math.round(res.blacks ?? def.blacks);
-            draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
-            draft.color.clarity = Math.round(res.clarity ?? def.clarity);
+            const nextAutoValues: Record<PresetNumericColorKey, number> = {
+              temp: Math.round(res.temp ?? def.temp),
+              tint: Math.round(res.tint ?? def.tint),
+              exposure: Math.round((res.exposure ?? def.exposure) * 100) / 100,
+              contrast: Math.round(res.contrast ?? def.contrast),
+              highlights: Math.round(res.highlights ?? def.highlights),
+              shadows: Math.round(res.shadows ?? def.shadows),
+              whites: Math.round(res.whites ?? def.whites),
+              blacks: Math.round(res.blacks ?? def.blacks),
+              vibrance: Math.round(res.vibrance ?? def.vibrance),
+              clarity: Math.round(res.clarity ?? def.clarity),
+              brightness: def.brightness,
+              dehaze: def.dehaze,
+              saturation: def.saturation,
+              sharpen: def.sharpen,
+              grain: def.grain,
+              vignette: def.vignette,
+            };
+            const recordedAutoColor: Partial<Record<PresetNumericColorKey, number>> = opts.resetPreset
+              ? {}
+              : { ...(draft.preset.appliedColor ?? {}) };
+            for (const k of autoKeys) {
+              const v = nextAutoValues[k];
+              draft.color[k] = v;
+              const deltaFromDefault = k === 'exposure' ? Math.round((v - def[k]) * 100) / 100 : v - def[k];
+              if (Math.abs(deltaFromDefault) > 1e-4) {
+                recordedAutoColor[k] = deltaFromDefault;
+              } else {
+                delete recordedAutoColor[k];
+              }
+            }
             draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
             draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
+            draft.preset.appliedColor = recordedAutoColor;
+            draft.preset.appliedAiLut = res.aiLutDataUrl ? true : undefined;
           },
           true,
           label ? `AI 调色 · ${label}` : 'AI 一键调色'
@@ -2085,18 +2108,41 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             }
 
             const def = createDefaultColorSettings();
-            draft.color.temp = Math.round(res.temp ?? def.temp);
-            draft.color.tint = Math.round(res.tint ?? def.tint);
-            draft.color.exposure = Math.round((res.exposure ?? def.exposure) * 100) / 100;
-            draft.color.contrast = Math.round(res.contrast ?? def.contrast);
-            draft.color.highlights = Math.round(res.highlights ?? def.highlights);
-            draft.color.shadows = Math.round(res.shadows ?? def.shadows);
-            draft.color.whites = Math.round(res.whites ?? def.whites);
-            draft.color.blacks = Math.round(res.blacks ?? def.blacks);
-            draft.color.vibrance = Math.round(res.vibrance ?? def.vibrance);
-            draft.color.clarity = Math.round(res.clarity ?? def.clarity);
+            const nextAutoValues: Record<PresetNumericColorKey, number> = {
+              temp: Math.round(res.temp ?? def.temp),
+              tint: Math.round(res.tint ?? def.tint),
+              exposure: Math.round((res.exposure ?? def.exposure) * 100) / 100,
+              contrast: Math.round(res.contrast ?? def.contrast),
+              highlights: Math.round(res.highlights ?? def.highlights),
+              shadows: Math.round(res.shadows ?? def.shadows),
+              whites: Math.round(res.whites ?? def.whites),
+              blacks: Math.round(res.blacks ?? def.blacks),
+              vibrance: Math.round(res.vibrance ?? def.vibrance),
+              clarity: Math.round(res.clarity ?? def.clarity),
+              brightness: def.brightness,
+              dehaze: def.dehaze,
+              saturation: def.saturation,
+              sharpen: def.sharpen,
+              grain: def.grain,
+              vignette: def.vignette,
+            };
+            const recordedAutoColor: Partial<Record<PresetNumericColorKey, number>> = opts.resetPreset
+              ? {}
+              : { ...(draft.preset.appliedColor ?? {}) };
+            for (const k of autoKeys) {
+              const v = nextAutoValues[k];
+              draft.color[k] = v;
+              const deltaFromDefault = k === 'exposure' ? Math.round((v - def[k]) * 100) / 100 : v - def[k];
+              if (Math.abs(deltaFromDefault) > 1e-4) {
+                recordedAutoColor[k] = deltaFromDefault;
+              } else {
+                delete recordedAutoColor[k];
+              }
+            }
             draft.color.aiLutDataUrl = res.aiLutDataUrl ?? null;
             draft.color.aiLutIntensity = res.aiLutDataUrl ? 100 : 0;
+            draft.preset.appliedColor = recordedAutoColor;
+            draft.preset.appliedAiLut = res.aiLutDataUrl ? true : undefined;
 
             if (hasFace) {
               applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);

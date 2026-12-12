@@ -424,6 +424,82 @@ def _build_colornet_feeds(
     return small, feeds
 
 
+def _guard_colornet_v4_highlights(
+    result: Dict[str, Any],
+    small_rgb: np.ndarray,
+    person_mask: Optional[np.ndarray],
+) -> Dict[str, Any]:
+    """Surgical highlight & white-clothing clipping guard for ColorNet-Pro-Max v4 (3-zone).
+
+    Preserves 100% of v4's learned filmic vibrance, clarity, temp, tint, contrast, and shadows,
+    while smoothly capping excessive positive `exposure`, positive `whites`, and positive
+    `highlights` ONLY when the input photo already has bright white clothing or bright skin near 255.
+    Underexposed / dark photos remain completely untouched.
+    """
+    lab = _rgb_to_lab_f32(small_rgb.astype(np.float32) / 255.0)
+    L = lab[:, :, 0]
+
+    skin_mask = _detect_skin_mask(small_rgb, lab)
+    if person_mask is not None and person_mask.size > 0:
+        sh, sw = small_rgb.shape[:2]
+        pm = cv2.resize(
+            np.clip(person_mask.astype(np.float32), 0.0, 1.0),
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+        person_skin = skin_mask & (pm > 0.30)
+        if np.count_nonzero(person_skin) >= 24:
+            skin_mask = person_skin
+
+    has_skin = int(np.count_nonzero(skin_mask)) >= 24
+    p90, p95, p98 = [float(x) for x in np.percentile(L, [90, 95, 98])]
+
+    skin_l50 = 50.0
+    skin_l90 = 70.0
+    if has_skin:
+        sL = L[skin_mask]
+        skin_l50, skin_l90 = [float(x) for x in np.percentile(sL, [50, 90])]
+
+    # 1. Cap excessive positive exposure when skin or white highlights are already bright
+    exp = float(result.get("exposure", 0.0))
+    if exp > 0.0:
+        cap = exp
+        if has_skin and (skin_l50 >= 62.0 or skin_l90 >= 75.0):
+            ev_by_p90 = max(0.10, (90.0 - skin_l90) / 22.0)
+            ev_by_p50 = max(0.14, (76.0 - skin_l50) / 18.0)
+            cap = min(cap, ev_by_p90, ev_by_p50)
+        if p95 >= 84.0:
+            # Allow modest extra lift if the subject's face is genuinely dark backlit
+            backlit_bonus = 0.14 if (has_skin and skin_l50 < 52.0) else 0.0
+            ev_by_scene = max(0.18, (96.0 - p95) / 16.0) + backlit_bonus
+            cap = min(cap, ev_by_scene)
+        exp = round(min(exp, cap), 2)
+        result["exposure"] = exp
+
+    # 2. Cap positive `whites` whenever effective white point is already near clipping
+    #    (PASS4 applies whites AFTER the exposure highlight shoulder, so high +whites hard-clips!)
+    eff_p95 = p95 + max(0.0, exp) * 18.0
+    eff_p98 = p98 + max(0.0, exp) * 16.0
+    wh = float(result.get("whites", 0.0))
+    if wh > 0.0 and (eff_p98 >= 86.0 or eff_p95 >= 80.0):
+        max_wh_p98 = max(0.0, (98.5 - eff_p98) * 1.6)
+        max_wh_p95 = max(0.0, (94.0 - eff_p95) * 2.0)
+        wh_cap = min(max_wh_p98, max_wh_p95)
+        if p90 >= 86.0:
+            # Large white clothing / high-key bright area (>=10% of frame) needs extra fold protection
+            wh_cap = min(wh_cap, 4.0)
+        result["whites"] = round(min(wh, wh_cap), 1)
+
+    # 3. Avoid pushing already-near-255 highlights further up
+    hl = float(result.get("highlights", 0.0))
+    if eff_p98 >= 92.0 and hl > 0.0:
+        result["highlights"] = 0.0
+    elif eff_p95 >= 91.0 and exp >= 0.15 and hl > -10.0:
+        result["highlights"] = -10.0
+
+    return result
+
+
 def _build_colornet_style_result(
     sliders_vec: np.ndarray,
     *,
@@ -463,9 +539,11 @@ def _build_colornet_style_result(
                 val = float(np.clip(val, -100.0, 100.0))
                 result[name] = round(val, 1)
 
-    # ColorNet-Pro-Max v4 (3-zone) jointly learns filmic negative vibrance & clarity with its 3-zone LUTs;
-    # only apply Stage 1b / v2 guardrails to 1-zone and 2-zone models.
-    if not tri_lut:
+    # ColorNet-Pro-Max v4 (3-zone) preserves learned filmic vibrance & clarity while guarding highlight clipping;
+    # 1-zone and 2-zone models keep their existing Stage 1b/v2 guardrails.
+    if tri_lut:
+        _guard_colornet_v4_highlights(result, small_rgb, person_mask)
+    else:
         _guard_colornet_pro_sliders(result, small_rgb, person_mask, dual_lut=dual_lut)
 
     result["sceneLabel"] = rule_params["sceneLabel"]

@@ -1132,7 +1132,7 @@ def auto_color_endpoint(
             and pro_model_manager.is_active("parsematte_pro")
         )
         hash_prefix = (
-            f"autocolor_v6_{color_engine_tag or 'colornet_pro'}_z{lut_zones}_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode(
+            f"autocolor_v7_{color_engine_tag or 'colornet_pro'}_z{lut_zones}_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode(
                 "utf-8"
             )
             if effective_style is not None
@@ -1211,7 +1211,7 @@ def recommend_presets_endpoint(
             and pro_model_manager.is_active("parsematte_pro")
         )
         style_sig = ",".join(str(s) for s in active_styles) if active_styles else "rule"
-        hash_prefix = f"rec_presets_v3_{color_engine_tag}_z{lut_zones}_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode(
+        hash_prefix = f"rec_presets_v4_{color_engine_tag}_z{lut_zones}_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode(
             "utf-8"
         )
         photo_hash = sha256_bytes(hash_prefix, raw_bytes)

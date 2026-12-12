@@ -11,9 +11,11 @@ import {
 } from '../beautyModel';
 
 describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool touch preservation', () => {
-  it('places 无美颜 first and drives all bundled portrait fields proportionally from 一键美颜', () => {
+  it('places 无美颜 first, labels bundle control 自然美颜, and drives portrait fields proportionally', () => {
     expect(BEAUTY_TOOLS[0]?.id).toBe('none');
     expect(BEAUTY_TOOLS[0]?.label).toBe('无美颜');
+    expect(BEAUTY_TOOLS[1]?.id).toBe('auto');
+    expect(BEAUTY_TOOLS[1]?.label).toBe('自然美颜');
 
     const recipe = createDefaultRecipe();
     expect(isBeautyActive(recipe)).toBe(false);

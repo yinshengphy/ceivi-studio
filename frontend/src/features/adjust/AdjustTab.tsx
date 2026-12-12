@@ -6,7 +6,6 @@ import {
   Contrast,
   Droplets,
   Flame,
-  Loader2,
   Moon,
   Palette,
   Sparkles,
@@ -61,9 +60,7 @@ const ADJUST_TOOLS: AdjustToolDef[] = [
 
 export const AdjustTab: React.FC = () => {
   const color = useEditorStore((s) => s.history.present.color);
-  const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const setColorField = useEditorStore((s) => s.setColorField);
-  const runAutoColor = useEditorStore((s) => s.runAutoColor);
   const openSheet = useEditorStore((s) => s.openSheet);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
@@ -123,8 +120,6 @@ export const AdjustTab: React.FC = () => {
     return String(Math.round(v));
   };
 
-  const autoLoading = aiTaskLoading === 'autoColor';
-
   return (
     <div data-testid="adjust-tab" className="w-full pt-1 pb-2 flex flex-col gap-1.5">
       {/* Slider */}
@@ -157,24 +152,6 @@ export const AdjustTab: React.FC = () => {
             testId="adjust-slider"
           />
         )}
-      </div>
-
-      {/* AI One-Tap Auto-color pill */}
-      <div className="flex justify-center px-4">
-        <button
-          type="button"
-          disabled={autoLoading}
-          data-testid="auto-color-btn"
-          onClick={() => void runAutoColor()}
-          className="inline-flex items-center gap-1.5 min-h-[38px] px-4 rounded-full bg-[#1C1E24] border border-white/[0.08] text-[#FF8A65] text-[14px] font-medium active:bg-white/10 disabled:opacity-55"
-        >
-          {autoLoading ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
-          ) : (
-            <Sparkles className="w-4 h-4" />
-          )}
-          <span>{autoLoading ? 'AI 调色分析中…' : 'AI 一键调色'}</span>
-        </button>
       </div>
 
       {/* Tool chips */}

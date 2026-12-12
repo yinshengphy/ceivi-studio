@@ -84,14 +84,14 @@ export const BeautyTab: React.FC = () => {
       clearBeauty();
       return;
     }
-    // One-tap beauty immediately applies a tasteful default when tapped from 0
+    // Natural beauty immediately applies a tasteful default when tapped from 0
     if (toolId === 'auto' && (recipe.beautyAuto?.amount ?? 0) === 0) {
       const autoTool = BEAUTY_TOOLS.find((t) => t.id === 'auto');
       if (autoTool) {
         beginTransaction();
         setBeautyToolValue(autoTool, DEFAULT_AUTO_AMOUNT);
-        commitTransaction('一键美颜');
-        triggerEffectFeedback('已应用一键美颜');
+        commitTransaction('自然美颜');
+        triggerEffectFeedback('已应用自然美颜');
       }
     }
   };

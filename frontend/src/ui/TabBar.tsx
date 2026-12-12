@@ -12,6 +12,8 @@ import type { EditorTab } from '../app/backNav';
 export interface TabBarProps {
   activeTab: EditorTab;
   onSelect: (tab: EditorTab) => void;
+  /** Optional per-tab active edit indicator dots (e.g. presets & beauty both lit after AI 一键精修). */
+  activeDots?: Partial<Record<EditorTab, boolean>>;
 }
 
 const TABS: Array<{ id: EditorTab; label: string; icon: React.ReactNode }> = [
@@ -23,7 +25,7 @@ const TABS: Array<{ id: EditorTab; label: string; icon: React.ReactNode }> = [
   { id: 'erase', label: '消除', icon: <Eraser className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
 ];
 
-export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect }) => {
+export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect, activeDots }) => {
   return (
     <nav
       aria-label="编辑工具栏"
@@ -32,6 +34,7 @@ export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect }) => {
       <div className="mx-auto max-w-[720px] grid grid-cols-6">
         {TABS.map((tab) => {
           const active = tab.id === activeTab;
+          const hasDot = Boolean(activeDots?.[tab.id]);
           return (
             <button
               key={tab.id}
@@ -44,7 +47,16 @@ export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect }) => {
                 active ? 'text-[#FF8A65]' : 'text-[#8E94A3]'
               }`}
             >
-              {tab.icon}
+              <span className="relative inline-flex items-center justify-center">
+                {tab.icon}
+                {hasDot && (
+                  <span
+                    data-testid={`tab-dot-${tab.id}`}
+                    aria-hidden="true"
+                    className="absolute -top-0.5 -right-1.5 w-[6px] h-[6px] rounded-full bg-[#FF8A65] ring-2 ring-[#0E0F12]"
+                  />
+                )}
+              </span>
               <span className={`text-[12px] leading-none ${active ? 'font-medium' : 'font-normal'}`}>
                 {tab.label}
               </span>

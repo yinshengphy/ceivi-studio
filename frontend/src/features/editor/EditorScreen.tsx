@@ -1,11 +1,19 @@
-import React, { useRef } from 'react';
+import React, { useMemo, useRef } from 'react';
 import { ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
+import type { EditorTab } from '../../app/backNav';
+import { isIdentityCurve } from '../../engine/curveMath';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
+import {
+  createDefaultColorSettings,
+  HSL_COLORS,
+  type PresetNumericColorKey,
+} from '../../types/recipe';
 import { TabBar } from '../../ui';
 import { AdjustTab } from '../adjust/AdjustTab';
 import { ProAdjustSheet } from '../adjust/ProAdjustSheet';
 import { BackgroundTab } from '../background/BackgroundTab';
+import { isBeautyActive } from '../beauty/beautyModel';
 import { BeautyTab } from '../beauty/BeautyTab';
 import { CropTab } from '../crop/CropTab';
 import type { EraseOverlayHandle } from '../erase/EraseStageOverlay';
@@ -15,9 +23,29 @@ import { PresetsTab } from '../presets/PresetsTab';
 import { CanvasStage } from './CanvasStage';
 import { HistoryPanel } from './HistoryPanel';
 
+const MANUAL_COLOR_KEYS: PresetNumericColorKey[] = [
+  'exposure',
+  'contrast',
+  'highlights',
+  'shadows',
+  'whites',
+  'blacks',
+  'temp',
+  'tint',
+  'brightness',
+  'dehaze',
+  'saturation',
+  'vibrance',
+  'clarity',
+  'sharpen',
+  'vignette',
+  'grain',
+];
+
 export const EditorScreen: React.FC = () => {
   const activeTab = useEditorStore((s) => s.activeTab);
   const activePhoto = useEditorStore((s) => s.activePhoto);
+  const recipe = useEditorStore((s) => s.history.present);
   const canUndo = useEditorStore((s) => s.history.past.length > 0);
   const canRedo = useEditorStore((s) => s.history.future.length > 0);
   const historyCount = useEditorStore((s) => s.history.past.length + 1 + s.history.future.length);
@@ -33,6 +61,51 @@ export const EditorScreen: React.FC = () => {
   const addToast = useEditorStore((s) => s.addToast);
 
   const eraseOverlayRef = useRef<EraseOverlayHandle>(null);
+
+  const tabActiveDots = useMemo<Partial<Record<EditorTab, boolean>>>(() => {
+    const def = createDefaultColorSettings();
+    const appliedColor = recipe.preset.appliedColor ?? {};
+    const appliedHsl = recipe.preset.appliedHsl ?? {};
+    const hasManualColor =
+      MANUAL_COLOR_KEYS.some((k) => {
+        const expected = Number(def[k] ?? 0) + Number(appliedColor[k] ?? 0);
+        return Math.abs(Number(recipe.color[k] ?? 0) - expected) > 0.01;
+      }) ||
+      !isIdentityCurve(recipe.color.curve.rgb) ||
+      !isIdentityCurve(recipe.color.curve.r) ||
+      !isIdentityCurve(recipe.color.curve.g) ||
+      !isIdentityCurve(recipe.color.curve.b) ||
+      HSL_COLORS.some((c) => {
+        const cur = recipe.color.hsl[c];
+        const ap = appliedHsl[c];
+        return (
+          cur.h !== (ap?.h ?? 0) ||
+          cur.s !== (ap?.s ?? 0) ||
+          cur.l !== (ap?.l ?? 0)
+        );
+      }) ||
+      (recipe.color.bw && !recipe.preset.appliedBw);
+
+    return {
+      presets: Boolean(recipe.preset.id || recipe.color.aiLutDataUrl || recipe.color.lutId),
+      beauty: isBeautyActive(recipe),
+      adjust: hasManualColor,
+      background:
+        recipe.bodyBg.background.mode !== 'original' || recipe.bodyBg.background.bokehBlur > 0,
+      crop: Boolean(
+        recipe.geometry.crop ||
+          Math.abs(recipe.geometry.rotation) > 1e-3 ||
+          recipe.geometry.flipH ||
+          recipe.geometry.flipV ||
+          (recipe.geometry.quarterTurns ?? 0) !== 0
+      ),
+      erase: Boolean(
+        recipe.manual.inpaintResultUrl ||
+          recipe.manual.inpaintMaskDataUrl ||
+          recipe.manual.eraseMaskDataUrl
+      ),
+    };
+  }, [recipe]);
 
   const handleTriggerInpaint = async () => {
     const exported = await eraseOverlayRef.current?.exportSourceMask();
@@ -123,7 +196,7 @@ export const EditorScreen: React.FC = () => {
               platform.haptic('light');
               openSheet('export');
             }}
-            className="min-h-[36px] px-4 rounded-full bg-[#FF8A65] text-[#0E0F12] text-[14px] font-semibold flex items-center justify-center active:opacity-90"
+            className="min-h-[36px] px-4 rounded-full bg-[#F4F5F7] text-[#0E0F12] text-[14px] font-semibold flex items-center justify-center hover:bg-white active:opacity-90 transition-colors"
           >
             导出
           </button>
@@ -152,8 +225,8 @@ export const EditorScreen: React.FC = () => {
         </div>
       </section>
 
-      {/* Bottom 6-Tab Bar */}
-      <TabBar activeTab={activeTab} onSelect={setActiveTab} />
+      {/* Bottom 6-Tab Bar with live active-module dots */}
+      <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
 
       {/* Bottom Sheets */}
       <ProAdjustSheet />

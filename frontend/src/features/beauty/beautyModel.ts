@@ -46,7 +46,7 @@ export interface BeautyTool {
 
 export const BEAUTY_TOOLS: BeautyTool[] = [
   { id: 'none', label: '无美颜' },
-  { id: 'auto', label: '一键美颜' },
+  { id: 'auto', label: '自然美颜' },
   { id: 'smooth', label: '磨皮', field: 'skin.neutralGray', extra: [{ field: 'skin.smooth', factor: 0.6 }] },
   { id: 'blemish', label: '祛瑕', field: 'blemish.acne' },
   { id: 'whiten', label: '美白', field: 'skin.whiten' },

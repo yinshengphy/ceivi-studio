@@ -1726,14 +1726,28 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       platform.haptic('selection');
       const photo = get().activePhoto;
       if (!presetId) {
+        const curPreset = get().history.present.preset;
+        const hasAnyPresetEffect =
+          curPreset.id !== null ||
+          Boolean(curPreset.appliedAiLut) ||
+          Boolean(curPreset.appliedBw) ||
+          Boolean(
+            curPreset.appliedColor &&
+              Object.values(curPreset.appliedColor).some((v) => typeof v === 'number' && Math.abs(v) > 1e-4)
+          ) ||
+          Boolean(
+            curPreset.appliedBeauty &&
+              Object.values(curPreset.appliedBeauty).some((v) => typeof v === 'number' && v !== 0)
+          );
+        if (!hasAnyPresetEffect) return;
         get().mutateRecipe(
           (draft) => {
             syncPresetSlidersToRecipe(draft, null, 0, photo?.stats);
           },
           true,
-          '还原原图'
+          '无预设'
         );
-        get().triggerEffectFeedback('已还原原图');
+        get().triggerEffectFeedback('已清除调色预设');
         return;
       }
       const preset = resolvePresetForPhoto(presetId, photo);
@@ -2041,16 +2055,67 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
         }
 
+        // Wait briefly while portrait face detection or per-photo AI recommendations are finishing
+        const waitStart = Date.now();
+        while (
+          get().activePhoto?.id === photo.id &&
+          (get().activePhoto?.aiAssets.status === 'analyzing' ||
+            (opts.style === undefined && get().activePhoto?.presetRecStatus === 'loading')) &&
+          Date.now() - waitStart < 6000
+        ) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 80));
+        }
+
+        const preCheckPhoto = get().activePhoto;
+        if (!preCheckPhoto || preCheckPhoto.id !== photo.id) return;
+
+        // Primary path: link AI 一键精修 directly to the #1 "最佳" AI color preset card so its card
+        // highlights immediately, the intensity slider is live, and beauty stays orthogonal to color presets.
+        const bestRecommended =
+          opts.style === undefined && preCheckPhoto.presetRecStatus === 'ready'
+            ? preCheckPhoto.aiRecommendedPresets?.[0]
+            : undefined;
+        if (bestRecommended) {
+          const hasFace = (preCheckPhoto.aiAssets.faces?.length ?? 0) > 0;
+          const stepLabel = `AI 一键精修 · ${bestRecommended.name}`;
+          get().mutateRecipe(
+            (draft) => {
+              syncPresetSlidersToRecipe(draft, bestRecommended, 100, preCheckPhoto.stats);
+              if (hasFace) {
+                applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+              }
+            },
+            true,
+            stepLabel
+          );
+
+          platform.haptic('success');
+          if (hasFace) {
+            get().triggerEffectFeedback(`AI 精修 · ${bestRecommended.name}`);
+            get().addToast(
+              'success',
+              `已应用 AI 一键精修（${bestRecommended.name} + 自然美颜）`
+            );
+          } else {
+            get().triggerEffectFeedback(`AI 调色 · ${bestRecommended.name}`);
+            get().addToast(
+              'success',
+              `未检测到人脸，已应用 AI 专属调色 · ${bestRecommended.name}`
+            );
+          }
+          return;
+        }
+
         const blob = await getAnalysisBlob(photo.id);
         const res = await aiClient.runAutoColor(blob, undefined, opts.style);
         if (get().activePhoto?.id !== photo.id) return;
 
-        // If portrait analysis is still finishing, wait briefly so face detection is accurate
-        const waitStart = Date.now();
+        // Re-check portrait analysis in case it started asynchronously right before runAutoColor
+        const faceWaitStart = Date.now();
         while (
           get().activePhoto?.id === photo.id &&
           get().activePhoto?.aiAssets.status === 'analyzing' &&
-          Date.now() - waitStart < 6000
+          Date.now() - faceWaitStart < 6000
         ) {
           await new Promise<void>((resolve) => setTimeout(resolve, 80));
         }

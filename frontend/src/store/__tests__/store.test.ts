@@ -577,7 +577,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
   it('AI 一键精修 combines tone + natural beauty into ONE undoable history step when face is detected, and tone-only when no face', async () => {
     const fakeAiLut =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-    vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
+    const autoColorSpy = vi.spyOn(aiClient, 'runAutoColor').mockResolvedValue({
       photoHash: 'h_retouch',
       temp: 6,
       tint: -1,
@@ -754,7 +754,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(afterS1.color.contrast).toBe(12);
       expect(afterS1.color.aiLutDataUrl).toBe(s1Lut);
 
-      // Reverting to 原图 after AI 一键精修 clears AI color sliders & LUT cleanly while preserving manual tweaks
+      // Reverting to 无预设 after fallback AI 一键精修 clears AI color sliders & LUT cleanly while preserving manual tweaks
       await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
       useEditorStore.getState().setColorField('exposure', 0.32, true); // +0.10 manual tweak on top of 0.22
       useEditorStore.getState().selectPreset(null);
@@ -762,6 +762,113 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(afterOrigAuto.color.exposure).toBeCloseTo(0.1, 2);
       expect(afterOrigAuto.color.whites).toBe(0);
       expect(afterOrigAuto.color.aiLutDataUrl).toBeNull();
+      expect(useEditorStore.getState().history.presentMeta?.label).toBe('无预设');
+
+      // Case E: Production linked flow — when per-photo AI recommendations are ready, AI 一键精修
+      // auto-selects the #1 "最佳" AI card (preset.id + intensity=100) + turns on orthogonal natural beauty;
+      // switching presets & tapping 无预设 NEVER loses beauty or double-stacks color/beauty!
+      const s0Lut = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+      autoColorSpy.mockClear();
+      useEditorStore.setState((s) => ({
+        history: createHistory(createDefaultRecipe(), '原图'),
+        activePhoto: s.activePhoto
+          ? {
+              ...s.activePhoto,
+              presetRecStatus: 'ready',
+              aiAssets: {
+                status: 'ready',
+                faces: [
+                  {
+                    id: 'face-1',
+                    label: '人像 1',
+                    role: 'female_adult',
+                    bbox: [0.2, 0.18, 0.42, 0.44],
+                    landmarks: [],
+                    keyPoints: {},
+                  },
+                ],
+                pose: null,
+                masks: {},
+              },
+              aiRecommendedPresets: [
+                {
+                  id: 'ai-rec-s0',
+                  name: 'AI 清透',
+                  subtitle: '商业清透',
+                  category: 'portrait',
+                  scope: 'color',
+                  tags: ['AI定制'],
+                  badge: '最佳',
+                  previewGradient: '',
+                  aiLutDataUrl: s0Lut,
+                  lutZones: 3,
+                  lutIntensity: 100,
+                  color: { exposure: 0.18, contrast: 8, vibrance: 6 },
+                  adaptive: { exposure: 0, wb: 0, tone: 0 },
+                  isDynamicAi: true,
+                },
+                {
+                  id: 'ai-rec-s1',
+                  name: 'AI 富士负片',
+                  subtitle: '富士经典负片',
+                  category: 'portrait',
+                  scope: 'color',
+                  tags: ['AI定制'],
+                  badge: 'AI',
+                  previewGradient: '',
+                  aiLutDataUrl: s1Lut,
+                  lutZones: 3,
+                  lutIntensity: 100,
+                  color: { exposure: 0.35, whites: 10, contrast: 12, vibrance: -10 },
+                  adaptive: { exposure: 0, wb: 0, tone: 0 },
+                  isDynamicAi: true,
+                },
+              ],
+            }
+          : null,
+      }));
+
+      await useEditorStore.getState().runAutoRetouch({ resetPreset: true });
+      expect(autoColorSpy).not.toHaveBeenCalled(); // Reuses ready #1 recommendation directly!
+      let linked = useEditorStore.getState();
+      expect(linked.history.present.preset.id).toBe('ai-rec-s0');
+      expect(linked.history.present.preset.name).toBe('AI 清透');
+      expect(linked.history.present.preset.intensity).toBe(100);
+      expect(linked.history.present.color.exposure).toBeCloseTo(0.18, 2);
+      expect(linked.history.present.color.aiLutDataUrl).toBe(s0Lut);
+      expect(linked.history.present.beautyAuto?.amount).toBe(60);
+      expect(linked.history.present.portrait.global.skin.neutralGray).toBe(42);
+      expect(linked.history.presentMeta?.label).toBe('AI 一键精修 · AI 清透');
+
+      // Switch to AI 富士负片 -> replaces color cleanly, keeps beauty untouched
+      linked.selectPreset('ai-rec-s1');
+      linked = useEditorStore.getState();
+      expect(linked.history.present.preset.id).toBe('ai-rec-s1');
+      expect(linked.history.present.color.exposure).toBeCloseTo(0.35, 2);
+      expect(linked.history.present.color.aiLutDataUrl).toBe(s1Lut);
+      expect(linked.history.present.portrait.global.skin.neutralGray).toBe(42);
+
+      // Tap 无预设 -> clears color preset only, preserves natural beauty!
+      linked.selectPreset(null);
+      linked = useEditorStore.getState();
+      expect(linked.history.present.preset.id).toBeNull();
+      expect(linked.history.present.color.exposure).toBe(0);
+      expect(linked.history.present.color.aiLutDataUrl).toBeNull();
+      expect(linked.history.present.portrait.global.skin.neutralGray).toBe(42);
+      expect(linked.history.presentMeta?.label).toBe('无预设');
+
+      // Tapping 无预设 again when already clean is a no-op (no duplicate history step)
+      const pastLenBeforeNoop = linked.history.past.length;
+      linked.selectPreset(null);
+      expect(useEditorStore.getState().history.past.length).toBe(pastLenBeforeNoop);
+
+      // Tap back to AI 清透 -> exact AI 一键精修 color + beauty restored cleanly!
+      useEditorStore.getState().selectPreset('ai-rec-s0');
+      linked = useEditorStore.getState();
+      expect(linked.history.present.preset.id).toBe('ai-rec-s0');
+      expect(linked.history.present.color.exposure).toBeCloseTo(0.18, 2);
+      expect(linked.history.present.color.aiLutDataUrl).toBe(s0Lut);
+      expect(linked.history.present.portrait.global.skin.neutralGray).toBe(42);
     } finally {
       globalThis.createImageBitmap = origBmp;
       await photoStore.delete(rec.id);

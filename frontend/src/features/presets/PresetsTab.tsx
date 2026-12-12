@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { Ban, RefreshCw, Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
 import type { PresetItem } from '../../types/recipe';
 import { BrandLogo, Slider } from '../../ui';
+import { isBeautyActive } from '../beauty/beautyModel';
 import { findPreset } from './presetApi';
 import {
   ORIGINAL_THUMB_KEY,
@@ -105,11 +106,28 @@ export const PresetsTab: React.FC = () => {
   const intensity = selectedId ? recipe.preset.intensity : 0;
   const autoLoading = aiTaskLoading === 'autoRetouch' || aiTaskLoading === 'autoColor';
 
+  const beautyActive = isBeautyActive(recipe);
+  const beautyAmount = recipe.beautyAuto?.amount ?? 0;
+
   const selectedReason = useMemo(() => {
     if (!selectedId) return null;
     const aiMatch = aiRecommendedPresets.find((p) => p.id === selectedId);
     return aiMatch?.recommendReason ?? null;
   }, [selectedId, aiRecommendedPresets]);
+
+  const statusLine = useMemo(() => {
+    const beautyLabel = beautyAmount > 0 ? `自然美颜 ${beautyAmount}%` : '人像美颜';
+    if (activePreset && beautyActive) {
+      return `已启用：${activePreset.name} + ${beautyLabel}`;
+    }
+    if (activePreset) {
+      return `已启用调色：${activePreset.name} · 美颜未开启`;
+    }
+    if (beautyActive) {
+      return `调色预设已关闭 · 已保留${beautyLabel}`;
+    }
+    return '一键应用最佳 AI 调色 + 自然美颜';
+  }, [activePreset, beautyActive, beautyAmount]);
 
   const showAiSkeletons =
     aiRecommendedPresets.length === 0 && (recStatus === 'loading' || recStatus === 'idle');
@@ -138,7 +156,7 @@ export const PresetsTab: React.FC = () => {
           className={`relative w-[62px] h-[62px] rounded-[12px] overflow-hidden transition-all ${
             isSelected
               ? 'ring-2 ring-[#FF8A65] ring-offset-2 ring-offset-[#0E0F12]'
-              : 'border border-[#FF8A65]/40'
+              : 'border border-[#FF8A65]/35 hover:border-[#FF8A65]/70'
           }`}
           style={{ background: preset.previewGradient }}
         >
@@ -181,149 +199,169 @@ export const PresetsTab: React.FC = () => {
   };
 
   return (
-    <div data-testid="presets-tab" className="w-full pt-1.5 pb-2 flex flex-col gap-1.5">
-      {/* Intensity slider + AI one-tap retouch (tone + natural beauty) action */}
-      <div className="px-4 flex items-center gap-2.5">
-        <div className="flex-1 min-w-0">
-          <Slider
-            label="强度"
-            value={intensity}
-            min={0}
-            max={100}
-            defaultValue={activePreset?.isDynamicAi ? 100 : 80}
-            showInlineValue
-            disabled={!selectedId}
-            onChangeStart={beginTransaction}
-            onChange={setPresetIntensity}
-            onChangeEnd={commitTransaction}
-            testId="preset-intensity-slider"
-          />
+    <div data-testid="presets-tab" className="w-full pt-2 pb-2 flex flex-col gap-1.5">
+      {/* Zone 1: Prominent Hero Bar — AI diagnosis & live status on left, high-contrast AI 一键精修 CTA on right */}
+      <div className="mx-4 px-3.5 py-2 rounded-2xl bg-gradient-to-r from-[#171920] via-[#1B1D24] to-[#261C19] border border-[#FF8A65]/22 flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+          <div
+            data-testid="preset-scene-bar"
+            className="flex items-center gap-1.5 text-[12px] leading-tight font-medium text-[#F4F5F7] min-w-0"
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#FF8A65]" />
+            <span className="truncate">
+              {selectedReason ? (
+                <>
+                  <span className="text-[#FF8A65]">推荐理由</span>
+                  <span className="text-[#D2D6E0] font-normal"> · {selectedReason}</span>
+                </>
+              ) : sceneSummary ? (
+                <span>AI 识别：{sceneSummary}</span>
+              ) : recStatus === 'loading' || recStatus === 'idle' ? (
+                'AI 正在根据照片风格生成专属调色…'
+              ) : recStatus === 'error' ? (
+                'AI 专属推荐加载失败'
+              ) : (
+                'AI 专属调色推荐'
+              )}
+            </span>
+            {recStatus === 'error' && (
+              <button
+                type="button"
+                data-testid="preset-rec-retry-btn"
+                onClick={() => void fetchPresetRecommendations(true)}
+                className="shrink-0 inline-flex items-center gap-1 text-[11px] text-[#FF8A65] hover:text-[#FFD5C6]"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>重试推荐</span>
+              </button>
+            )}
+          </div>
+          <p
+            data-testid="preset-status-line"
+            className="text-[11px] leading-tight text-[#8E94A3] truncate"
+          >
+            {statusLine}
+          </p>
         </div>
+
         <button
           type="button"
           disabled={autoLoading}
           data-testid="preset-ai-tone-btn"
           aria-label="AI 一键精修"
           onClick={() => void runAutoRetouch({ resetPreset: true })}
-          className="shrink-0 inline-flex items-center gap-1.5 h-[34px] px-3 rounded-full bg-gradient-to-r from-[#FF8A65]/22 to-[#FFB199]/16 border border-[#FF8A65]/40 text-[#FFD5C6] text-[12px] font-medium active:scale-95 transition-transform disabled:opacity-65"
+          className="shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-gradient-to-r from-[#FF7E5F] via-[#FF8A65] to-[#FFB393] text-[#0E0F12] text-[13px] font-bold tracking-wide shadow-[0_6px_20px_rgba(255,138,101,0.40)] ring-1 ring-white/30 hover:brightness-105 active:scale-[0.97] transition-all disabled:opacity-70"
         >
           {autoLoading ? (
             <BrandLogo size={18} loading variant="mark" />
           ) : (
-            <Sparkles className="w-3.5 h-3.5 text-[#FF8A65]" />
+            <Sparkles className="w-4 h-4 text-[#0E0F12]" strokeWidth={2.2} />
           )}
           <span>{autoLoading ? '精修中…' : 'AI 一键精修'}</span>
         </button>
       </div>
 
-      {/* Compact AI scene diagnosis / recommendation reason bar */}
-      <div
-        data-testid="preset-scene-bar"
-        className="px-4 flex items-center justify-between gap-2 text-[11px] leading-tight min-h-[18px]"
-      >
-        <span className="inline-flex items-center gap-1 text-[#9CA2B0] truncate">
-          <Sparkles className="w-3 h-3 shrink-0 text-[#FF8A65]" />
-          <span className="truncate">
-            {selectedReason ? (
-              <>
-                <span className="text-[#FF8A65]">推荐理由</span> · {selectedReason}
-              </>
-            ) : sceneSummary ? (
-              <>
-                <span className="text-[#FFD5C6]">AI 识别：{sceneSummary}</span> · 专属调色已按画面排序
-              </>
-            ) : recStatus === 'loading' || recStatus === 'idle' ? (
-              'AI 正在根据照片风格生成专属调色…'
-            ) : recStatus === 'error' ? (
-              'AI 专属推荐加载失败'
-            ) : (
-              'AI 专属调色推荐'
-            )}
-          </span>
-        </span>
-        {recStatus === 'error' && (
-          <button
-            type="button"
-            data-testid="preset-rec-retry-btn"
-            onClick={() => void fetchPresetRecommendations(true)}
-            className="shrink-0 inline-flex items-center gap-1 text-[#FF8A65] hover:text-[#FFD5C6]"
-          >
-            <RefreshCw className="w-3 h-3" />
-            <span>重试推荐</span>
-          </button>
-        )}
+      {/* Zone 2: Preset intensity slider (consistent placement above strip across all tabs) */}
+      <div className="px-4">
+        <Slider
+          label="预设强度"
+          value={intensity}
+          min={0}
+          max={100}
+          defaultValue={activePreset?.isDynamicAi ? 100 : 80}
+          showInlineValue
+          disabled={!selectedId}
+          onChangeStart={beginTransaction}
+          onChange={setPresetIntensity}
+          onChangeEnd={commitTransaction}
+          testId="preset-intensity-slider"
+        />
       </div>
 
-      {/* Horizontal AI custom preset strip */}
+      {/* Zone 3: Horizontally scrollable (desktop-centered) AI preset strip */}
       <div
         data-testid="preset-strip"
-        className="flex items-start gap-2.5 overflow-x-auto no-scrollbar px-4 pt-1 pb-1"
+        className="w-full overflow-x-auto no-scrollbar px-4 pt-0.5 pb-1"
       >
-        {/* Original ("原图") card */}
-        <button
-          type="button"
-          data-testid="preset-card-original"
-          onClick={() => selectPreset(null)}
-          className="shrink-0 flex flex-col items-center gap-1.5 w-[64px] active:scale-95 transition-transform"
-        >
-          <div
-            className={`w-[62px] h-[62px] rounded-[12px] overflow-hidden bg-[#1A1C20] transition-all ${
-              !selectedId
-                ? 'ring-2 ring-[#FF8A65] ring-offset-2 ring-offset-[#0E0F12]'
-                : 'border border-white/10'
-            }`}
-          >
-            {fallbackSrc ? (
-              <img
-                src={fallbackSrc}
-                alt="原图"
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full bg-[#24272F]" />
-            )}
-          </div>
-          <span
-            className={`text-[12px] leading-tight truncate max-w-full ${
-              !selectedId ? 'text-[#FF8A65] font-medium' : 'text-[#9CA2B0]'
-            }`}
-          >
-            原图
-          </span>
-        </button>
-
-        {/* AI custom neural presets (or fixed-width shimmer placeholders while loading) */}
-        {showAiSkeletons ? (
-          [0, 1, 2, 3, 4].map((idx) => (
-            <div
-              key={`ai-skel-${idx}`}
-              data-testid="preset-ai-rec-skeleton"
-              aria-hidden="true"
-              className="shrink-0 flex flex-col items-center gap-1.5 w-[64px]"
-            >
-              <div className="relative w-[62px] h-[62px] rounded-[12px] overflow-hidden bg-[#1D1F26] border border-[#FF8A65]/25">
-                <div className="absolute inset-0 bg-gradient-to-r from-transparent via-[#FF8A65]/18 to-transparent ceivi-shimmer" />
-              </div>
-              <span className="text-[11px] leading-tight text-[#7E8594]">AI 定制</span>
-            </div>
-          ))
-        ) : aiCards.length > 0 ? (
-          aiCards.map(renderPresetCard)
-        ) : recStatus === 'error' ? (
+        <div className="mx-auto w-fit min-w-0 flex items-start gap-2.5">
+          {/* None ("无预设") card — clears color preset only, preserving beauty & manual edits */}
           <button
             type="button"
-            data-testid="preset-ai-rec-retry-card"
-            onClick={() => void fetchPresetRecommendations(true)}
+            data-testid="preset-card-original"
+            onClick={() => selectPreset(null)}
             className="shrink-0 flex flex-col items-center gap-1.5 w-[64px] active:scale-95 transition-transform"
           >
-            <div className="w-[62px] h-[62px] rounded-[12px] bg-[#1A1C20] border border-[#FF8A65]/35 flex items-center justify-center text-[#FF8A65]">
-              <RefreshCw className="w-5 h-5" />
+            <div
+              className={`relative w-[62px] h-[62px] rounded-[12px] overflow-hidden bg-[#1A1C20] transition-all ${
+                !selectedId
+                  ? 'ring-2 ring-[#FF8A65] ring-offset-2 ring-offset-[#0E0F12]'
+                  : 'border border-white/10 hover:border-white/25'
+              }`}
+            >
+              {fallbackSrc ? (
+                <img
+                  src={fallbackSrc}
+                  alt="无预设"
+                  className="w-full h-full object-cover opacity-85"
+                />
+              ) : (
+                <div className="w-full h-full bg-[#24272F]" />
+              )}
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1 left-1 w-[16px] h-[16px] rounded-[5px] bg-[#0E0F12]/78 border border-white/15 flex items-center justify-center text-[#D2D6E0]"
+              >
+                <Ban className="w-2.5 h-2.5" strokeWidth={2.2} />
+              </span>
             </div>
-            <span className="text-[12px] leading-tight text-[#FFD5C6] truncate max-w-full">
-              重试推荐
+            <span
+              className={`text-[12px] leading-tight truncate max-w-full ${
+                !selectedId ? 'text-[#FF8A65] font-medium' : 'text-[#9CA2B0]'
+              }`}
+            >
+              无预设
             </span>
           </button>
-        ) : null}
+
+          {/* Subtle hairline separating 无预设 from AI custom looks */}
+          <div
+            aria-hidden="true"
+            className="shrink-0 w-[1px] h-[38px] mt-[12px] bg-white/10 rounded-full"
+          />
+
+          {/* AI custom neural presets (or fixed-width shimmer placeholders while loading) */}
+          {showAiSkeletons ? (
+            [0, 1, 2, 3, 4].map((idx) => (
+              <div
+                key={`ai-skel-${idx}`}
+                data-testid="preset-ai-rec-skeleton"
+                aria-hidden="true"
+                className="shrink-0 flex flex-col items-center gap-1.5 w-[64px]"
+              >
+                <div className="relative w-[62px] h-[62px] rounded-[12px] overflow-hidden bg-[#1D1F26] border border-[#FF8A65]/25">
+                  <div className="absolute inset-0 bg-gradient-to-r from-transparent via-[#FF8A65]/18 to-transparent ceivi-shimmer" />
+                </div>
+                <span className="text-[11px] leading-tight text-[#7E8594]">AI 定制</span>
+              </div>
+            ))
+          ) : aiCards.length > 0 ? (
+            aiCards.map(renderPresetCard)
+          ) : recStatus === 'error' ? (
+            <button
+              type="button"
+              data-testid="preset-ai-rec-retry-card"
+              onClick={() => void fetchPresetRecommendations(true)}
+              className="shrink-0 flex flex-col items-center gap-1.5 w-[64px] active:scale-95 transition-transform"
+            >
+              <div className="w-[62px] h-[62px] rounded-[12px] bg-[#1A1C20] border border-[#FF8A65]/35 flex items-center justify-center text-[#FF8A65]">
+                <RefreshCw className="w-5 h-5" />
+              </div>
+              <span className="text-[12px] leading-tight text-[#FFD5C6] truncate max-w-full">
+                重试推荐
+              </span>
+            </button>
+          ) : null}
+        </div>
       </div>
     </div>
   );

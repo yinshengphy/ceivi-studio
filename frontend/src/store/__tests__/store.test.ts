@@ -1038,4 +1038,188 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       globalThis.fetch = origFetch;
     }
   });
+
+  it('auto-activates AI 一键精修 once on fresh photos (undoable to 原图), respects user preemption, and never overwrites edited photos', async () => {
+    const autoLut =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+    const analyzeSpy = vi.spyOn(aiClient, 'analyzePortrait').mockResolvedValue({
+      photoHash: 'h_auto_init',
+      width: 800,
+      height: 1000,
+      faces: [
+        {
+          id: 'face-1',
+          label: '人像 1',
+          role: 'female_adult',
+          bbox: [0.2, 0.18, 0.42, 0.44],
+          landmarks: [],
+          keyPoints: {},
+        },
+      ],
+      pose: null,
+      masks: {},
+      deltas: { neutralGrayDelta: '', blemishDelta: '', wrinkleDelta: '' },
+      cleanBgPlate: '',
+      timingMs: 5,
+    });
+    const recSpy = vi.spyOn(aiClient, 'recommendPresets').mockResolvedValue({
+      photoHash: 'h_auto_init',
+      sceneSummary: '自然光人像',
+      sceneTags: ['portrait'],
+      hasPortrait: true,
+      engine: 'colornet_promax_v4',
+      customPresets: [
+        {
+          id: 'ai-rec-s0',
+          name: 'AI 清透',
+          subtitle: '商业清透',
+          reason: '清透肤色 · 立体光影',
+          badge: '最佳',
+          style: 0,
+          engine: 'colornet_promax_v4',
+          dualLut: true,
+          lutZones: 3,
+          previewGradient: 'linear-gradient(#111,#222)',
+          color: { exposure: 0.24, contrast: 9, vibrance: 6 },
+          aiLutDataUrl: autoLut,
+          lutIntensity: 100,
+          beauty: {},
+        },
+      ],
+      builtinRecommendations: [],
+      timingMs: 6,
+    });
+
+    const origBmp = globalThis.createImageBitmap;
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+    let urlSeq = 0;
+    URL.createObjectURL = vi.fn(() => `blob:auto-${++urlSeq}`);
+    URL.revokeObjectURL = vi.fn();
+    globalThis.createImageBitmap = vi.fn().mockResolvedValue({
+      width: 800,
+      height: 1000,
+      close: vi.fn(),
+    });
+
+    const freshRec = {
+      id: 'photo_auto_fresh',
+      name: 'fresh.jpg',
+      width: 800,
+      height: 1000,
+      proxyWidth: 800,
+      proxyHeight: 1000,
+      mimeType: 'image/jpeg',
+      createdAt: 1000,
+      updatedAt: 1000,
+      recipe: createDefaultRecipe(),
+    };
+    const editedRecipe = createDefaultRecipe();
+    editedRecipe.color.exposure = 0.45;
+    const editedRec = {
+      ...freshRec,
+      id: 'photo_auto_edited',
+      name: 'edited.jpg',
+      recipe: editedRecipe,
+    };
+    const fakeJpg = new Blob([new Uint8Array(64)], { type: 'image/jpeg' });
+    await photoStore.put(freshRec);
+    await photoStore.putBlob(freshRec.id, 'proxy', fakeJpg);
+    await photoStore.put(editedRec);
+    await photoStore.putBlob(editedRec.id, 'proxy', fakeJpg);
+
+    try {
+      // 1. Fresh untouched photo -> automatically applies #1 AI preset + natural beauty in ONE undoable step!
+      await useEditorStore.getState().openPhoto(freshRec.id);
+      await vi.waitFor(() => {
+        const s = useEditorStore.getState();
+        expect(s.activePhoto?.autoRetouchPending).toBe(false);
+        expect(s.history.past.length).toBe(1);
+      });
+
+      let st = useEditorStore.getState();
+      expect(analyzeSpy).toHaveBeenCalledTimes(1);
+      expect(recSpy).toHaveBeenCalledTimes(1);
+      expect(st.history.presentMeta?.label).toBe('AI 一键精修 · AI 清透');
+      expect(st.history.present.preset.id).toBe('ai-rec-s0');
+      expect(st.history.present.preset.intensity).toBe(100);
+      expect(st.history.present.color.exposure).toBeCloseTo(0.24, 2);
+      expect(st.history.present.color.aiLutDataUrl).toBe(autoLut);
+      expect(st.history.present.beautyAuto?.amount).toBe(60);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(42);
+
+      // 2. Single Undo cleanly returns to step 0 原图 and NEVER re-triggers auto-retouch
+      st.undo();
+      st = useEditorStore.getState();
+      expect(st.history.past.length).toBe(0);
+      expect(st.history.present.preset.id).toBeNull();
+      expect(st.history.present.color.exposure).toBe(0);
+      expect(st.history.present.portrait.global.skin.neutralGray).toBe(0);
+      expect(st.activePhoto?.autoRetouchPending).toBe(false);
+
+      // 3. Reopening an already-edited photo NEVER triggers auto-retouch or overwrites saved edits
+      await useEditorStore.getState().openPhoto(editedRec.id);
+      await vi.waitFor(() => expect(useEditorStore.getState().activePhoto?.presetRecStatus).toBe('ready'));
+      st = useEditorStore.getState();
+      expect(st.activePhoto?.autoRetouchPending).toBe(false);
+      expect(st.history.past.length).toBe(0);
+      expect(st.history.present.color.exposure).toBeCloseTo(0.45, 2);
+      expect(st.history.present.preset.id).toBeNull();
+
+      // 4. User preemption: manual edit before recommendations finish cancels initial auto-retouch
+      let resolveDelayedRec!: (v: Awaited<ReturnType<typeof aiClient.recommendPresets>>) => void;
+      recSpy.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelayedRec = resolve;
+          })
+      );
+      await useEditorStore.getState().openPhoto(freshRec.id);
+      expect(useEditorStore.getState().activePhoto?.autoRetouchPending).toBe(true);
+      // User immediately makes a manual edit
+      useEditorStore.getState().setColorField('contrast', 18, true);
+      expect(useEditorStore.getState().activePhoto?.autoRetouchPending).toBe(false);
+
+      // Wait for fetchPresetRecommendations to reach recommendPresets(), then resolve it -> must NOT overwrite user's contrast edit!
+      await vi.waitFor(() => expect(typeof resolveDelayedRec).toBe('function'));
+      resolveDelayedRec({
+        photoHash: 'h_auto_delayed',
+        sceneSummary: '自然光人像',
+        sceneTags: ['portrait'],
+        hasPortrait: true,
+        engine: 'colornet_promax_v4',
+        customPresets: [
+          {
+            id: 'ai-rec-s0',
+            name: 'AI 清透',
+            subtitle: '商业清透',
+            reason: '清透肤色',
+            badge: '最佳',
+            style: 0,
+            engine: 'colornet_promax_v4',
+            dualLut: true,
+            lutZones: 3,
+            previewGradient: '',
+            color: { exposure: 0.24, contrast: 9 },
+            aiLutDataUrl: autoLut,
+            lutIntensity: 100,
+            beauty: {},
+          },
+        ],
+        builtinRecommendations: [],
+        timingMs: 6,
+      });
+      await vi.waitFor(() => expect(useEditorStore.getState().activePhoto?.presetRecStatus).toBe('ready'));
+      st = useEditorStore.getState();
+      expect(st.history.present.preset.id).toBeNull();
+      expect(st.history.present.color.contrast).toBe(18);
+      expect(st.history.present.color.exposure).toBe(0);
+    } finally {
+      globalThis.createImageBitmap = origBmp;
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+      await photoStore.delete(freshRec.id);
+      await photoStore.delete(editedRec.id);
+    }
+  });
 });

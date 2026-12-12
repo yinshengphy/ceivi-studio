@@ -64,32 +64,24 @@ export const EditorScreen: React.FC = () => {
 
   const tabActiveDots = useMemo<Partial<Record<EditorTab, boolean>>>(() => {
     const def = createDefaultColorSettings();
-    const appliedColor = recipe.preset.appliedColor ?? {};
-    const appliedHsl = recipe.preset.appliedHsl ?? {};
-    const hasManualColor =
-      MANUAL_COLOR_KEYS.some((k) => {
-        const expected = Number(def[k] ?? 0) + Number(appliedColor[k] ?? 0);
-        return Math.abs(Number(recipe.color[k] ?? 0) - expected) > 0.01;
-      }) ||
+    const hasColorEdits =
+      MANUAL_COLOR_KEYS.some(
+        (k) => Math.abs(Number(recipe.color[k] ?? 0) - Number(def[k] ?? 0)) > 0.01
+      ) ||
       !isIdentityCurve(recipe.color.curve.rgb) ||
       !isIdentityCurve(recipe.color.curve.r) ||
       !isIdentityCurve(recipe.color.curve.g) ||
       !isIdentityCurve(recipe.color.curve.b) ||
       HSL_COLORS.some((c) => {
         const cur = recipe.color.hsl[c];
-        const ap = appliedHsl[c];
-        return (
-          cur.h !== (ap?.h ?? 0) ||
-          cur.s !== (ap?.s ?? 0) ||
-          cur.l !== (ap?.l ?? 0)
-        );
+        return cur.h !== 0 || cur.s !== 0 || cur.l !== 0;
       }) ||
-      (recipe.color.bw && !recipe.preset.appliedBw);
+      Boolean(recipe.color.bw);
 
     return {
       presets: Boolean(recipe.preset.id || recipe.color.aiLutDataUrl || recipe.color.lutId),
       beauty: isBeautyActive(recipe),
-      adjust: hasManualColor,
+      adjust: hasColorEdits,
       background:
         recipe.bodyBg.background.mode !== 'original' || recipe.bodyBg.background.bokehBlur > 0,
       crop: Boolean(

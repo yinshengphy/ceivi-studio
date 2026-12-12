@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Ban, RefreshCw, Sparkles } from 'lucide-react';
+import { Ban, Check, RefreshCw, Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
 import type { PresetItem } from '../../types/recipe';
 import { BrandLogo, Slider } from '../../ui';
@@ -104,10 +104,27 @@ export const PresetsTab: React.FC = () => {
 
   const selectedId = recipe.preset.id;
   const intensity = selectedId ? recipe.preset.intensity : 0;
-  const autoLoading = aiTaskLoading === 'autoRetouch' || aiTaskLoading === 'autoColor';
+  const initialAutoRetouchRunning =
+    Boolean(activePhoto?.autoRetouchPending) &&
+    (recStatus === 'loading' ||
+      recStatus === 'idle' ||
+      activePhoto?.aiAssets.status === 'analyzing');
+  const autoLoading =
+    aiTaskLoading === 'autoRetouch' ||
+    aiTaskLoading === 'autoColor' ||
+    initialAutoRetouchRunning;
 
   const beautyActive = isBeautyActive(recipe);
   const beautyAmount = recipe.beautyAuto?.amount ?? 0;
+  const hasFace = (activePhoto?.aiAssets.faces?.length ?? 0) > 0;
+  const bestPreset = aiRecommendedPresets[0];
+  const isAutoRetouchApplied = Boolean(
+    !autoLoading &&
+      bestPreset &&
+      selectedId === bestPreset.id &&
+      intensity === 100 &&
+      (!hasFace || beautyActive)
+  );
 
   const selectedReason = useMemo(() => {
     if (!selectedId) return null;
@@ -116,6 +133,9 @@ export const PresetsTab: React.FC = () => {
   }, [selectedId, aiRecommendedPresets]);
 
   const statusLine = useMemo(() => {
+    if (initialAutoRetouchRunning) {
+      return '正在自动分析画面与人像，即将完成一键精修…';
+    }
     const beautyLabel = beautyAmount > 0 ? `自然美颜 ${beautyAmount}%` : '人像美颜';
     if (activePreset && beautyActive) {
       return `已启用：${activePreset.name} + ${beautyLabel}`;
@@ -127,7 +147,7 @@ export const PresetsTab: React.FC = () => {
       return `调色预设已关闭 · 已保留${beautyLabel}`;
     }
     return '一键应用最佳 AI 调色 + 自然美颜';
-  }, [activePreset, beautyActive, beautyAmount]);
+  }, [initialAutoRetouchRunning, activePreset, beautyActive, beautyAmount]);
 
   const showAiSkeletons =
     aiRecommendedPresets.length === 0 && (recStatus === 'loading' || recStatus === 'idle');
@@ -248,16 +268,31 @@ export const PresetsTab: React.FC = () => {
           type="button"
           disabled={autoLoading}
           data-testid="preset-ai-tone-btn"
-          aria-label="AI 一键精修"
+          data-applied={isAutoRetouchApplied ? 'true' : 'false'}
+          aria-label={isAutoRetouchApplied ? '已一键精修' : 'AI 一键精修'}
           onClick={() => void runAutoRetouch({ resetPreset: true })}
-          className="shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-gradient-to-r from-[#FF7E5F] via-[#FF8A65] to-[#FFB393] text-[#0E0F12] text-[13px] font-bold tracking-wide shadow-[0_6px_20px_rgba(255,138,101,0.40)] ring-1 ring-white/30 hover:brightness-105 active:scale-[0.97] transition-all disabled:opacity-70"
+          className={
+            isAutoRetouchApplied
+              ? 'shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-[#FF8A65]/16 border border-[#FF8A65]/45 text-[#FFD5C6] text-[13px] font-semibold hover:bg-[#FF8A65]/24 active:scale-[0.97] transition-all'
+              : 'shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-gradient-to-r from-[#FF7E5F] via-[#FF8A65] to-[#FFB393] text-[#0E0F12] text-[13px] font-bold tracking-wide shadow-[0_6px_20px_rgba(255,138,101,0.40)] ring-1 ring-white/30 hover:brightness-105 active:scale-[0.97] transition-all disabled:opacity-75'
+          }
         >
           {autoLoading ? (
             <BrandLogo size={18} loading variant="mark" />
+          ) : isAutoRetouchApplied ? (
+            <Check className="w-4 h-4 text-[#FF8A65]" strokeWidth={2.5} />
           ) : (
             <Sparkles className="w-4 h-4 text-[#0E0F12]" strokeWidth={2.2} />
           )}
-          <span>{autoLoading ? '精修中…' : 'AI 一键精修'}</span>
+          <span>
+            {initialAutoRetouchRunning
+              ? '自动精修中…'
+              : autoLoading
+                ? '精修中…'
+                : isAutoRetouchApplied
+                  ? '已一键精修'
+                  : 'AI 一键精修'}
+          </span>
         </button>
       </div>
 

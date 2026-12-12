@@ -106,7 +106,7 @@ import {
   undo as historyUndo,
   type History,
 } from './history';
-import { inferRecipeStepLabel } from './historyDiff';
+import { diffRecipes, inferRecipeStepLabel } from './historyDiff';
 import { normalizeRecipe } from './recipeUtils';
 
 export interface LibraryEntry {
@@ -143,6 +143,11 @@ export interface ActivePhotoSession {
   sceneTags?: string[];
   aiRecommendedPresets?: PresetItem[];
   recommendedBuiltinIds?: BuiltinPresetRecommendation[];
+  /**
+   * True for a freshly opened unedited photo until initial one-shot AI 一键精修 runs
+   * (or is cancelled because the user edited first / recommendations failed).
+   */
+  autoRetouchPending?: boolean;
 }
 
 export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting' | 'deepRetouch';
@@ -599,9 +604,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             const friendly = reasonMap[dr.reason] ?? dr.reason;
             get().addToast('warning', `深度祛瑕未生效：${friendly}`);
           }
+          maybeApplyInitialAutoRetouch(taskId);
           return;
         }
         if (detail.status === 'failed') {
+          maybeApplyInitialAutoRetouch(taskId);
           return;
         }
       } catch {
@@ -618,6 +625,88 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           { once: true }
         );
       });
+    }
+  };
+
+  const isUntouchedDefaultRecipe = (recipe: EditRecipe): boolean =>
+    diffRecipes(createDefaultRecipe(), recipe).length === 0 &&
+    !recipe.geometry.flipV &&
+    !recipe.color.lutId &&
+    (recipe.beautyAuto?.amount ?? 0) === 0 &&
+    !isBeautyActive(recipe);
+
+  /**
+   * One-shot auto-activation of AI 一键精修 for freshly opened unedited photos:
+   * - Waits until BOTH per-photo AI preset recommendations AND portrait face detection have settled.
+   * - Cancels immediately if the user already made any edit, or if recommendations failed.
+   * - Commits ONE atomic undoable step (`1 · AI 一键精修 · <best>`) on top of `0 · 原图`,
+   *   and consumes `autoRetouchPending` so undoing back to `0 · 原图` NEVER re-triggers it.
+   */
+  const maybeApplyInitialAutoRetouch = (photoId: string) => {
+    const st = get();
+    const photo = st.activePhoto;
+    if (!photo || photo.id !== photoId || !photo.autoRetouchPending) return;
+
+    // Abort if user already edited or navigated history
+    if (
+      st.history.past.length > 0 ||
+      st.history.future.length > 0 ||
+      st.history.txBase !== null ||
+      !isUntouchedDefaultRecipe(st.history.present)
+    ) {
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photoId
+          ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+          : s
+      );
+      return;
+    }
+
+    // Abort cleanly if recommendations failed or returned empty
+    if (
+      photo.presetRecStatus === 'error' ||
+      (photo.presetRecStatus === 'ready' && (photo.aiRecommendedPresets?.length ?? 0) === 0)
+    ) {
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photoId
+          ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+          : s
+      );
+      return;
+    }
+
+    const recReady = photo.presetRecStatus === 'ready' && (photo.aiRecommendedPresets?.length ?? 0) > 0;
+    const faceSettled = photo.aiAssets.status === 'ready' || photo.aiAssets.status === 'error';
+    if (!recReady || !faceSettled) return;
+
+    // Consume the one-shot flag BEFORE committing so undo/reset will never re-trigger it
+    set((s) =>
+      s.activePhoto && s.activePhoto.id === photoId
+        ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+        : s
+    );
+
+    const bestPreset = photo.aiRecommendedPresets![0];
+    const hasFace = (photo.aiAssets.faces?.length ?? 0) > 0;
+    const stepLabel = `AI 一键精修 · ${bestPreset.name}`;
+
+    get().mutateRecipe(
+      (draft) => {
+        syncPresetSlidersToRecipe(draft, bestPreset, 100, photo.stats);
+        if (hasFace) {
+          applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+        }
+      },
+      true,
+      stepLabel
+    );
+
+    if (hasFace) {
+      get().triggerEffectFeedback(`已自动精修 · ${bestPreset.name}`);
+      get().addToast('success', `已自动应用 AI 一键精修（${bestPreset.name} + 自然美颜）· 可随时撤销`);
+    } else {
+      get().triggerEffectFeedback(`已自动精修 · ${bestPreset.name}`);
+      get().addToast('success', `已自动应用 AI 一键精修（${bestPreset.name}）· 可随时撤销`);
     }
   };
 
@@ -1181,6 +1270,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           serverTaskId: detail.id,
           serverProjectId: detail.projectId,
           serverOriginalUrl: detail.originalUrl,
+          autoRetouchPending: isUntouchedDefaultRecipe(recipe),
         };
 
         set(() => {
@@ -1425,6 +1515,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           mattingStatus: 'idle',
           deepRetouchApplied: false,
           freeTrial: true,
+          autoRetouchPending: isUntouchedDefaultRecipe(recipe),
         };
 
         set(() => {
@@ -1537,6 +1628,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         aiAssets: createDefaultAiAssets(),
         mattingStatus: 'idle',
         deepRetouchApplied: false,
+        autoRetouchPending: isUntouchedDefaultRecipe(recipe),
       };
 
       set(() => {
@@ -1599,7 +1691,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // -----------------------------------------------------------------------
 
     beginTransaction() {
-      set((s) => ({ history: historyBegin(s.history) }));
+      set((s) => ({
+        history: historyBegin(s.history),
+        ...(s.activePhoto?.autoRetouchPending
+          ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+          : {}),
+      }));
     },
 
     commitTransaction(label) {
@@ -1703,6 +1800,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         const nextHistory = historySetPresent(s.history, next, record, undefined, resolvedLabel);
         return {
           history: nextHistory,
+          ...(s.activePhoto?.autoRetouchPending
+            ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+            : {}),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
@@ -1843,6 +1943,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
               }
             : s
         );
+        maybeApplyInitialAutoRetouch(photo.id);
       } catch (err) {
         if (isAbortError(err)) return;
         set((s) =>
@@ -1850,6 +1951,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             ? { activePhoto: { ...s.activePhoto, presetRecStatus: 'error' } }
             : s
         );
+        maybeApplyInitialAutoRetouch(photo.id);
       }
     },
 
@@ -2044,7 +2146,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async runAutoRetouch(opts = {}) {
       const photo = get().activePhoto;
       if (!photo) return;
-      set({ aiTaskLoading: 'autoRetouch' });
+      set((s) => ({
+        aiTaskLoading: 'autoRetouch',
+        ...(s.activePhoto && s.activePhoto.id === photo.id && s.activePhoto.autoRetouchPending
+          ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
+          : {}),
+      }));
       try {
         // Ensure portrait analysis is running in parallel if it hasn't started yet
         if (photo.aiAssets.status === 'idle') {
@@ -2653,6 +2760,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           const friendly = reasonMap[res.deepRetouch.reason] ?? res.deepRetouch.reason;
           get().addToast('warning', `深度祛瑕未生效：${friendly}`);
         }
+        maybeApplyInitialAutoRetouch(photo.id);
       } catch (err) {
         if (isAbortError(err)) return;
         const msg = err instanceof Error ? err.message : '人像分析失败';
@@ -2671,6 +2779,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
               }
             : s
         );
+        maybeApplyInitialAutoRetouch(photo.id);
       }
     },
 

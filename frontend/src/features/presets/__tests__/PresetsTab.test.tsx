@@ -158,4 +158,55 @@ describe('PresetsTab & AdjustTab consolidated UX layout', () => {
     expect(container.querySelector('[data-testid="auto-color-btn"]')).toBeNull();
     expect(container.innerHTML).not.toContain('AI 一键调色');
   });
+
+  it('shows 自动精修中… while pending and switches between 已一键精修 and AI 一键精修 dynamically', () => {
+    useEditorStore.setState((s) => ({
+      activePhoto: s.activePhoto
+        ? { ...s.activePhoto, autoRetouchPending: true, presetRecStatus: 'loading', aiRecommendedPresets: [] }
+        : null,
+    }));
+
+    act(() => {
+      root.render(React.createElement(PresetsTab));
+    });
+    expect(container.querySelector('[data-testid="preset-ai-tone-btn"]')?.textContent).toContain('自动精修中…');
+    expect(container.querySelector('[data-testid="preset-status-line"]')?.textContent).toContain(
+      '正在自动分析画面与人像'
+    );
+
+    // Once #1 best preset is active at 100% (no face), CTA shows 已一键精修
+    const recipe = createDefaultRecipe();
+    recipe.preset = { id: 'ai-rec-s0', name: 'AI 清透', intensity: 100, scope: 'all' };
+    act(() => {
+      useEditorStore.setState((s) => ({
+        history: createHistory(recipe, 'AI 一键精修 · AI 清透'),
+        activePhoto: s.activePhoto
+          ? {
+              ...s.activePhoto,
+              autoRetouchPending: false,
+              presetRecStatus: 'ready',
+              aiRecommendedPresets: [
+                makeAiPreset('ai-rec-s0', 'AI 清透', '最佳'),
+                makeAiPreset('ai-rec-s1', 'AI 富士负片', 'AI'),
+              ],
+            }
+          : null,
+      }));
+      root.render(React.createElement(PresetsTab));
+    });
+    const appliedBtn = container.querySelector('[data-testid="preset-ai-tone-btn"]');
+    expect(appliedBtn?.getAttribute('data-applied')).toBe('true');
+    expect(appliedBtn?.textContent).toContain('已一键精修');
+
+    // Switching to another preset flips the CTA back to prominent AI 一键精修
+    const recipeS1 = createDefaultRecipe();
+    recipeS1.preset = { id: 'ai-rec-s1', name: 'AI 富士负片', intensity: 100, scope: 'all' };
+    act(() => {
+      useEditorStore.setState({ history: createHistory(recipeS1, 'AI 推荐 · AI 富士负片') });
+      root.render(React.createElement(PresetsTab));
+    });
+    const unappliedBtn = container.querySelector('[data-testid="preset-ai-tone-btn"]');
+    expect(unappliedBtn?.getAttribute('data-applied')).toBe('false');
+    expect(unappliedBtn?.textContent).toContain('AI 一键精修');
+  });
 });

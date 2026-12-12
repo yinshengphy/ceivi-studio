@@ -587,10 +587,15 @@ def _run_portrait_analysis_pipeline(
     if pro_model_manager.is_active("retouchnet_pro"):
         from app.algorithms.retouchnet_pro import run_retouchnet_pro
 
+        retouch_eng = pro_model_manager.active_variant_engine_name("retouchnet_pro")
         retouch_label = (
-            "Ceivi-RetouchNet-Pro-Max 768px 商业级精修…"
-            if pro_model_manager.active_variant_engine_name("retouchnet_pro") == "retouchnet_promax"
-            else "Ceivi-RetouchNet-Pro 神经皮肤精修…"
+            "Ceivi-RetouchNet-Commercial 768px 商业级精修…"
+            if retouch_eng == "retouchnet_commercial"
+            else (
+                "Ceivi-RetouchNet-Pro-Max 768px 商业级精修…"
+                if retouch_eng == "retouchnet_promax"
+                else "Ceivi-RetouchNet-Pro 神经皮肤精修…"
+            )
         )
         _step("abpn_skin", retouch_label, 72)
         rn_res = run_retouchnet_pro(
@@ -1116,13 +1121,18 @@ def auto_color_endpoint(
             if effective_style is not None
             else None
         )
+        lut_zones = (
+            pro_model_manager.colornet_lut_zones(style=effective_style)
+            if effective_style is not None
+            else 0
+        )
         use_pm_mask = (
             effective_style is not None
             and DEVICE_INFO.device == "cuda"
             and pro_model_manager.is_active("parsematte_pro")
         )
         hash_prefix = (
-            f"autocolor_v5_{color_engine_tag or 'colornet_pro'}_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode(
+            f"autocolor_v6_{color_engine_tag or 'colornet_pro'}_z{lut_zones}_s{effective_style}_{'m1' if use_pm_mask else 'm0'}:".encode(
                 "utf-8"
             )
             if effective_style is not None
@@ -1142,17 +1152,27 @@ def auto_color_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
             person_mask: Optional[np.ndarray] = None
+            zones_mask: Optional[np.ndarray] = None
             if use_pm_mask:
                 try:
-                    from app.algorithms.parsematte_pro import run_parsematte_alpha
-
                     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
-                    person_mask = run_parsematte_alpha(work_rgb)
-                except Exception as exc:
-                    logger.warning("Parse-Pro-Max person mask for auto-color skipped: %s", exc)
-                    person_mask = None
+                    if lut_zones == 3:
+                        from app.algorithms.parsematte_pro import run_parsematte_zones
 
-            params = compute_best_auto_color(rgb_orig, person_mask=person_mask, style=effective_style)
+                        zones_mask = run_parsematte_zones(work_rgb)
+                        person_mask = np.clip(1.0 - zones_mask[2], 0.0, 1.0).astype(np.float32)
+                    else:
+                        from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+                        person_mask = run_parsematte_alpha(work_rgb)
+                except Exception as exc:
+                    logger.warning("Parse-Pro-Max mask for auto-color skipped: %s", exc)
+                    person_mask = None
+                    zones_mask = None
+
+            params = compute_best_auto_color(
+                rgb_orig, person_mask=person_mask, zones_mask=zones_mask, style=effective_style
+            )
             payload = {
                 "photoHash": photo_hash,
                 **params,
@@ -1184,13 +1204,14 @@ def recommend_presets_endpoint(
             if active_styles
             else "rule"
         ) or "rule"
+        lut_zones = pro_model_manager.colornet_lut_zones() if active_styles else 0
         use_pm_mask = (
             bool(active_styles)
             and DEVICE_INFO.device == "cuda"
             and pro_model_manager.is_active("parsematte_pro")
         )
         style_sig = ",".join(str(s) for s in active_styles) if active_styles else "rule"
-        hash_prefix = f"rec_presets_v2_{color_engine_tag}_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode(
+        hash_prefix = f"rec_presets_v3_{color_engine_tag}_z{lut_zones}_{style_sig}_{'m1' if use_pm_mask else 'm0'}:".encode(
             "utf-8"
         )
         photo_hash = sha256_bytes(hash_prefix, raw_bytes)
@@ -1207,17 +1228,27 @@ def recommend_presets_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
             person_mask: Optional[np.ndarray] = None
+            zones_mask: Optional[np.ndarray] = None
             if use_pm_mask:
                 try:
-                    from app.algorithms.parsematte_pro import run_parsematte_alpha
-
                     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
-                    person_mask = run_parsematte_alpha(work_rgb)
+                    if lut_zones == 3:
+                        from app.algorithms.parsematte_pro import run_parsematte_zones
+
+                        zones_mask = run_parsematte_zones(work_rgb)
+                        person_mask = np.clip(1.0 - zones_mask[2], 0.0, 1.0).astype(np.float32)
+                    else:
+                        from app.algorithms.parsematte_pro import run_parsematte_alpha
+
+                        person_mask = run_parsematte_alpha(work_rgb)
                 except Exception as exc:
                     logger.warning("Parse-Pro-Max mask for recommend-presets skipped: %s", exc)
                     person_mask = None
+                    zones_mask = None
 
-            rec = compute_preset_recommendations(rgb_orig, person_mask=person_mask)
+            rec = compute_preset_recommendations(
+                rgb_orig, person_mask=person_mask, zones_mask=zones_mask
+            )
             payload = {
                 "photoHash": photo_hash,
                 **rec,

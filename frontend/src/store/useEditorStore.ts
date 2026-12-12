@@ -333,6 +333,7 @@ function mapRecommendedCustomPreset(item: RecommendedCustomPresetPayload): Prese
     previewGradient: item.previewGradient,
     aiLutDataUrl: item.aiLutDataUrl ?? null,
     dualLut: Boolean(item.dualLut),
+    lutZones: item.lutZones,
     lutIntensity: item.lutIntensity ?? (item.aiLutDataUrl ? 100 : 0),
     color: item.color ?? {},
     beauty: hasBeauty ? item.beauty : undefined,

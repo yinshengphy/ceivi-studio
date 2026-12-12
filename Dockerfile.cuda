@@ -80,7 +80,7 @@ RUN (id -u ceivi >/dev/null 2>&1 || useradd --create-home --uid 10001 --shell /u
 
 FROM ${CEIVI_CUDA_RUNTIME} AS backend-runtime
 USER root
-ARG CEIVI_PRO_WEIGHTS_REF=dfe1e82
+ARG CEIVI_PRO_WEIGHTS_REF=d5368c1
 RUN set -eu; \
     rm -rf /app/backend/pro_weights; \
     install -d -o 10001 -g 10001 /app/backend/pro_weights; \
@@ -100,28 +100,34 @@ RUN set -eu; \
       done; \
       test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; return 1; }; \
     }; \
-    fetch_part "colornet_promax_multistyle_4ch.fp16.onnx" \
-      "6f6b2cfc39c1987e4f78fd2951c8b60d42d226ebe072bec2e9529f47a83b9782" \
-      "/app/backend/pro_weights/colornet_promax_multistyle_4ch.fp16.onnx" & p1=$!; \
+    fetch_part "colornet_promax_v4_multistyle_3zone.fp16.onnx.part00" \
+      "67b36186d233c113e053ad793c871937c015b980cb18f3d6b8082be62def2c9a" \
+      "/tmp/color.part00" & p1=$!; \
+    fetch_part "colornet_promax_v4_multistyle_3zone.fp16.onnx.part01" \
+      "e8bb32ca5913f0ce518dde2e3841ae180e1d75aea27721e7dc8c4525f0650c11" \
+      "/tmp/color.part01" & p2=$!; \
     fetch_part "parse_promax_small_512.fp16.onnx.part00" \
       "0bb84ce61ae9188cd8ebb42e0f5b5a089dff431d111e9df067ce978bb563846c" \
-      "/tmp/parse.part00" & p2=$!; \
+      "/tmp/parse.part00" & p3=$!; \
     fetch_part "parse_promax_small_512.fp16.onnx.part01" \
       "11038c2ec2c4ec8708fc7ccbd6ac502a1c46b146b4523de87a66953a60846f6e" \
-      "/tmp/parse.part01" & p3=$!; \
-    fetch_part "retouchnet_promax_768.fp16.onnx.part00" \
-      "d90e201bf224e13cd2989fc86c15ca2dde110e0a381bf9bbcb1310d248b47c90" \
-      "/tmp/retouch.part00" & p4=$!; \
-    fetch_part "retouchnet_promax_768.fp16.onnx.part01" \
-      "05cdaa1f97f032bf65e35ce2d60550714ed4360bb7160315052193e11ee4da51" \
-      "/tmp/retouch.part01" & p5=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
+      "/tmp/parse.part01" & p4=$!; \
+    fetch_part "retouchnet_commercial_768.fp16.onnx.part00" \
+      "8b07facb053e653b2fff09d8cad76531b7b2a962ef896853da9a14c1ae919eef" \
+      "/tmp/retouch.part00" & p5=$!; \
+    fetch_part "retouchnet_commercial_768.fp16.onnx.part01" \
+      "9b37cec2c26cf4a3e3ebba54154127c7b224ae03c246dfdd44646fea491d7881" \
+      "/tmp/retouch.part01" & p6=$!; \
+    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; wait "$p6"; \
+    cat /tmp/color.part00 /tmp/color.part01 > /app/backend/pro_weights/colornet_promax_v4_multistyle_3zone.fp16.onnx; \
+    rm -f /tmp/color.part00 /tmp/color.part01; \
+    echo "93c120f9194c76dbb43d38327ae54f2ac29e78d2e7bcd7b238d68537587f831f  /app/backend/pro_weights/colornet_promax_v4_multistyle_3zone.fp16.onnx" | sha256sum -c -; \
     cat /tmp/parse.part00 /tmp/parse.part01 > /app/backend/pro_weights/parse_promax_small_512.fp16.onnx; \
     rm -f /tmp/parse.part00 /tmp/parse.part01; \
     echo "8d2e11b83fe2b65dfdc103281b8c3d830a34ead14437158173607a58a42e7742  /app/backend/pro_weights/parse_promax_small_512.fp16.onnx" | sha256sum -c -; \
-    cat /tmp/retouch.part00 /tmp/retouch.part01 > /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx; \
+    cat /tmp/retouch.part00 /tmp/retouch.part01 > /app/backend/pro_weights/retouchnet_commercial_768.fp16.onnx; \
     rm -f /tmp/retouch.part00 /tmp/retouch.part01; \
-    echo "38c792bd2a6095793ea62a66684279b992f8a01e4a4f701dc980dd8047af42d9  /app/backend/pro_weights/retouchnet_promax_768.fp16.onnx" | sha256sum -c -; \
+    echo "d3ff85338d88694b632c03e1e5c1925c32b92f1e1725b1f199c81e935666ae88  /app/backend/pro_weights/retouchnet_commercial_768.fp16.onnx" | sha256sum -c -; \
     chown 10001:10001 /app/backend/pro_weights/*.onnx; \
     chmod 644 /app/backend/pro_weights/*.onnx
 RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations

@@ -14,6 +14,7 @@ import {
   buildCurveLut256,
   composeDualLutStripsRgba,
   composeLutStripsRgba,
+  composeTriLutStripsRgba,
   computeLut3DSampleCoords,
   createIdentityLutStripRgba,
   evaluateMonotoneCubicSpline,
@@ -298,6 +299,50 @@ describe('3D LUT Strip (1089x33) Coordinate Mapping & Trilinear Sampling', () =>
     expect(bgB).toBeCloseTo(0.6, 2);
     expect(fgG).toBeCloseTo(0.4, 2);
     expect(bgG).toBeCloseTo(0.4, 2);
+  });
+
+  it('composes 1089x99 3-zone [skin, cloth, bg] AI LUT strips independently without cross-band bleed', () => {
+    const bandBytes = LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 4;
+    const triAi = new Uint8Array(bandBytes * 3);
+    const identityStyle = createIdentityLutStripRgba();
+
+    for (let g = 0; g < 33; g++) {
+      for (let b = 0; b < 33; b++) {
+        for (let r = 0; r < 33; r++) {
+          const { x, y } = lut3DIndexToPixel(r, g, b);
+          const idx = (y * LUT_STRIP_WIDTH + x) * 4;
+          const rn = r / 32;
+          const gn = g / 32;
+          const bn = b / 32;
+          // Skin band (rows 0..32): +0.20 R
+          triAi[idx] = Math.round(Math.min(1, rn + 0.2) * 255);
+          triAi[idx + 1] = Math.round(gn * 255);
+          triAi[idx + 2] = Math.round(bn * 255);
+          triAi[idx + 3] = 255;
+          // Cloth band (rows 33..65): +0.20 G
+          const clothIdx = bandBytes + idx;
+          triAi[clothIdx] = Math.round(rn * 255);
+          triAi[clothIdx + 1] = Math.round(Math.min(1, gn + 0.2) * 255);
+          triAi[clothIdx + 2] = Math.round(bn * 255);
+          triAi[clothIdx + 3] = 255;
+          // BG band (rows 66..98): +0.20 B
+          const bgIdx = bandBytes * 2 + idx;
+          triAi[bgIdx] = Math.round(rn * 255);
+          triAi[bgIdx + 1] = Math.round(gn * 255);
+          triAi[bgIdx + 2] = Math.round(Math.min(1, bn + 0.2) * 255);
+          triAi[bgIdx + 3] = 255;
+        }
+      }
+    }
+
+    const composedTri = composeTriLutStripsRgba(triAi, 1.0, identityStyle, 0.0);
+    expect(composedTri.length).toBe(bandBytes * 3);
+    const [sR, sG, sB] = sampleLutStripTrilinear(composedTri.subarray(0, bandBytes), 0.4, 0.4, 0.4);
+    const [cR, cG, cB] = sampleLutStripTrilinear(composedTri.subarray(bandBytes, bandBytes * 2), 0.4, 0.4, 0.4);
+    const [bR, bG, bB] = sampleLutStripTrilinear(composedTri.subarray(bandBytes * 2), 0.4, 0.4, 0.4);
+    expect([sR, sG, sB]).toEqual([expect.closeTo(0.6, 2), expect.closeTo(0.4, 2), expect.closeTo(0.4, 2)]);
+    expect([cR, cG, cB]).toEqual([expect.closeTo(0.4, 2), expect.closeTo(0.6, 2), expect.closeTo(0.4, 2)]);
+    expect([bR, bG, bB]).toEqual([expect.closeTo(0.4, 2), expect.closeTo(0.4, 2), expect.closeTo(0.6, 2)]);
   });
 });
 

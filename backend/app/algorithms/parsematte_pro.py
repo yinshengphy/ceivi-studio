@@ -346,3 +346,18 @@ def run_parsematte_alpha(rgb: np.ndarray, session: Optional[Any] = None) -> np.n
     """Run Stage 3 v2 ParseMatte-Pro for /api/matting -> float32 [0, 1] hair-strand alpha matte."""
     out = run_parsematte_full(rgb, session=session)
     return np.clip(out["alpha"], 0.0, 1.0).astype(np.float32)
+
+
+def run_parsematte_zones(rgb: np.ndarray, session: Optional[Any] = None) -> np.ndarray:
+    """Run Parse-Pro-Max and pack a normalized 3-zone mask `(3, H, W)` `[skin, cloth, bg]` for ColorNet v4."""
+    out = run_parsematte_full(rgb, session=session)
+    bg = np.clip(out["bg"], 0.0, 1.0).astype(np.float32)
+    skin = np.clip(
+        out.get("faceSkinRaw", out["faceSkin"]) + out["bodySkin"] + out["neck"],
+        0.0,
+        1.0,
+    ).astype(np.float32)
+    cloth = np.clip(1.0 - bg - skin, 0.0, 1.0).astype(np.float32)
+    total = np.maximum(skin + cloth + bg, 1e-6)
+    return np.stack([skin / total, cloth / total, bg / total], axis=0).astype(np.float32)
+

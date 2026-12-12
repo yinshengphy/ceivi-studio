@@ -42,21 +42,34 @@ logger = logging.getLogger("ceivi.pro_models")
 _TRUTHY = ("1", "true", "yes", "on")
 _FALSY = ("0", "false", "no", "off")
 
-# Pinned SHA-256 checksums for verified Pro-Max (P1/P2/P3) & legacy Stage 1b / 2 v2 / 3 v2 FP16 ONNX exports.
+# Pinned SHA-256 checksums for verified Commercial v4/v3, Pro-Max (P1/P2/P3) & legacy Stage 1b/2/3 FP16 ONNX exports.
 PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "colornet_pro": {
         "env_flag": "PRO_COLOR",
-        "license": "Non-Commercial Research (PPR10K + Commercial Translucent)",
+        "license": "Non-Commercial Research (Commercial v4 Editorial + Film + PPR10K)",
         "engine": "onnxruntime",
         "fixed_shape": True,
-        "estimated_vram_mb": 200,
-        "default_filename": "colornet_promax_multistyle_4ch.fp16.onnx",
+        "estimated_vram_mb": 220,
+        "default_filename": "colornet_promax_v4_multistyle_3zone.fp16.onnx",
         "variants": {
+            "colornet_promax_v4_multistyle_3zone.fp16.onnx": {
+                "sha256": "93c120f9194c76dbb43d38327ae54f2ac29e78d2e7bcd7b238d68537587f831f",
+                "multistyle": True,
+                "styles": (0, 1, 2, 3, 4),
+                "lut_zones": 3,
+                "dual_lut": False,
+                "tri_lut": True,
+                "channels": 6,
+                "estimated_vram_mb": 220,
+                "engine_name": "colornet_promax_v4",
+            },
             "colornet_promax_multistyle_4ch.fp16.onnx": {
                 "sha256": "6f6b2cfc39c1987e4f78fd2951c8b60d42d226ebe072bec2e9529f47a83b9782",
                 "multistyle": True,
                 "styles": (3, 4, 0),
+                "lut_zones": 2,
                 "dual_lut": True,
+                "tri_lut": False,
                 "channels": 4,
                 "estimated_vram_mb": 200,
                 "engine_name": "colornet_promax",
@@ -64,6 +77,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_4ch.fp16.onnx": {
                 "sha256": "d09a7dd056964fb91ec5e9b1b5a2f549c2085739b98b2e8560860c893b5dd732",
                 "style": 0,
+                "lut_zones": 1,
                 "channels": 4,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -71,6 +85,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s0_4ch.fp16.onnx": {
                 "sha256": "d09a7dd056964fb91ec5e9b1b5a2f549c2085739b98b2e8560860c893b5dd732",
                 "style": 0,
+                "lut_zones": 1,
                 "channels": 4,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -78,6 +93,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_3ch.fp16.onnx": {
                 "sha256": "22404758bb9062ce0e141bfb249b085caeba0040a795fe136cd9a2aa935697ad",
                 "style": 0,
+                "lut_zones": 1,
                 "channels": 3,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -85,6 +101,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s0_3ch.fp16.onnx": {
                 "sha256": "22404758bb9062ce0e141bfb249b085caeba0040a795fe136cd9a2aa935697ad",
                 "style": 0,
+                "lut_zones": 1,
                 "channels": 3,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -92,6 +109,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s1_4ch.fp16.onnx": {
                 "sha256": "1741bb370db5fc492d06ab0e2efcf2fbf1fb4ddc8e9296c633e934cfae41c8e3",
                 "style": 1,
+                "lut_zones": 1,
                 "channels": 4,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -99,6 +117,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s1_3ch.fp16.onnx": {
                 "sha256": "746bf2e9cab6b07371e5265b0ca268a68a608cc21391973f161905379e6424b8",
                 "style": 1,
+                "lut_zones": 1,
                 "channels": 3,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -106,6 +125,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s2_4ch.fp16.onnx": {
                 "sha256": "ab29b93ff2106af38ffc8b9341677bf7753187ae808dc5f5c8bb46d1b311732b",
                 "style": 2,
+                "lut_zones": 1,
                 "channels": 4,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
@@ -113,12 +133,13 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
             "colornet_pro_lut_s2_3ch.fp16.onnx": {
                 "sha256": "f0732be3a3b079072afb43862503400c834fc08187608961057646eef58d945e",
                 "style": 2,
+                "lut_zones": 1,
                 "channels": 3,
                 "estimated_vram_mb": 70,
                 "engine_name": "colornet_pro",
             },
         },
-        "description": "Ceivi-ColorNet-Pro-Max (ConvNeXt-Tiny 256px, single-pass multi-style [3,4,0], 10 sliders + dual FG/BG 33^3 3D LUT, FP16)",
+        "description": "Ceivi-ColorNet-Pro-Max v4 (ConvNeXt 256px, single-pass 5-style [0..4], 10 sliders + 3-zone [skin/cloth/bg] 33^3 3D LUT, FP16)",
     },
     "parsematte_pro": {
         "env_flag": "PRO_PARSEMATTE",
@@ -147,49 +168,69 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "retouchnet_pro": {
         "env_flag": "PRO_RETOUCH",
-        "license": "Non-Commercial Research (FFHQR / Real Commercial Retouch)",
+        "license": "Non-Commercial Research (BeautyGRPO-Distilled Commercial Retouch + FFHQR)",
         "engine": "onnxruntime",
         "fixed_shape": True,
         "estimated_vram_mb": 1200,
-        "default_filename": "retouchnet_promax_768.fp16.onnx",
+        "default_filename": "retouchnet_commercial_768.fp16.onnx",
         "variants": {
+            "retouchnet_commercial_768.fp16.onnx": {
+                "sha256": "d3ff85338d88694b632c03e1e5c1925c32b92f1e1725b1f199c81e935666ae88",
+                "input_size": 768,
+                "output_mode": "clean_delta",
+                "estimated_vram_mb": 1200,
+                "engine_name": "retouchnet_commercial",
+            },
             "retouchnet_promax_768.fp16.onnx": {
                 "sha256": "38c792bd2a6095793ea62a66684279b992f8a01e4a4f701dc980dd8047af42d9",
                 "input_size": 768,
+                "output_mode": "4head",
                 "estimated_vram_mb": 1200,
                 "engine_name": "retouchnet_promax",
             },
             "retouchnet_pro_512.fp16.onnx": {
                 "sha256": "926bf39b5e6907fcf17794a1c33ade9fd3893d841a70fac81caa182a9196953c",
                 "input_size": 512,
+                "output_mode": "4head",
                 "estimated_vram_mb": 520,
                 "engine_name": "retouchnet_pro",
             },
         },
-        "description": "Ceivi-RetouchNet-Pro-Max (NAFNet-48 768px, 4-head serial neutral-gray/blemish/wrinkle/imperfection, 100% pore retention, FP16)",
+        "description": "Ceivi-RetouchNet-Commercial (768px BeautyGRPO-distilled clean/delta retouch, 100% pore retention, FP16)",
     },
 }
 
-_COLORNET_MULTISTYLE_FILENAME = "colornet_promax_multistyle_4ch.fp16.onnx"
+_COLORNET_V4_FILENAME = "colornet_promax_v4_multistyle_3zone.fp16.onnx"
+_COLORNET_V2_MULTISTYLE_FILENAME = "colornet_promax_multistyle_4ch.fp16.onnx"
+_COLORNET_MULTISTYLE_FILENAMES = (_COLORNET_V4_FILENAME, _COLORNET_V2_MULTISTYLE_FILENAME)
 _COLORNET_VALID_STYLES = (0, 1, 2, 3, 4)
 
 _COLORNET_STYLE_CANDIDATES: Dict[int, Tuple[str, ...]] = {
-    3: (_COLORNET_MULTISTYLE_FILENAME,),
-    4: (_COLORNET_MULTISTYLE_FILENAME,),
     0: (
-        _COLORNET_MULTISTYLE_FILENAME,
+        _COLORNET_V4_FILENAME,
+        _COLORNET_V2_MULTISTYLE_FILENAME,
         "colornet_pro_lut_4ch.fp16.onnx",
         "colornet_pro_lut_s0_4ch.fp16.onnx",
         "colornet_pro_lut_3ch.fp16.onnx",
         "colornet_pro_lut_s0_3ch.fp16.onnx",
     ),
     1: (
+        _COLORNET_V4_FILENAME,
         "colornet_pro_lut_s1_4ch.fp16.onnx",
         "colornet_pro_lut_s1_3ch.fp16.onnx",
     ),
     2: (
+        _COLORNET_V4_FILENAME,
         "colornet_pro_lut_s2_4ch.fp16.onnx",
         "colornet_pro_lut_s2_3ch.fp16.onnx",
+    ),
+    3: (
+        _COLORNET_V4_FILENAME,
+        _COLORNET_V2_MULTISTYLE_FILENAME,
+    ),
+    4: (
+        _COLORNET_V4_FILENAME,
+        _COLORNET_V2_MULTISTYLE_FILENAME,
     ),
 }
 
@@ -224,7 +265,8 @@ def default_color_style() -> int:
         except ValueError:
             pass
     if "pro_model_manager" in globals() and pro_model_manager.is_colornet_multistyle_active():
-        return 3
+        order = pro_model_manager.colornet_multistyle_order()
+        return int(order[0]) if order else 0
     return 0
 
 
@@ -278,23 +320,43 @@ class ProModelManager:
         meta = spec["variants"].get(path.name)
         return dict(meta) if isinstance(meta, dict) else {}
 
-    def is_colornet_multistyle_active(self) -> bool:
-        """Return True if the unified single-backbone multi-style ColorNet-Pro-Max weight is active."""
+    def active_colornet_multistyle_path(self) -> Optional[Path]:
+        """Return the highest-priority verified unified multi-style ColorNet weight path, if any."""
         mode = self._flag_mode("colornet_pro")
         if mode == "off":
-            return False
-        for wdir in pro_weights_search_dirs():
-            cand = wdir / _COLORNET_MULTISTYLE_FILENAME
-            if cand.exists() and cand.stat().st_size > 10_000:
-                if self.verify_weight("colornet_pro", cand):
-                    return True
-                return False
-        return False
+            return None
+        for fname in _COLORNET_MULTISTYLE_FILENAMES:
+            for wdir in pro_weights_search_dirs():
+                cand = wdir / fname
+                if cand.exists() and cand.stat().st_size > 10_000:
+                    if self.verify_weight("colornet_pro", cand):
+                        return cand
+        return None
+
+    def is_colornet_multistyle_active(self) -> bool:
+        """Return True if a unified single-backbone multi-style ColorNet-Pro-Max weight is active."""
+        return self.active_colornet_multistyle_path() is not None
 
     def colornet_multistyle_order(self) -> Tuple[int, ...]:
-        meta = PRO_MODEL_SPECS["colornet_pro"]["variants"].get(_COLORNET_MULTISTYLE_FILENAME, {})
-        styles = meta.get("styles", (3, 4, 0))
+        path = self.active_colornet_multistyle_path()
+        if path is not None:
+            meta = self.variant_meta("colornet_pro", path)
+            styles = meta.get("styles")
+            if styles:
+                return tuple(int(s) for s in styles)
+        meta = PRO_MODEL_SPECS["colornet_pro"]["variants"].get(_COLORNET_V4_FILENAME, {})
+        styles = meta.get("styles", (0, 1, 2, 3, 4))
         return tuple(int(s) for s in styles)
+
+    def colornet_lut_zones(self, style: Optional[int] = None) -> int:
+        """Return 3 (v4 skin/cloth/bg), 2 (v2 FG/BG), or 1 (Stage 1b global) for the active ColorNet weight."""
+        path = self.resolve_weight_path("colornet_pro", style=style)
+        if path is None:
+            return 1
+        meta = self.variant_meta("colornet_pro", path)
+        if "lut_zones" in meta:
+            return int(meta["lut_zones"])
+        return 2 if meta.get("dual_lut") else 1
 
     def _session_key(self, name: str, style: Optional[int] = None) -> str:
         if name == "colornet_pro":
@@ -620,12 +682,14 @@ class ProModelManager:
                 entry["availableStyles"] = self.available_color_styles()
                 entry["multistyle"] = bool(meta.get("multistyle", False))
                 entry["dualLut"] = bool(meta.get("dual_lut", False))
+                entry["lutZones"] = int(meta.get("lut_zones", 2 if meta.get("dual_lut") else 1))
             elif name == "parsematte_pro":
                 entry["mattingActive"] = self.is_matting_active()
                 entry["hasAlpha"] = bool(meta.get("has_alpha", True)) if present else False
                 entry["nativeGlasses2ch"] = bool(meta.get("native_glasses_2ch", False))
             elif name == "retouchnet_pro":
                 entry["inputSize"] = int(meta.get("input_size", 512))
+                entry["outputMode"] = str(meta.get("output_mode", "4head"))
             report[name] = entry
         return report
 

@@ -17,6 +17,7 @@ import {
   buildCurveLut256,
   composeDualLutStripsRgba,
   composeLutStripsRgba,
+  composeTriLutStripsRgba,
   createIdentityLutStripRgba,
   isIdentityCurve,
 } from './curveMath';
@@ -1486,17 +1487,29 @@ export class CeiviEngine {
     let boundStyleLutTex: WebGLTexture = this.identityLutTex;
     let hasStyleLut = false;
     let boundStyleLutIntensity = 0;
-    let boundStyleLutDual = false;
-    const aiIsDual = Boolean(aiLutTex && aiLutTex.height === LUT_STRIP_HEIGHT * 2);
+    // 0 = single 1089x33, 1 = dual FG/BG 1089x66, 2 = 3-zone [skin, cloth, bg] 1089x99
+    let boundStyleLutMode = 0;
+    const lutModeForHeight = (h: number): number =>
+      h === LUT_STRIP_HEIGHT * 3 ? 2 : h === LUT_STRIP_HEIGHT * 2 ? 1 : 0;
+    const aiLutMode = aiLutTex ? lutModeForHeight(aiLutTex.height) : 0;
 
     if (styleLutTex && styleAlpha > 1e-4 && aiLutTex && aiAlpha > 1e-4) {
       const aiRgba = aiLutUrl ? this.lutStripRgbaCache.get(aiLutUrl) : undefined;
       const styleRgba = resolvedStyleLutUrl ? this.lutStripRgbaCache.get(resolvedStyleLutUrl) : undefined;
       if (aiRgba && styleRgba && this.composedLutTex) {
-        const dualReady = aiIsDual && aiRgba.length === LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 2 * 4;
-        const compSig = `${aiLutUrl}|${dualReady ? 2 : 1}|${Math.round(aiAlpha * 1000)}|${resolvedStyleLutUrl}|${Math.round(styleAlpha * 1000)}`;
+        const triReady =
+          aiLutMode === 2 && aiRgba.length === LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 3 * 4;
+        const dualReady =
+          !triReady &&
+          aiLutMode === 1 &&
+          aiRgba.length === LUT_STRIP_WIDTH * LUT_STRIP_HEIGHT * 2 * 4;
+        const zoneTag = triReady ? 3 : dualReady ? 2 : 1;
+        const compSig = `${aiLutUrl}|${zoneTag}|${Math.round(aiAlpha * 1000)}|${resolvedStyleLutUrl}|${Math.round(styleAlpha * 1000)}`;
         if (compSig !== this.composedLutSig) {
-          if (dualReady) {
+          if (triReady) {
+            const composed = composeTriLutStripsRgba(aiRgba, aiAlpha, styleRgba, styleAlpha);
+            this.uploadRgbaBytes(this.composedLutTex, LUT_STRIP_WIDTH, LUT_STRIP_HEIGHT * 3, composed);
+          } else if (dualReady) {
             const composed = composeDualLutStripsRgba(aiRgba, aiAlpha, styleRgba, styleAlpha);
             this.uploadRgbaBytes(this.composedLutTex, LUT_STRIP_WIDTH, LUT_STRIP_HEIGHT * 2, composed);
           } else {
@@ -1508,22 +1521,23 @@ export class CeiviEngine {
         boundStyleLutTex = this.composedLutTex;
         hasStyleLut = true;
         boundStyleLutIntensity = 1.0;
-        boundStyleLutDual = dualReady;
+        boundStyleLutMode = triReady ? 2 : dualReady ? 1 : 0;
       } else {
         boundStyleLutTex = styleLutTex.tex;
         hasStyleLut = true;
         boundStyleLutIntensity = styleAlpha;
+        boundStyleLutMode = lutModeForHeight(styleLutTex.height);
       }
     } else if (styleLutTex && styleAlpha > 1e-4) {
       boundStyleLutTex = styleLutTex.tex;
       hasStyleLut = true;
       boundStyleLutIntensity = styleAlpha;
-      boundStyleLutDual = styleLutTex.height === LUT_STRIP_HEIGHT * 2;
+      boundStyleLutMode = lutModeForHeight(styleLutTex.height);
     } else if (aiLutTex && aiAlpha > 1e-4) {
       boundStyleLutTex = aiLutTex.tex;
       hasStyleLut = true;
       boundStyleLutIntensity = aiAlpha;
-      boundStyleLutDual = aiIsDual;
+      boundStyleLutMode = aiLutMode;
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo4.fbo);
@@ -1598,10 +1612,10 @@ export class CeiviEngine {
       this.set1f(p4, 'uCgBalance', cg.balance / 100);
     }
 
-    // Dual 3D LUTs (uStyleLutTex binds style LUT, AI LUT, or Option A composed L_style o L_ai)
+    // Multi-Zone 3D LUTs (uStyleLutTex binds style LUT, AI LUT, or Option A composed L_style o L_ai)
     this.set1f(p4, 'uHasStyleLut', hasStyleLut ? 1 : 0);
     this.set1f(p4, 'uStyleLutIntensity', boundStyleLutIntensity);
-    this.set1f(p4, 'uStyleLutDual', boundStyleLutDual ? 1 : 0);
+    this.set1f(p4, 'uStyleLutDual', boundStyleLutMode);
     this.set1f(p4, 'uHasMatchLut', matchLutTex ? 1 : 0);
     this.set1f(p4, 'uMatchLutIntensity', (c.colorMatch.intensity ?? 100) / 100);
     this.set1f(p4, 'uMatchSkinProtect', (c.colorMatch.skinProtect ?? 70) / 100);
@@ -1995,7 +2009,10 @@ export class CeiviEngine {
         }
         const w = img.naturalWidth || img.width || 1;
         const h = img.naturalHeight || img.height || 1;
-        if (w === LUT_STRIP_WIDTH && (h === LUT_STRIP_HEIGHT || h === LUT_STRIP_HEIGHT * 2)) {
+        if (
+          w === LUT_STRIP_WIDTH &&
+          (h === LUT_STRIP_HEIGHT || h === LUT_STRIP_HEIGHT * 2 || h === LUT_STRIP_HEIGHT * 3)
+        ) {
           const rgba = this.extractMaskChannel(img, w, h);
           if (rgba) {
             this.lutStripRgbaCache.set(url, new Uint8ClampedArray(rgba));

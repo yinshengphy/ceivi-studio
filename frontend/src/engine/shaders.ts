@@ -1284,11 +1284,27 @@ void main() {
   }
 
   // ------------------------------------------------------------------
-  // 7. Dual 3D LUT Sampling (Style LUT + AI Color Match w/ Skin Protect)
+  // 7. Multi-Zone 3D LUT Sampling (1-Zone 1089x33, 2-Zone FG/BG 1089x66, 3-Zone Skin/Cloth/BG 1089x99)
   // ------------------------------------------------------------------
   if (uHasStyleLut > 0.5 && uStyleLutIntensity > 0.002) {
     vec3 lutCol;
-    if (uStyleLutDual > 0.5) {
+    if (uStyleLutDual > 1.5) {
+      vec3 skinLutCol  = sampleLut3DBand(uStyleLutTex, col, 0.0, 99.0);
+      vec3 clothLutCol = sampleLut3DBand(uStyleLutTex, col, 33.0, 99.0);
+      vec3 bgLutCol    = sampleLut3DBand(uStyleLutTex, col, 66.0, 99.0);
+      if (uHasMasks > 0.5) {
+        float personW = clamp(maskA.r, 0.0, 1.0);
+        // Include eyes/lips with skin zone so facial features never show a seam against cloth LUT
+        float rawSkin = clamp(max(max(maskA.g, maskA.b), max(maskB.b, maskB.a)), 0.0, 1.0);
+        float wSkin   = rawSkin;
+        float wCloth  = clamp(personW - rawSkin, 0.0, 1.0);
+        float wBg     = clamp(1.0 - max(personW, rawSkin), 0.0, 1.0);
+        float wSum    = max(wSkin + wCloth + wBg, 1e-4);
+        lutCol = (skinLutCol * wSkin + clothLutCol * wCloth + bgLutCol * wBg) / wSum;
+      } else {
+        lutCol = mix(mix(bgLutCol, clothLutCol, 0.45), skinLutCol, skinFb);
+      }
+    } else if (uStyleLutDual > 0.5) {
       vec3 fgLutCol = sampleLut3DBand(uStyleLutTex, col, 0.0, 66.0);
       vec3 bgLutCol = sampleLut3DBand(uStyleLutTex, col, 33.0, 66.0);
       float personW = uHasMasks > 0.5 ? clamp(maskA.r, 0.0, 1.0) : 1.0;

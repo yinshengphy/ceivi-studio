@@ -414,3 +414,28 @@ export function composeDualLutStripsRgba(
   out.set(outBg, bandBytes);
   return out;
 }
+
+/**
+ * Compose a 3-zone `[skin, cloth, bg]` `1089x99` AI 3D LUT strip (ColorNet-Pro-Max v4:
+ * rows 0..32 = skin, 33..65 = cloth/fg, 66..98 = bg) with a `1089x33` style LUT.
+ */
+export function composeTriLutStripsRgba(
+  aiTriRgba: Uint8Array | Uint8ClampedArray,
+  aiAlpha: number,
+  styleRgba: Uint8Array | Uint8ClampedArray,
+  styleAlpha: number,
+  size: number = LUT_3D_SIZE
+): Uint8Array {
+  const bandBytes = size * size * size * 4;
+  const skinBand = aiTriRgba.subarray(0, bandBytes);
+  const clothBand = aiTriRgba.subarray(bandBytes, bandBytes * 2);
+  const bgBand = aiTriRgba.subarray(bandBytes * 2, bandBytes * 3);
+  const outSkin = composeLutStripsRgba(skinBand, aiAlpha, styleRgba, styleAlpha, size);
+  const outCloth = composeLutStripsRgba(clothBand, aiAlpha, styleRgba, styleAlpha, size);
+  const outBg = composeLutStripsRgba(bgBand, aiAlpha, styleRgba, styleAlpha, size);
+  const out = new Uint8Array(bandBytes * 3);
+  out.set(outSkin, 0);
+  out.set(outCloth, bandBytes);
+  out.set(outBg, bandBytes * 2);
+  return out;
+}

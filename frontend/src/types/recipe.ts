@@ -466,10 +466,12 @@ export interface PresetItem {
   previewGradient: string;
   /** Shipped 33³ LUT strip id (see `presets/luts.ts`). */
   lutStyleId?: string;
-  /** Dynamic per-image neural 3D LUT PNG Data URL (1089x33 single or 1089x66 FG/BG dual LUT). */
+  /** Dynamic per-image neural 3D LUT PNG Data URL (1089x33 single, 1089x66 dual FG/BG, or 1089x99 3-zone skin/cloth/bg). */
   aiLutDataUrl?: string | null;
-  /** True when `aiLutDataUrl` is a 1089x66 dual FG/BG LUT strip (ColorNet-Pro-Max). */
+  /** True when `aiLutDataUrl` is a 1089x66 dual FG/BG LUT strip (ColorNet-Pro-Max v2). */
   dualLut?: boolean;
+  /** Number of semantic LUT zones encoded in `aiLutDataUrl` (1, 2, or 3). */
+  lutZones?: number;
   /** LUT strength (0 ~ 100) at preset intensity 100. */
   lutIntensity?: number;
   /** Relative color offsets (scaled by intensity and synced to 调整 tab sliders). */
@@ -622,6 +624,7 @@ export interface AutoColorResponse {
   sceneLabel?: string;
   aiLutDataUrl?: string | null;
   dualLut?: boolean;
+  lutZones?: number;
   engine?: string;
   style?: number;
   timingMs: number;
@@ -636,6 +639,7 @@ export interface RecommendedCustomPresetPayload {
   style: number;
   engine: string;
   dualLut?: boolean;
+  lutZones?: number;
   previewGradient: string;
   color: PresetColorOffsets;
   aiLutDataUrl?: string | null;

@@ -757,3 +757,166 @@ def test_real_promax_onnx_end_to_end_pipeline(tmp_path, monkeypatch):
     finally:
         _reset_pro_manager()
 
+
+# ---------------------------------------------------------------------------
+# 6. Commercial v4 (ColorNet-Pro-Max v4 5-Style 3-Zone + RetouchNet-Commercial 768px)
+# ---------------------------------------------------------------------------
+
+REAL_PROMAX_V4_WEIGHTS_DIR = Path("/tmp/ceivi_promax_v4_weights")
+
+
+def test_tri_lut3d_encoding_and_parsematte_zones_contract():
+    from app.algorithms.color_ai import tri_lut3d_to_strip_png_data_url
+
+    size = 33
+    grid = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    bb, gg, rr = np.meshgrid(grid, grid, grid, indexing="ij")
+    lut_skin = np.stack([np.clip(rr + 0.12, 0, 1), gg, bb], axis=0)
+    lut_cloth = np.stack([rr, np.clip(gg + 0.12, 0, 1), bb], axis=0)
+    lut_bg = np.stack([rr, gg, np.clip(bb + 0.12, 0, 1)], axis=0)
+
+    tri_url = tri_lut3d_to_strip_png_data_url(lut_skin, lut_cloth, lut_bg)
+    assert tri_url.startswith("data:image/png;base64,")
+    decoded = np.array(Image.open(io.BytesIO(base64.b64decode(tri_url.split(",", 1)[1]))))
+    assert decoded.shape == (99, 1089, 3)
+    np.testing.assert_array_equal(decoded[:33], lut3d_to_strip_rgb(lut_skin))
+    np.testing.assert_array_equal(decoded[33:66], lut3d_to_strip_rgb(lut_cloth))
+    np.testing.assert_array_equal(decoded[66:], lut3d_to_strip_rgb(lut_bg))
+
+
+@pytest.mark.skipif(
+    not (REAL_PROMAX_V4_WEIGHTS_DIR / "colornet_promax_v4_multistyle_3zone.fp16.onnx").exists()
+    or not (REAL_PROMAX_V4_WEIGHTS_DIR / "parse_promax_small_512.fp16.onnx").exists()
+    or not (REAL_PROMAX_V4_WEIGHTS_DIR / "retouchnet_commercial_768.fp16.onnx").exists(),
+    reason="Real trained v4/commercial FP16 ONNX weights not staged in /tmp/ceivi_promax_v4_weights",
+)
+def test_real_promax_v4_and_commercial_end_to_end_pipeline(tmp_path, monkeypatch):
+    from app.algorithms.color_ai import compute_auto_color_pro
+    from app.algorithms.parsematte_pro import run_parsematte_zones
+    from core.pro_models import default_color_style
+
+    _reset_pro_manager()
+    monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(REAL_PROMAX_V4_WEIGHTS_DIR))
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "off")
+    monkeypatch.delenv("CEIVI_PRO_COLOR_STYLE", raising=False)
+    monkeypatch.setattr(cache_store, "cache_dir", tmp_path / "cache")
+    cache_store.cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_store._memory.clear()
+
+    photo_bytes = (
+        REAL_PORTRAIT_PHOTO.read_bytes() if REAL_PORTRAIT_PHOTO.exists() else _make_sample_jpeg(1024, 1280)
+    )
+
+    try:
+        # 1. Verify all 3 v4/commercial weights pass SHA-256 and activate automatically
+        assert pro_model_manager.is_colornet_multistyle_active() is True
+        assert default_color_style() == 0
+        assert pro_model_manager.available_color_styles() == [0, 1, 2, 3, 4]
+        assert pro_model_manager.colornet_lut_zones() == 3
+        assert pro_model_manager.active_variant_engine_name("colornet_pro") == "colornet_promax_v4"
+        assert pro_model_manager.active_variant_engine_name("parsematte_pro") == "parse_promax"
+        assert pro_model_manager.active_variant_engine_name("retouchnet_pro") == "retouchnet_commercial"
+        assert pro_model_manager.is_matting_active() is False
+
+        # 2. Verify Parse-Pro-Max 3-zone [skin, cloth, bg] partition of unity + ColorNet v4 with zones_mask
+        rgb_np = np.array(Image.open(io.BytesIO(photo_bytes)).convert("RGB"))
+        zones = run_parsematte_zones(rgb_np)
+        assert zones.shape == (3, rgb_np.shape[0], rgb_np.shape[1])
+        np.testing.assert_allclose(zones.sum(axis=0), 1.0, atol=1e-4)
+        res_z = compute_auto_color_pro(rgb_np, zones_mask=zones, style=0)
+        assert res_z["engine"] == "colornet_promax_v4"
+        assert res_z["lutZones"] == 3
+        assert res_z["dualLut"] is False
+        lut_z = Image.open(io.BytesIO(base64.b64decode(res_z["aiLutDataUrl"].split(",", 1)[1])))
+        assert lut_z.size == (1089, 99)
+
+        with TestClient(app) as client:
+            # 3. /api/health reports v4 + commercial engines & metadata
+            h = client.get("/api/health")
+            assert h.status_code == 200
+            hd = h.json()
+            assert hd["active_engines"]["color"] == "colornet_promax_v4"
+            assert hd["active_engines"]["parsing"] == "parse_promax"
+            assert hd["active_engines"]["retouch"] == "retouchnet_commercial"
+            assert hd["pro_models"]["colornet_pro"]["multistyle"] is True
+            assert hd["pro_models"]["colornet_pro"]["lutZones"] == 3
+            assert hd["pro_models"]["colornet_pro"]["defaultStyle"] == 0
+            assert hd["pro_models"]["colornet_pro"]["availableStyles"] == [0, 1, 2, 3, 4]
+            assert hd["pro_models"]["retouchnet_pro"]["inputSize"] == 768
+            assert hd["pro_models"]["retouchnet_pro"]["outputMode"] == "clean_delta"
+
+            # 4. /api/auto-color defaults to Style 0 (AI 清透 3-zone) and serves all 5 styles via ONE session
+            r0 = client.post(
+                "/api/auto-color",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert r0.status_code == 200, r0.text
+            d0 = r0.json()
+            assert d0["engine"] == "colornet_promax_v4"
+            assert d0["style"] == 0
+            assert d0["lutZones"] == 3
+            assert d0["dualLut"] is False
+            lut0 = Image.open(io.BytesIO(base64.b64decode(d0["aiLutDataUrl"].split(",", 1)[1])))
+            assert lut0.size == (1089, 99)
+
+            r1 = client.post(
+                "/api/auto-color",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+                data={"style": "1"},
+            )
+            assert r1.status_code == 200, r1.text
+            d1 = r1.json()
+            assert d1["engine"] == "colornet_promax_v4"
+            assert d1["style"] == 1
+            assert d1["lutZones"] == 3
+            assert d1["aiLutDataUrl"] != d0["aiLutDataUrl"]
+
+            colornet_keys = [k for k in pro_model_manager._sessions if k.startswith("colornet_pro")]
+            assert colornet_keys == ["colornet_pro:multistyle"]
+
+            # 5. /api/recommend-presets returns all 5 ColorNet-Pro-Max v4 3-zone styles in ONE forward pass
+            rr = client.post(
+                "/api/recommend-presets",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rr.status_code == 200, rr.text
+            dr = rr.json()
+            assert dr["engine"] == "colornet_promax_v4"
+            assert len(dr["customPresets"]) == 5
+            assert {p["style"] for p in dr["customPresets"]} == {0, 1, 2, 3, 4}
+            assert {p["name"] for p in dr["customPresets"]} == {
+                "AI 清透",
+                "AI 富士负片",
+                "AI 奶油胶片",
+                "AI 日系空气",
+                "AI 影棚质感",
+            }
+            for p in dr["customPresets"]:
+                assert p["lutZones"] == 3
+                assert p["dualLut"] is False
+                assert p["beauty"] == {}
+                lut_im = Image.open(io.BytesIO(base64.b64decode(p["aiLutDataUrl"].split(",", 1)[1])))
+                assert lut_im.size == (1089, 99)
+
+            # 6. /api/analyze/portrait runs Parse-Pro-Max 512px + RetouchNet-Commercial 768px (2-output)
+            rp = client.post(
+                "/api/analyze/portrait",
+                files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")},
+            )
+            assert rp.status_code == 200, rp.text
+            dp = rp.json()
+            assert len(dp["masks"]) == 15
+            assert dp["deltas"]["neutralGrayDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["blemishDelta"].startswith("/api/cache/")
+            assert dp["deltas"]["wrinkleDelta"].startswith("/api/cache/")
+
+            # Background corners MUST remain bit-exact neutral (128) on neutralGrayDelta
+            ng_res = client.get(dp["deltas"]["neutralGrayDelta"])
+            assert ng_res.status_code == 200
+            ng_arr = np.array(Image.open(io.BytesIO(ng_res.content)))
+            assert np.all(np.abs(np.asarray(ng_arr[0, 0], dtype=np.int32) - 128) <= 2)
+    finally:
+        _reset_pro_manager()
+
+

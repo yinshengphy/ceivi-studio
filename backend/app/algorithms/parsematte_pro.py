@@ -349,15 +349,26 @@ def run_parsematte_alpha(rgb: np.ndarray, session: Optional[Any] = None) -> np.n
 
 
 def run_parsematte_zones(rgb: np.ndarray, session: Optional[Any] = None) -> np.ndarray:
-    """Run Parse-Pro-Max and pack a normalized 3-zone mask `(3, H, W)` `[skin, cloth, bg]` for ColorNet v4."""
+    """Run Parse-Pro-Max and pack a normalized 3-zone mask `(3, H, W)` `[skin, cloth, bg]` for ColorNet v5/v4.
+
+    Unified with ColorNet v5 training (`zones_unified.py`) and frontend PASS4 shader (`shaders.ts`):
+    eyes/eyebrows/lips/teeth stay inside the skin zone so facial features never bleed into cloth LUT.
+    """
     out = run_parsematte_full(rgb, session=session)
-    bg = np.clip(out["bg"], 0.0, 1.0).astype(np.float32)
+    person = np.clip(out.get("person", out.get("alpha", 1.0 - out["bg"])), 0.0, 1.0).astype(np.float32)
     skin = np.clip(
-        out.get("faceSkinRaw", out["faceSkin"]) + out["bodySkin"] + out["neck"],
+        out.get("faceSkinRaw", out["faceSkin"])
+        + out["bodySkin"]
+        + out["neck"]
+        + out.get("eyes", 0.0)
+        + out.get("eyebrows", 0.0)
+        + out.get("lips", 0.0)
+        + out.get("teeth", 0.0),
         0.0,
         1.0,
     ).astype(np.float32)
-    cloth = np.clip(1.0 - bg - skin, 0.0, 1.0).astype(np.float32)
+    cloth = np.clip(person - skin, 0.0, 1.0).astype(np.float32)
+    bg = np.clip(1.0 - np.maximum(person, skin), 0.0, 1.0).astype(np.float32)
     total = np.maximum(skin + cloth + bg, 1e-6)
     return np.stack([skin / total, cloth / total, bg / total], axis=0).astype(np.float32)
 

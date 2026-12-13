@@ -42,16 +42,40 @@ logger = logging.getLogger("ceivi.pro_models")
 _TRUTHY = ("1", "true", "yes", "on")
 _FALSY = ("0", "false", "no", "off")
 
-# Pinned SHA-256 checksums for verified Commercial v4/v3, Pro-Max (P1/P2/P3) & legacy Stage 1b/2/3 FP16 ONNX exports.
+# Pinned SHA-256 checksums for verified ColorNet v5/v4, Pro-Max (P1/P2/P3) & legacy Stage 1b/2/3 FP16 ONNX exports.
 PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "colornet_pro": {
         "env_flag": "PRO_COLOR",
-        "license": "Non-Commercial Research (Commercial v4 Editorial + Film + PPR10K)",
+        "license": "Non-Commercial Research (ColorNet-Pro-Max v5 3-Layer Distilled + PPR10K + FiveK + Film)",
         "engine": "onnxruntime",
         "fixed_shape": True,
-        "estimated_vram_mb": 220,
-        "default_filename": "colornet_promax_v4_multistyle_3zone.fp16.onnx",
+        "estimated_vram_mb": 260,
+        "default_filename": "colornet_promax_v5_multistyle_3zone.fp16.onnx",
         "variants": {
+            "colornet_promax_v5_multistyle_3zone.fp16.onnx": {
+                "sha256": "ee7576327e1d5b98a6b0b495a6d16f3cd8a5297b5887c9def647941f947f08ee",
+                "multistyle": True,
+                "styles": (0, 1, 2, 3, 4),
+                "lut_zones": 3,
+                "dual_lut": False,
+                "tri_lut": True,
+                "channels": 6,
+                "input_size": 256,
+                "estimated_vram_mb": 260,
+                "engine_name": "colornet_promax_v5",
+            },
+            "teacher1_base384_multistyle_3zone.fp16.onnx": {
+                "sha256": "0fd91eb93bc802d057e54e1fe37d8766b81c0c6c0564bf5bdb5ca6bd979e531b",
+                "multistyle": True,
+                "styles": (0, 1, 2, 3, 4),
+                "lut_zones": 3,
+                "dual_lut": False,
+                "tri_lut": True,
+                "channels": 6,
+                "input_size": 384,
+                "estimated_vram_mb": 720,
+                "engine_name": "colornet_promax_v5",
+            },
             "colornet_promax_v4_multistyle_3zone.fp16.onnx": {
                 "sha256": "93c120f9194c76dbb43d38327ae54f2ac29e78d2e7bcd7b238d68537587f831f",
                 "multistyle": True,
@@ -60,6 +84,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
                 "dual_lut": False,
                 "tri_lut": True,
                 "channels": 6,
+                "input_size": 256,
                 "estimated_vram_mb": 220,
                 "engine_name": "colornet_promax_v4",
             },
@@ -139,7 +164,7 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
                 "engine_name": "colornet_pro",
             },
         },
-        "description": "Ceivi-ColorNet-Pro-Max v4 (ConvNeXt 256px, single-pass 5-style [0..4], 10 sliders + 3-zone [skin/cloth/bg] 33^3 3D LUT, FP16)",
+        "description": "Ceivi-ColorNet-Pro-Max v5 (3-Layer Distilled ConvNeXt 256px, 57-dim highlight telemetry, single-pass 5-style [0..4], 10 sliders + 3-zone [skin/cloth/bg] 33^3 3D LUT, FP16)",
     },
     "parsematte_pro": {
         "env_flag": "PRO_PARSEMATTE",
@@ -200,13 +225,22 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+_COLORNET_V5_FILENAME = "colornet_promax_v5_multistyle_3zone.fp16.onnx"
+_COLORNET_V5_TEACHER_FILENAME = "teacher1_base384_multistyle_3zone.fp16.onnx"
 _COLORNET_V4_FILENAME = "colornet_promax_v4_multistyle_3zone.fp16.onnx"
 _COLORNET_V2_MULTISTYLE_FILENAME = "colornet_promax_multistyle_4ch.fp16.onnx"
-_COLORNET_MULTISTYLE_FILENAMES = (_COLORNET_V4_FILENAME, _COLORNET_V2_MULTISTYLE_FILENAME)
+_COLORNET_MULTISTYLE_FILENAMES = (
+    _COLORNET_V5_FILENAME,
+    _COLORNET_V5_TEACHER_FILENAME,
+    _COLORNET_V4_FILENAME,
+    _COLORNET_V2_MULTISTYLE_FILENAME,
+)
 _COLORNET_VALID_STYLES = (0, 1, 2, 3, 4)
 
 _COLORNET_STYLE_CANDIDATES: Dict[int, Tuple[str, ...]] = {
     0: (
+        _COLORNET_V5_FILENAME,
+        _COLORNET_V5_TEACHER_FILENAME,
         _COLORNET_V4_FILENAME,
         _COLORNET_V2_MULTISTYLE_FILENAME,
         "colornet_pro_lut_4ch.fp16.onnx",
@@ -215,20 +249,28 @@ _COLORNET_STYLE_CANDIDATES: Dict[int, Tuple[str, ...]] = {
         "colornet_pro_lut_s0_3ch.fp16.onnx",
     ),
     1: (
+        _COLORNET_V5_FILENAME,
+        _COLORNET_V5_TEACHER_FILENAME,
         _COLORNET_V4_FILENAME,
         "colornet_pro_lut_s1_4ch.fp16.onnx",
         "colornet_pro_lut_s1_3ch.fp16.onnx",
     ),
     2: (
+        _COLORNET_V5_FILENAME,
+        _COLORNET_V5_TEACHER_FILENAME,
         _COLORNET_V4_FILENAME,
         "colornet_pro_lut_s2_4ch.fp16.onnx",
         "colornet_pro_lut_s2_3ch.fp16.onnx",
     ),
     3: (
+        _COLORNET_V5_FILENAME,
+        _COLORNET_V5_TEACHER_FILENAME,
         _COLORNET_V4_FILENAME,
         _COLORNET_V2_MULTISTYLE_FILENAME,
     ),
     4: (
+        _COLORNET_V5_FILENAME,
+        _COLORNET_V5_TEACHER_FILENAME,
         _COLORNET_V4_FILENAME,
         _COLORNET_V2_MULTISTYLE_FILENAME,
     ),

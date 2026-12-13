@@ -67,7 +67,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin ceivi \
 
 FROM ${CEIVI_RUNTIME_BASE} AS backend-runtime
 USER root
-ARG CEIVI_PRO_WEIGHTS_REF=d5368c1
+ARG CEIVI_PRO_WEIGHTS_REF=1e64521
 RUN set -eu; \
     rm -rf /app/backend/pro_weights; \
     install -d -o 10001 -g 10001 /app/backend/pro_weights; \
@@ -87,11 +87,11 @@ RUN set -eu; \
       done; \
       test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; return 1; }; \
     }; \
-    fetch_part "colornet_promax_v4_multistyle_3zone.fp16.onnx.part00" \
-      "67b36186d233c113e053ad793c871937c015b980cb18f3d6b8082be62def2c9a" \
+    fetch_part "colornet_promax_v5_multistyle_3zone.fp16.onnx.part00" \
+      "ee162537075c9112d2f05d037d7aa56c4d6f9e0da62172f0e422c49eb76c7cf0" \
       "/tmp/color.part00" & p1=$!; \
-    fetch_part "colornet_promax_v4_multistyle_3zone.fp16.onnx.part01" \
-      "e8bb32ca5913f0ce518dde2e3841ae180e1d75aea27721e7dc8c4525f0650c11" \
+    fetch_part "colornet_promax_v5_multistyle_3zone.fp16.onnx.part01" \
+      "852d8787c1f410eabc62ddd2b25f3486b5b5d7624da23c63765e355b3b36c542" \
       "/tmp/color.part01" & p2=$!; \
     fetch_part "parse_promax_small_512.fp16.onnx.part00" \
       "0bb84ce61ae9188cd8ebb42e0f5b5a089dff431d111e9df067ce978bb563846c" \
@@ -106,9 +106,9 @@ RUN set -eu; \
       "9b37cec2c26cf4a3e3ebba54154127c7b224ae03c246dfdd44646fea491d7881" \
       "/tmp/retouch.part01" & p6=$!; \
     wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; wait "$p6"; \
-    cat /tmp/color.part00 /tmp/color.part01 > /app/backend/pro_weights/colornet_promax_v4_multistyle_3zone.fp16.onnx; \
+    cat /tmp/color.part00 /tmp/color.part01 > /app/backend/pro_weights/colornet_promax_v5_multistyle_3zone.fp16.onnx; \
     rm -f /tmp/color.part00 /tmp/color.part01; \
-    echo "93c120f9194c76dbb43d38327ae54f2ac29e78d2e7bcd7b238d68537587f831f  /app/backend/pro_weights/colornet_promax_v4_multistyle_3zone.fp16.onnx" | sha256sum -c -; \
+    echo "ee7576327e1d5b98a6b0b495a6d16f3cd8a5297b5887c9def647941f947f08ee  /app/backend/pro_weights/colornet_promax_v5_multistyle_3zone.fp16.onnx" | sha256sum -c -; \
     cat /tmp/parse.part00 /tmp/parse.part01 > /app/backend/pro_weights/parse_promax_small_512.fp16.onnx; \
     rm -f /tmp/parse.part00 /tmp/parse.part01; \
     echo "8d2e11b83fe2b65dfdc103281b8c3d830a34ead14437158173607a58a42e7742  /app/backend/pro_weights/parse_promax_small_512.fp16.onnx" | sha256sum -c -; \

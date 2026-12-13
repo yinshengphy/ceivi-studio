@@ -961,3 +961,160 @@ def test_real_promax_v4_and_commercial_end_to_end_pipeline(tmp_path, monkeypatch
         _reset_pro_manager()
 
 
+# ---------------------------------------------------------------------------
+# 7. ColorNet-Pro-Max v5 (3-Layer Distilled 256px Student + Optional 384px Teacher)
+# ---------------------------------------------------------------------------
+REAL_PROMAX_V5_WEIGHTS_DIR = Path("/home/antigravity/ceivi-training/v5_research/a100_archive")
+
+
+def test_colornet_v5_registry_dynamic_feeds_and_unified_zones():
+    from app.algorithms.color_ai import _build_colornet_feeds, _build_colornet_style_result
+    from app.algorithms.parsematte_pro import run_parsematte_zones
+    from core.pro_models import PRO_MODEL_SPECS, _COLORNET_MULTISTYLE_FILENAMES
+
+    spec = PRO_MODEL_SPECS["colornet_pro"]
+    assert spec["default_filename"] == "colornet_promax_v5_multistyle_3zone.fp16.onnx"
+    assert _COLORNET_MULTISTYLE_FILENAMES[0] == "colornet_promax_v5_multistyle_3zone.fp16.onnx"
+    assert _COLORNET_MULTISTYLE_FILENAMES[1] == "teacher1_base384_multistyle_3zone.fp16.onnx"
+    assert spec["variants"]["colornet_promax_v5_multistyle_3zone.fp16.onnx"]["engine_name"] == "colornet_promax_v5"
+    assert spec["variants"]["teacher1_base384_multistyle_3zone.fp16.onnx"]["input_size"] == 384
+
+    # Dynamic resolution feed builder works for both 256px student and 384px teacher
+    class _FakeIn:
+        def __init__(self, name, shape):
+            self.name = name
+            self.shape = shape
+
+    class _FakeSess:
+        def __init__(self, sz):
+            self._ins = [
+                _FakeIn("image", [1, 3, sz, sz]),
+                _FakeIn("zones", [1, 3, sz, sz]),
+                _FakeIn("has_mask", [1, 1]),
+            ]
+
+        def get_inputs(self):
+            return self._ins
+
+    rgb = np.full((480, 640, 3), 140, dtype=np.uint8)
+    zones = np.zeros((3, 64, 64), dtype=np.float32)
+    zones[0, 10:40, 10:40] = 1.0
+    zones[2] = 1.0 - zones[0]
+
+    for sz in (256, 384):
+        small, feeds = _build_colornet_feeds(_FakeSess(sz), rgb, None, zones_mask=zones)
+        assert small.shape == (sz, sz, 3)
+        assert feeds["image"].shape == (1, 3, sz, sz)
+        assert feeds["zones"].shape == (1, 3, sz, sz)
+        assert float(feeds["has_mask"][0, 0]) == 1.0
+
+    # V5 locks clarity=0.0 and preserves native calibrated highlight sliders (no blunt v4 clamp)
+    raw_sl = np.array([-6.0, 2.0, 0.25, -4.0, -8.0, 3.0, 6.0, 2.0, -9.5, 4.0], dtype=np.float32)
+    id_lut = np.zeros((3, 33, 33, 33), dtype=np.float32)
+    rule = {"sceneLabel": "人像光线均衡", "clarity": 5.0}
+    bright_rgb = np.full((256, 256, 3), 235, dtype=np.uint8)
+    v5_res = _build_colornet_style_result(
+        raw_sl,
+        small_rgb=bright_rgb,
+        person_mask=None,
+        rule_params=rule,
+        style_id=0,
+        lut_fg=id_lut,
+        lut_cloth=id_lut,
+        lut_bg=id_lut,
+        engine_name="colornet_promax_v5",
+    )
+    assert v5_res["engine"] == "colornet_promax_v5"
+    assert v5_res["clarity"] == 0.0
+    assert v5_res["whites"] == 6.0
+    assert v5_res["lutZones"] == 3
+
+    # Unified run_parsematte_zones puts lips/eyes into skin zone (not cloth!)
+    fake_parsed = {
+        "bg": np.zeros((16, 16), dtype=np.float32),
+        "person": np.ones((16, 16), dtype=np.float32),
+        "alpha": np.ones((16, 16), dtype=np.float32),
+        "faceSkinRaw": np.zeros((16, 16), dtype=np.float32),
+        "faceSkin": np.zeros((16, 16), dtype=np.float32),
+        "bodySkin": np.zeros((16, 16), dtype=np.float32),
+        "neck": np.zeros((16, 16), dtype=np.float32),
+        "eyes": np.zeros((16, 16), dtype=np.float32),
+        "eyebrows": np.zeros((16, 16), dtype=np.float32),
+        "lips": np.zeros((16, 16), dtype=np.float32),
+        "teeth": np.zeros((16, 16), dtype=np.float32),
+    }
+    fake_parsed["lips"][4:8, 4:8] = 1.0
+    fake_parsed["eyes"][1:3, 2:6] = 1.0
+    fake_parsed["bg"][12:, :] = 1.0
+    fake_parsed["person"][12:, :] = 0.0
+    from app.algorithms import parsematte_pro as pm_mod
+
+    orig_full = pm_mod.run_parsematte_full
+    try:
+        pm_mod.run_parsematte_full = lambda rgb_in, session=None: fake_parsed
+        z3 = run_parsematte_zones(np.zeros((16, 16, 3), dtype=np.uint8))
+        assert z3.shape == (3, 16, 16)
+        assert float(z3[0, 5, 5]) > 0.99 and float(z3[1, 5, 5]) < 0.01  # lips in skin, NOT cloth
+        assert float(z3[0, 2, 3]) > 0.99 and float(z3[1, 2, 3]) < 0.01  # eyes in skin, NOT cloth
+        assert float(z3[2, 14, 0]) > 0.99  # bg
+    finally:
+        pm_mod.run_parsematte_full = orig_full
+
+
+@pytest.mark.skipif(
+    not (REAL_PROMAX_V5_WEIGHTS_DIR / "colornet_promax_v5_multistyle_3zone.fp16.onnx").exists(),
+    reason="Real trained v5 FP16 ONNX weight not staged locally",
+)
+def test_real_promax_v5_end_to_end_pipeline(tmp_path, monkeypatch):
+    """End-to-end API verification with real 70MB ColorNet-Pro-Max v5 5-in-1 3-zone FP16 ONNX."""
+    import app.main as main_mod
+    from core.pro_models import pro_model_manager
+
+    stage_dir = tmp_path / "pro_v5"
+    stage_dir.mkdir()
+    (stage_dir / "colornet_promax_v5_multistyle_3zone.fp16.onnx").symlink_to(
+        REAL_PROMAX_V5_WEIGHTS_DIR / "colornet_promax_v5_multistyle_3zone.fp16.onnx"
+    )
+
+    monkeypatch.setenv("CEIVI_USE_PRO_MODELS", "auto")
+    monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(stage_dir))
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "off")
+    _reset_pro_manager()
+
+    try:
+        assert pro_model_manager.is_active("colornet_pro", style=0)
+        assert pro_model_manager.active_variant_engine_name("colornet_pro") == "colornet_promax_v5"
+        assert pro_model_manager.colornet_lut_zones() == 3
+
+        photo_bytes = _make_sample_jpeg(320, 400, seed=7)
+        with TestClient(main_mod.app) as client:
+            h = client.get("/api/health").json()
+            assert h["active_engines"]["color"] == "colornet_promax_v5"
+            assert h["pro_models"]["colornet_pro"]["lutZones"] == 3
+            assert h["pro_models"]["colornet_pro"]["availableStyles"] == [0, 1, 2, 3, 4]
+
+            r0 = client.post("/api/auto-color", files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")})
+            assert r0.status_code == 200, r0.text
+            d0 = r0.json()
+            assert d0["engine"] == "colornet_promax_v5"
+            assert d0["lutZones"] == 3
+            assert d0["clarity"] == 0.0
+            lut0 = Image.open(io.BytesIO(base64.b64decode(d0["aiLutDataUrl"].split(",", 1)[1])))
+            assert lut0.size == (1089, 99)
+
+            rr = client.post("/api/recommend-presets", files={"image": ("portrait.jpg", photo_bytes, "image/jpeg")})
+            assert rr.status_code == 200, rr.text
+            dr = rr.json()
+            assert dr["engine"] == "colornet_promax_v5"
+            assert len(dr["customPresets"]) == 5
+            assert {p["style"] for p in dr["customPresets"]} == {0, 1, 2, 3, 4}
+            for p in dr["customPresets"]:
+                assert p["engine"] == "colornet_promax_v5"
+                assert p["lutZones"] == 3
+                assert p["color"]["clarity"] == 0.0
+                assert "Pro-Max v5" in p["subtitle"]
+    finally:
+        _reset_pro_manager()
+
+
+

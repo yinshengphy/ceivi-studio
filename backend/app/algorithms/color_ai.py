@@ -343,15 +343,20 @@ def _build_colornet_feeds(
     person_mask: Optional[np.ndarray],
     zones_mask: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, Dict[str, np.ndarray]]:
-    small = cv2.resize(
-        rgb, (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), interpolation=cv2.INTER_AREA
+    inputs = sess.get_inputs()
+    in_names = [inp.name for inp in inputs]
+    in_shape = inputs[0].shape if inputs else []
+    input_size = (
+        int(in_shape[2])
+        if len(in_shape) >= 4 and isinstance(in_shape[2], int) and int(in_shape[2]) >= 64
+        else _COLORNET_INPUT_SIZE
     )
+
+    small = cv2.resize(rgb, (input_size, input_size), interpolation=cv2.INTER_AREA)
     img_nchw = np.transpose(small.astype(np.float32) / 255.0, (2, 0, 1))[None, :, :, :].astype(
         np.float32
     )
 
-    inputs = sess.get_inputs()
-    in_names = [inp.name for inp in inputs]
     feeds: Dict[str, np.ndarray] = {in_names[0]: img_nchw}
     if len(in_names) >= 3:
         mask_shape = inputs[1].shape
@@ -366,7 +371,7 @@ def _build_colornet_feeds(
                         [
                             cv2.resize(
                                 np.clip(zones_mask[c].astype(np.float32), 0.0, 1.0),
-                                (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE),
+                                (input_size, input_size),
                                 interpolation=cv2.INTER_AREA,
                             )
                             for c in range(3)
@@ -380,16 +385,16 @@ def _build_colornet_feeds(
                 and person_mask.size > 0
                 and float(np.mean(person_mask > 0.2)) >= 0.005
             ):
-                pm_256 = cv2.resize(
+                pm_res = cv2.resize(
                     np.clip(person_mask.astype(np.float32), 0.0, 1.0),
-                    (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE),
+                    (input_size, input_size),
                     interpolation=cv2.INTER_AREA,
                 )
-                lab_256 = _rgb_to_lab_f32(small.astype(np.float32) / 255.0)
-                skin_heur = _detect_skin_mask(small, lab_256).astype(np.float32)
-                z_skin = np.clip(pm_256 * skin_heur, 0.0, 1.0)
-                z_bg = np.clip(1.0 - pm_256, 0.0, 1.0)
-                z_cloth = np.clip(pm_256 - z_skin, 0.0, 1.0)
+                lab_res = _rgb_to_lab_f32(small.astype(np.float32) / 255.0)
+                skin_heur = _detect_skin_mask(small, lab_res).astype(np.float32)
+                z_skin = np.clip(pm_res * skin_heur, 0.0, 1.0)
+                z_bg = np.clip(1.0 - pm_res, 0.0, 1.0)
+                z_cloth = np.clip(pm_res - z_skin, 0.0, 1.0)
                 z_stack = np.stack([z_skin, z_cloth, z_bg], axis=0)
                 z_sum = np.maximum(z_stack.sum(axis=0, keepdims=True), 1e-6)
                 z_tensor = (z_stack / z_sum)[None, :, :, :].astype(np.float32)
@@ -398,9 +403,7 @@ def _build_colornet_feeds(
                 feeds[in_names[1]] = z_tensor
                 feeds[in_names[2]] = np.ones((1, 1), dtype=np.float32)
             else:
-                feeds[in_names[1]] = np.zeros(
-                    (1, 3, _COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), dtype=np.float32
-                )
+                feeds[in_names[1]] = np.zeros((1, 3, input_size, input_size), dtype=np.float32)
                 feeds[in_names[2]] = np.zeros((1, 1), dtype=np.float32)
         else:
             use_mask = (
@@ -409,17 +412,15 @@ def _build_colornet_feeds(
                 and float(np.mean(person_mask > 0.2)) >= 0.005
             )
             if use_mask and person_mask is not None:
-                m_256 = cv2.resize(
+                m_res = cv2.resize(
                     np.clip(person_mask.astype(np.float32), 0.0, 1.0),
-                    (_COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE),
+                    (input_size, input_size),
                     interpolation=cv2.INTER_AREA,
                 )
-                feeds[in_names[1]] = m_256[None, None, :, :].astype(np.float32)
+                feeds[in_names[1]] = m_res[None, None, :, :].astype(np.float32)
                 feeds[in_names[2]] = np.ones((1, 1), dtype=np.float32)
             else:
-                feeds[in_names[1]] = np.zeros(
-                    (1, 1, _COLORNET_INPUT_SIZE, _COLORNET_INPUT_SIZE), dtype=np.float32
-                )
+                feeds[in_names[1]] = np.zeros((1, 1, input_size, input_size), dtype=np.float32)
                 feeds[in_names[2]] = np.zeros((1, 1), dtype=np.float32)
     return small, feeds
 
@@ -523,9 +524,13 @@ def _build_colornet_style_result(
     tri_lut = lut_fg is not None and lut_cloth is not None and lut_bg is not None
     dual_lut = (not tri_lut) and (lut_fg is not None and lut_bg is not None)
 
+    is_v5 = engine_name == "colornet_promax_v5"
     result: Dict[str, Any] = {}
     for idx, name in enumerate(_COLORNET_SLIDER_NAMES):
-        if idx == _COLORNET_CLARITY_INDEX and not tri_lut:
+        if idx == _COLORNET_CLARITY_INDEX and is_v5:
+            # ColorNet-Pro-Max v5 locks clarity=0.0 natively to guarantee 100% pore/sharpness retention
+            result[name] = 0.0
+        elif idx == _COLORNET_CLARITY_INDEX and not tri_lut:
             # Stage 1b & v2 did not jointly train clarity; keep resolution-dependent rule clarity
             result[name] = rule_params[name]
         else:
@@ -539,11 +544,12 @@ def _build_colornet_style_result(
                 val = float(np.clip(val, -100.0, 100.0))
                 result[name] = round(val, 1)
 
-    # ColorNet-Pro-Max v4 (3-zone) preserves learned filmic vibrance & clarity while guarding highlight clipping;
+    # ColorNet-Pro-Max v5 has native 57-dim per-zone highlight telemetry & 0.0% clipping training,
+    # so we preserve its exact calibrated sliders untouched. v4 keeps its highlight headroom guard;
     # 1-zone and 2-zone models keep their existing Stage 1b/v2 guardrails.
-    if tri_lut:
+    if tri_lut and not is_v5:
         _guard_colornet_v4_highlights(result, small_rgb, person_mask)
-    else:
+    elif not tri_lut:
         _guard_colornet_pro_sliders(result, small_rgb, person_mask, dual_lut=dual_lut)
 
     result["sceneLabel"] = rule_params["sceneLabel"]
@@ -577,6 +583,15 @@ def _is_tri_zone_multistyle_outputs(outs: list[Any]) -> bool:
     )
 
 
+def _resolve_tri_zone_engine_name(style: Optional[int] = None) -> str:
+    from core.pro_models import pro_model_manager
+
+    active_eng = pro_model_manager.active_variant_engine_name("colornet_pro", style=style)
+    if active_eng in ("colornet_promax_v5", "colornet_promax_v4"):
+        return active_eng
+    return "colornet_promax_v4"
+
+
 def compute_auto_color_promax_multistyle(
     rgb: np.ndarray,
     *,
@@ -584,7 +599,7 @@ def compute_auto_color_promax_multistyle(
     zones_mask: Optional[np.ndarray] = None,
     session: Optional[Any] = None,
 ) -> Dict[int, Dict[str, Any]]:
-    """Run unified ColorNet-Pro-Max Multi-Style ONCE (v4 5-style 3-zone or v2 3-style 2-zone)."""
+    """Run unified ColorNet-Pro-Max Multi-Style ONCE (v5/v4 5-style 3-zone or v2 3-style 2-zone)."""
     from core.model_manager import StrictModelUnavailableError
     from core.pro_models import pro_model_manager
 
@@ -612,6 +627,7 @@ def compute_auto_color_promax_multistyle(
         )
 
     is_tri = _is_tri_zone_multistyle_outputs(outs)
+    tri_engine = _resolve_tri_zone_engine_name(style=primary_style) if is_tri else "colornet_promax"
     num_slots = int(sliders_all.shape[1])
     if len(styles_order) < num_slots:
         styles_order = tuple(range(num_slots))
@@ -634,7 +650,7 @@ def compute_auto_color_promax_multistyle(
                 lut_fg=lut1_all[0, slot_idx],
                 lut_cloth=lut2_all[0, slot_idx],
                 lut_bg=lut3_all[0, slot_idx],
-                engine_name="colornet_promax_v4",
+                engine_name=tri_engine,
             )
         else:
             results[int(style_id)] = _build_colornet_style_result(
@@ -658,7 +674,7 @@ def compute_auto_color_pro(
     style: Optional[int] = None,
     session: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Run ColorNet-Pro-Max v4 (3-zone 5-style), v2 (dual FG/BG), or Stage 1b ColorNet-Pro."""
+    """Run ColorNet-Pro-Max v5/v4 (3-zone 5-style), v2 (dual FG/BG), or Stage 1b ColorNet-Pro."""
     from core.model_manager import StrictModelUnavailableError
     from core.pro_models import default_color_style, pro_model_manager
 
@@ -690,6 +706,7 @@ def compute_auto_color_pro(
             slot_idx = 0
             resolved_style = styles_order[0]
         if is_tri:
+            tri_engine = _resolve_tri_zone_engine_name(style=resolved_style)
             return _build_colornet_style_result(
                 raw_sliders[0, slot_idx],
                 small_rgb=small,
@@ -699,7 +716,7 @@ def compute_auto_color_pro(
                 lut_fg=np.asarray(outs[1], dtype=np.float32)[0, slot_idx],
                 lut_cloth=np.asarray(outs[2], dtype=np.float32)[0, slot_idx],
                 lut_bg=np.asarray(outs[3], dtype=np.float32)[0, slot_idx],
-                engine_name="colornet_promax_v4",
+                engine_name=tri_engine,
             )
         return _build_colornet_style_result(
             raw_sliders[0, slot_idx],
@@ -720,6 +737,7 @@ def compute_auto_color_pro(
         and np.asarray(outs[3]).ndim == 5
     )
     if is_single_tri:
+        tri_engine = _resolve_tri_zone_engine_name(style=resolved_style)
         return _build_colornet_style_result(
             raw_sliders[0],
             small_rgb=small,
@@ -729,7 +747,7 @@ def compute_auto_color_pro(
             lut_fg=outs[1],
             lut_cloth=outs[2],
             lut_bg=outs[3],
-            engine_name="colornet_promax_v4",
+            engine_name=tri_engine,
         )
 
     dual_lut = len(outs) >= 3 and np.asarray(outs[2]).ndim == 5
@@ -854,6 +872,45 @@ _AI_V4_STYLE_PROFILES: Dict[int, Dict[str, Any]] = {
     4: {
         "name": "AI 影棚质感",
         "subtitle": "Pro-Max v4 影棚精修 · 扎实立体光影与精准白平衡",
+        "reason": "影棚质感 · 立体光影",
+        "previewGradient": "linear-gradient(135deg, #e7dcd3 0%, #a59489 55%, #312d2f 100%)",
+        "beauty": {},
+    },
+}
+
+# ColorNet-Pro-Max v5 5-in-1 3-Zone ([skin, cloth, bg]) 3-Layer Distilled Style Metadata
+_AI_V5_STYLE_PROFILES: Dict[int, Dict[str, Any]] = {
+    0: {
+        "name": "AI 清透",
+        "subtitle": "Pro-Max v5 三区清透 · 零过曝高光滚降与原生毛孔锐度",
+        "reason": "商业清透 · 零过曝通透",
+        "previewGradient": "linear-gradient(135deg, #f7ece4 0%, #e1bfb0 55%, #75635d 100%)",
+        "beauty": {},
+    },
+    1: {
+        "name": "AI 富士负片",
+        "subtitle": "Pro-Max v5 富士经典负片 · 克制影调与高级胶片质感",
+        "reason": "富士经典负片 · 高级克制",
+        "previewGradient": "linear-gradient(135deg, #d8d3c8 0%, #869896 55%, #374345 100%)",
+        "beauty": {},
+    },
+    2: {
+        "name": "AI 奶油胶片",
+        "subtitle": "Pro-Max v5 柯达 Portra 400+ · 暖润奶油肤色与自然高光",
+        "reason": "奶油胶片 · 暖润肤色",
+        "previewGradient": "linear-gradient(135deg, #f9e6cf 0%, #dfae84 55%, #7b5740 100%)",
+        "beauty": {},
+    },
+    3: {
+        "name": "AI 日系空气",
+        "subtitle": "Pro-Max v5 富士 400H · 清新空气感与通透青绿",
+        "reason": "日系空气感 · 清新通透",
+        "previewGradient": "linear-gradient(135deg, #edf3ef 0%, #b7d2c6 55%, #5d7c74 100%)",
+        "beauty": {},
+    },
+    4: {
+        "name": "AI 影棚质感",
+        "subtitle": "Pro-Max v5 影棚精修 · 扎实立体光影与精准白平衡",
         "reason": "影棚质感 · 立体光影",
         "previewGradient": "linear-gradient(135deg, #e7dcd3 0%, #a59489 55%, #312d2f 100%)",
         "beauty": {},
@@ -1201,8 +1258,10 @@ def compute_preset_recommendations(
 
     active_styles = pro_model_manager.available_color_styles()
     active_engine_name = pro_model_manager.active_variant_engine_name("colornet_pro") or ""
+    is_v5 = active_engine_name == "colornet_promax_v5"
     is_v4 = active_engine_name == "colornet_promax_v4"
-    ordered_styles = _rank_ai_styles_for_profile(active_styles, profile, is_v4=is_v4)
+    is_tri_style = is_v5 or is_v4
+    ordered_styles = _rank_ai_styles_for_profile(active_styles, profile, is_v4=is_tri_style)
 
     custom_presets: list[Dict[str, Any]] = []
     engine_used = "rule"
@@ -1217,11 +1276,19 @@ def compute_preset_recommendations(
             else {}
         )
         engine_used = (
-            "colornet_promax_v4"
-            if is_v4
-            else ("colornet_promax" if use_multistyle else "colornet_pro")
+            "colornet_promax_v5"
+            if is_v5
+            else (
+                "colornet_promax_v4"
+                if is_v4
+                else ("colornet_promax" if use_multistyle else "colornet_pro")
+            )
         )
-        style_profiles = _AI_V4_STYLE_PROFILES if is_v4 else _AI_STYLE_PROFILES
+        style_profiles = (
+            _AI_V5_STYLE_PROFILES
+            if is_v5
+            else (_AI_V4_STYLE_PROFILES if is_v4 else _AI_STYLE_PROFILES)
+        )
         for rank_idx, style_id in enumerate(ordered_styles):
             res = (
                 precomputed[style_id]

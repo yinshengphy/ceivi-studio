@@ -149,6 +149,9 @@ export class WebPlatform implements Platform {
 
   haptic(kind: HapticKind = 'light'): void {
     if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
+    const activation = (navigator as Navigator & { userActivation?: { hasBeenActive?: boolean } })
+      .userActivation;
+    if (activation && !activation.hasBeenActive) return;
     const ms = kind === 'medium' || kind === 'warning' ? 18 : kind === 'success' ? 12 : 8;
     try {
       navigator.vibrate(ms);

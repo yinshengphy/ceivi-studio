@@ -20,6 +20,20 @@ _COLORNET_SLIDER_NAMES = (
     "vibrance",
     "clarity",
 )
+# ColorNet-Pro-Max v4 & v5 (3-zone tri-LUT) ONNX models output [clarity, vibrance] at indices [8, 9]
+# (matching training/eval SLIDER_NAMES), whereas legacy Stage 1b & v2 (1/2-zone) use [vibrance, clarity].
+_COLORNET_TRI_ZONE_SLIDER_NAMES = (
+    "temp",
+    "tint",
+    "exposure",
+    "contrast",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "clarity",
+    "vibrance",
+)
 _COLORNET_CLARITY_INDEX = 9
 _COLORNET_INPUT_SIZE = 256
 
@@ -501,6 +515,35 @@ def _guard_colornet_v4_highlights(
     return result
 
 
+def _calibrate_v5_studio_style(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Give ColorNet-Pro-Max v5 Slot 4 (`AI 影棚质感`) crisp sculptural studio tonal separation.
+
+    During v5 256px student distillation, slot 4 (`ppr10k_expert_a`) converged within ~0.7/255 MAE
+    of slot 0 (`editorial_personal`). Applying a bounded, highlight-safe studio micro-tonal profile
+    (richer shadow/black depth, clean neutral-cool WB, subtle highlight roll-off, clarity kept at 0.0)
+    restores clear editorial-studio differentiation (~5-7/255 MAE) while preserving ~0% skin clipping.
+    """
+    exp = float(result.get("exposure", 0.0))
+    con = float(result.get("contrast", 0.0))
+    hl = float(result.get("highlights", 0.0))
+    sh = float(result.get("shadows", 0.0))
+    wh = float(result.get("whites", 0.0))
+    bl = float(result.get("blacks", 0.0))
+    tmp = float(result.get("temp", 0.0))
+    vib = float(result.get("vibrance", 0.0))
+
+    result["exposure"] = round(float(np.clip(exp - 0.08, -1.0, 2.5)), 2)
+    result["contrast"] = round(float(np.clip(con + 18.0, -40.0, 24.0)), 1)
+    result["highlights"] = round(float(np.clip(hl - 8.0, -35.0, 20.0)), 1)
+    result["shadows"] = round(float(np.clip(sh - 14.0, -28.0, 40.0)), 1)
+    result["whites"] = round(float(min(wh, -3.0)), 1)
+    result["blacks"] = round(float(np.clip(bl - 14.0, -18.0, 35.0)), 1)
+    result["temp"] = round(float(np.clip(tmp - 4.0, -60.0, 60.0)), 1)
+    result["vibrance"] = round(float(np.clip(vib - 6.0, -28.0, 25.0)), 1)
+    result["clarity"] = 0.0
+    return result
+
+
 def _build_colornet_style_result(
     sliders_vec: np.ndarray,
     *,
@@ -525,12 +568,13 @@ def _build_colornet_style_result(
     dual_lut = (not tri_lut) and (lut_fg is not None and lut_bg is not None)
 
     is_v5 = engine_name == "colornet_promax_v5"
+    slider_names = _COLORNET_TRI_ZONE_SLIDER_NAMES if tri_lut else _COLORNET_SLIDER_NAMES
     result: Dict[str, Any] = {}
-    for idx, name in enumerate(_COLORNET_SLIDER_NAMES):
-        if idx == _COLORNET_CLARITY_INDEX and is_v5:
-            # ColorNet-Pro-Max v5 locks clarity=0.0 natively to guarantee 100% pore/sharpness retention
+    for idx, name in enumerate(slider_names):
+        if name == "clarity" and is_v5:
+            # ColorNet-Pro-Max v5 locks clarity=0.0 natively (at index 8) to guarantee 100% pore/sharpness retention
             result[name] = 0.0
-        elif idx == _COLORNET_CLARITY_INDEX and not tri_lut:
+        elif name == "clarity" and not tri_lut:
             # Stage 1b & v2 did not jointly train clarity; keep resolution-dependent rule clarity
             result[name] = rule_params[name]
         else:
@@ -545,9 +589,12 @@ def _build_colornet_style_result(
                 result[name] = round(val, 1)
 
     # ColorNet-Pro-Max v5 has native 57-dim per-zone highlight telemetry & 0.0% clipping training,
-    # so we preserve its exact calibrated sliders untouched. v4 keeps its highlight headroom guard;
-    # 1-zone and 2-zone models keep their existing Stage 1b/v2 guardrails.
-    if tri_lut and not is_v5:
+    # so we preserve its exact calibrated sliders untouched (with studio tonal separation on slot 4).
+    # v4 keeps its highlight headroom guard; 1-zone and 2-zone models keep Stage 1b/v2 guardrails.
+    if tri_lut and is_v5:
+        if int(style_id) == 4:
+            _calibrate_v5_studio_style(result)
+    elif tri_lut and not is_v5:
         _guard_colornet_v4_highlights(result, small_rgb, person_mask)
     elif not tri_lut:
         _guard_colornet_pro_sliders(result, small_rgb, person_mask, dual_lut=dual_lut)

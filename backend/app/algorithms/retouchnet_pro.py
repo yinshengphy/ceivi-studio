@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from app.image_utils import fast_guided_filter, feather_mask
+from app.image_utils import feather_mask
 from core.model_manager import StrictModelUnavailableError
 from core.pro_models import pro_model_manager
 
@@ -45,6 +45,49 @@ def encode_neutral_gray_u8(gray: np.ndarray) -> np.ndarray:
     above = 128.0 + (g - 0.5) * 254.0
     u8 = np.where(g <= 0.5, below, above)
     return np.clip(np.round(u8), 0, 255).astype(np.uint8)
+
+
+def _compute_body_neutral_gray(luma: np.ndarray, skin_valid: np.ndarray) -> np.ndarray:
+    """Compute gentle, halo-free mid-frequency neutral-gray dodge & burn for exposed body skin.
+
+    Uses mask-normalized Gaussian convolution strictly inside valid skin pixels so adjacent dark
+    hair or bright clothing never bleed across limb boundaries, targets mid-frequency skin blotches
+    without flattening natural 3D cylindrical arm shading, soft-saturates large luminance transitions
+    via tanh, gates highlights/shadows, and bounds output to [0.42, 0.58] (~107..148 in u8, matching
+    neural face RetouchNet smoothness).
+    """
+    h, w = luma.shape[:2]
+    min_dim = float(min(h, w))
+    sigma_fine = max(1.4, min_dim * 0.0022)
+    sigma_coarse = max(5.5, min_dim * 0.0095)
+
+    luma_f = np.asarray(luma, dtype=np.float32)
+    mask_w = np.clip(np.asarray(skin_valid, dtype=np.float32), 0.0, 1.0)
+
+    w_fine = cv2.GaussianBlur(mask_w, (0, 0), sigmaX=sigma_fine, sigmaY=sigma_fine)
+    l_fine = cv2.GaussianBlur(
+        luma_f * mask_w, (0, 0), sigmaX=sigma_fine, sigmaY=sigma_fine
+    ) / np.maximum(w_fine, 1e-4)
+
+    w_coarse = cv2.GaussianBlur(mask_w, (0, 0), sigmaX=sigma_coarse, sigmaY=sigma_coarse)
+    l_coarse = cv2.GaussianBlur(
+        luma_f * mask_w, (0, 0), sigmaX=sigma_coarse, sigmaY=sigma_coarse
+    ) / np.maximum(w_coarse, 1e-4)
+
+    # Taper gently near mask edges so hair/clothing boundaries never create dark/light halos
+    interior_conf = np.clip((w_coarse - 0.35) / 0.55, 0.0, 1.0)
+    raw_blotch = (l_fine - l_coarse) * interior_conf
+    # Soft-saturate large lighting gradients to preserve natural 3D limb contour
+    blotch = 0.032 * np.tanh(raw_blotch / 0.032)
+
+    # Roll off near specular highlights and deep shadows so sunlit shoulders never band
+    hi_safe = np.clip((0.86 - luma_f) / 0.24, 0.0, 1.0)
+    lo_safe = np.clip((luma_f - 0.12) / 0.18, 0.0, 1.0)
+    tone_gate = hi_safe * lo_safe
+
+    luma_c = np.clip(luma_f, 0.05, 0.95)
+    body_slope = np.maximum(0.30, 2.0 * luma_c * (1.0 - luma_c))
+    return np.clip(0.5 + (-0.32 * blotch * tone_gate) / body_slope, 0.42, 0.58).astype(np.float32)
 
 
 def _gen_diffuse_mask(size: int = INPUT_SIZE, border_ratio: float = 0.08) -> np.ndarray:
@@ -307,11 +350,10 @@ def run_retouchnet_pro(
         mg_1ch = np.clip(0.5 + luma_lf_ng / slope, 0.18, 0.82)
 
         if float(body_zone.max()) > 0.15:
-            l_fine = fast_guided_filter(luma, luma, radius=3, eps=0.002, subsample=1)
-            l_coarse = fast_guided_filter(luma, luma, radius=24, eps=0.02, subsample=2)
-            blotch = l_fine - l_coarse
-            body_slope = np.maximum(0.14, 2.0 * luma_c * (1.0 - luma_c))
-            g_body = np.clip(0.5 + (-0.65 * blotch) / body_slope, 0.22, 0.78)
+            skin_valid = np.clip(
+                np.maximum(body_skin, masks.get("faceSkin", zeros)), 0.0, 1.0
+            )
+            g_body = _compute_body_neutral_gray(luma, skin_valid)
             mg_1ch = mg_1ch * (1.0 - body_zone) + g_body * body_zone
 
         mg_gated = 0.5 + (mg_1ch - 0.5) * edit_gate_full
@@ -355,14 +397,13 @@ def run_retouchnet_pro(
     wrin_res = wrin_acc / denom[:, :, None]
     imp_full = np.clip(imp_acc, 0.0, 1.0).astype(np.float32)
 
-    # 1) Neutral Gray map (0.5 centered + subtle guided-filter smoothing for exposed neck/body outside face ROI)
+    # 1) Neutral Gray map (0.5 centered + subtle mask-normalized smoothing for exposed neck/body outside face ROI)
     mg_1ch = np.clip(0.5 + ng_delta, 0.0, 1.0)
     if float(body_zone.max()) > 0.15:
-        l_fine = fast_guided_filter(luma, luma, radius=3, eps=0.002, subsample=1)
-        l_coarse = fast_guided_filter(luma, luma, radius=24, eps=0.02, subsample=2)
-        blotch = l_fine - l_coarse
-        slope = np.maximum(0.14, 2.0 * np.clip(luma, 0.05, 0.95) * (1.0 - np.clip(luma, 0.05, 0.95)))
-        g_body = np.clip(0.5 + (-0.65 * blotch) / slope, 0.22, 0.78)
+        skin_valid = np.clip(
+            np.maximum(body_skin, masks.get("faceSkin", zeros)), 0.0, 1.0
+        )
+        g_body = _compute_body_neutral_gray(luma, skin_valid)
         mg_1ch = mg_1ch * (1.0 - body_zone) + g_body * body_zone
 
     mg_gated = 0.5 + (mg_1ch - 0.5) * edit_gate_full

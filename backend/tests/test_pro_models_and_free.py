@@ -1008,13 +1008,47 @@ def test_colornet_v5_registry_dynamic_feeds_and_unified_zones():
         assert feeds["zones"].shape == (1, 3, sz, sz)
         assert float(feeds["has_mask"][0, 0]) == 1.0
 
-    # V5 locks clarity=0.0 and preserves native calibrated highlight sliders (no blunt v4 clamp)
-    raw_sl = np.array([-6.0, 2.0, 0.25, -4.0, -8.0, 3.0, 6.0, 2.0, -9.5, 4.0], dtype=np.float32)
+    # V5 & v4 3-zone ONNX models output [clarity, vibrance] at indices [8, 9]:
+    # V5 locks clarity (idx 8) to 0.0 while preserving native calibrated vibrance (idx 9, e.g. -19.3 for Fuji CC)
+    raw_sl = np.array([-6.0, 2.0, 0.25, -4.0, -8.0, 3.0, 6.0, 2.0, 4.0, -19.3], dtype=np.float32)
     id_lut = np.zeros((3, 33, 33, 33), dtype=np.float32)
-    rule = {"sceneLabel": "人像光线均衡", "clarity": 5.0}
+    rule = {"sceneLabel": "人像光线均衡", "clarity": 5.0, "vibrance": 0.0}
     bright_rgb = np.full((256, 256, 3), 235, dtype=np.uint8)
-    v5_res = _build_colornet_style_result(
+    v5_s1 = _build_colornet_style_result(
         raw_sl,
+        small_rgb=bright_rgb,
+        person_mask=None,
+        rule_params=rule,
+        style_id=1,
+        lut_fg=id_lut,
+        lut_cloth=id_lut,
+        lut_bg=id_lut,
+        engine_name="colornet_promax_v5",
+    )
+    assert v5_s1["engine"] == "colornet_promax_v5"
+    assert v5_s1["clarity"] == 0.0
+    assert v5_s1["vibrance"] == -19.3
+    assert v5_s1["whites"] == 6.0
+    assert v5_s1["lutZones"] == 3
+
+    # V4 3-zone also reads clarity at idx 8 and vibrance at idx 9 (not swapped!)
+    v4_res = _build_colornet_style_result(
+        np.array([-10.0, 1.0, 0.10, -2.0, -4.0, 0.0, 2.0, 4.0, 2.0, -7.8], dtype=np.float32),
+        small_rgb=np.full((256, 256, 3), 120, dtype=np.uint8),
+        person_mask=None,
+        rule_params=rule,
+        style_id=0,
+        lut_fg=id_lut,
+        lut_cloth=id_lut,
+        lut_bg=id_lut,
+        engine_name="colornet_promax_v4",
+    )
+    assert v4_res["clarity"] == 2.0
+    assert v4_res["vibrance"] == -7.8
+
+    # V5 Slot 4 (`AI 影棚质感`) receives highlight-safe sculptural studio separation vs Slot 0
+    v5_s0 = _build_colornet_style_result(
+        np.array([-16.4, 5.2, 0.19, -5.6, -5.0, -2.1, -1.7, 7.4, 0.0, 0.9], dtype=np.float32),
         small_rgb=bright_rgb,
         person_mask=None,
         rule_params=rule,
@@ -1024,10 +1058,23 @@ def test_colornet_v5_registry_dynamic_feeds_and_unified_zones():
         lut_bg=id_lut,
         engine_name="colornet_promax_v5",
     )
-    assert v5_res["engine"] == "colornet_promax_v5"
-    assert v5_res["clarity"] == 0.0
-    assert v5_res["whites"] == 6.0
-    assert v5_res["lutZones"] == 3
+    v5_s4 = _build_colornet_style_result(
+        np.array([-16.4, 4.7, 0.19, -8.5, -1.7, -1.7, -1.0, 6.8, 0.0, -2.1], dtype=np.float32),
+        small_rgb=bright_rgb,
+        person_mask=None,
+        rule_params=rule,
+        style_id=4,
+        lut_fg=id_lut,
+        lut_cloth=id_lut,
+        lut_bg=id_lut,
+        engine_name="colornet_promax_v5",
+    )
+    assert v5_s4["clarity"] == 0.0
+    assert v5_s4["whites"] <= -3.0
+    assert v5_s4["contrast"] >= v5_s0["contrast"] + 10.0
+    assert v5_s4["shadows"] <= v5_s0["shadows"] - 10.0
+    assert v5_s4["blacks"] <= v5_s0["blacks"] - 10.0
+    assert v5_s4["vibrance"] < v5_s0["vibrance"]
 
     # Unified run_parsematte_zones puts lips/eyes into skin zone (not cloth!)
     fake_parsed = {
@@ -1059,6 +1106,29 @@ def test_colornet_v5_registry_dynamic_feeds_and_unified_zones():
         assert float(z3[2, 14, 0]) > 0.99  # bg
     finally:
         pm_mod.run_parsematte_full = orig_full
+
+
+def test_retouchnet_body_neutral_gray_no_arm_banding():
+    """Body neutral-gray helper must not bleed dark hair or white dress into a sunlit arm."""
+    from app.algorithms.retouchnet_pro import _compute_body_neutral_gray, encode_neutral_gray_u8
+
+    h, w = 256, 256
+    luma = np.full((h, w), 0.08, dtype=np.float32)  # dark hair on left
+    luma[:, 160:] = 0.94  # bright white dress on right
+    skin_valid = np.zeros((h, w), dtype=np.float32)
+    # Cylindrical sunlit arm from x=80..160 (shaded left 0.45 -> sunlit right 0.92)
+    arm_grad = np.linspace(0.45, 0.92, 80, dtype=np.float32)[None, :]
+    luma[32:224, 80:160] = arm_grad
+    skin_valid[32:224, 80:160] = 1.0
+
+    g_body = _compute_body_neutral_gray(luma, skin_valid)
+    u8_arm = encode_neutral_gray_u8(g_body)[32:224, 80:160]
+
+    # Must stay tightly bounded (no 62..194 black/white split) and halo-free at hair/dress borders
+    assert int(u8_arm.min()) >= 112
+    assert int(u8_arm.max()) <= 144
+    assert abs(float(np.mean(u8_arm[:, :3])) - 128.0) <= 3.0
+    assert abs(float(np.mean(u8_arm[:, -3:])) - 128.0) <= 3.0
 
 
 @pytest.mark.skipif(

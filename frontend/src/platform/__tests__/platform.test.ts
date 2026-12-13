@@ -170,4 +170,40 @@ describe('platform/web — persistent file input', () => {
       document.querySelector('[data-testid="platform-file-input"]')?.remove();
     }
   });
+
+  it('skips navigator.vibrate before user activation to avoid browser intervention warnings', () => {
+    const web = new WebPlatform();
+    const calls: number[] = [];
+    const origVibrate = Object.getOwnPropertyDescriptor(navigator, 'vibrate');
+    const origActivation = Object.getOwnPropertyDescriptor(navigator, 'userActivation');
+
+    try {
+      Object.defineProperty(navigator, 'vibrate', {
+        configurable: true,
+        value: (ms: number) => {
+          calls.push(ms);
+          return true;
+        },
+      });
+      Object.defineProperty(navigator, 'userActivation', {
+        configurable: true,
+        value: { hasBeenActive: false },
+      });
+      web.haptic('success');
+      expect(calls).toEqual([]);
+
+      Object.defineProperty(navigator, 'userActivation', {
+        configurable: true,
+        value: { hasBeenActive: true },
+      });
+      web.haptic('success');
+      expect(calls).toEqual([12]);
+    } finally {
+      if (origVibrate) Object.defineProperty(navigator, 'vibrate', origVibrate);
+      else Reflect.deleteProperty(navigator, 'vibrate');
+      if (origActivation) Object.defineProperty(navigator, 'userActivation', origActivation);
+      else Reflect.deleteProperty(navigator, 'userActivation');
+      document.querySelector('[data-testid="platform-file-input"]')?.remove();
+    }
+  });
 });

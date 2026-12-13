@@ -15,12 +15,8 @@ spec:
               value: all
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: compute,utility
-            - name: CEIVI_MATTING_ENGINE
-              value: modnet
             - name: CEIVI_VRAM_LIMIT_MB
               value: "3000"
-            - name: CEIVI_RETOUCHFORMER_CUDA_LIMIT_MB
-              value: "3600"
             - name: CEIVI_RESIDENT_ALL
               value: "0"
             - name: CEIVI_MAX_CONCURRENT_HEAVY

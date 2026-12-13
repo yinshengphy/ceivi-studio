@@ -1435,7 +1435,7 @@ export class CeiviEngine {
       this.set1f(pFg, 'uCompositeFgOnly', 1);
       this.set1f(pFg, 'uHasPersonMask', this.hasPersonMask ? 1 : 0);
       this.set1f(pFg, 'uHasDecontamFg', decontamTex ? 1 : 0);
-      // Keep raw BiRefNet hair alpha completely untouched during anti-distortion body liquify
+      // Keep raw portrait hair alpha completely untouched during anti-distortion body liquify
       this.set1f(pFg, 'uEdgeFeather', isBgReplace || isBokeh ? (bg.edgeFeather ?? 15) / 100 : 0);
       this.set1f(pFg, 'uDecontaminate', isBgReplace ? (bg.decontaminate ?? 45) / 100 : 0);
       this.set1f(pFg, 'uBgColorMatch', isBgReplace ? (bg.colorMatch ?? 20) / 100 : 0);

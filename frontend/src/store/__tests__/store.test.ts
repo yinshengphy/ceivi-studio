@@ -69,7 +69,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       libraryLoaded: true,
       activePhoto: null,
       history: createHistory(createDefaultRecipe()),
-      serverFeatures: { deepRetouch: true },
       toasts: [],
     });
   });
@@ -152,14 +151,20 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(mattingSpy).not.toHaveBeenCalled();
       expect(useEditorStore.getState().route).toBe('editor');
 
-      // Entering background tab triggers matting lazily
-      useEditorStore.getState().setActiveTab('background');
+      // Entering tools tab (defaults to background sub-tool) triggers matting lazily
+      useEditorStore.getState().setActiveTab('tools');
+      expect(useEditorStore.getState().toolsSubTab).toBe('background');
       await vi.waitFor(() => expect(mattingSpy).toHaveBeenCalledTimes(1));
       await vi.waitFor(() => expect(useEditorStore.getState().activePhoto?.mattingStatus).toBe('ready'));
 
-      // Switching away and back does not re-fetch matting
+      // Switching sub-tools & away/back does not re-fetch matting
+      useEditorStore.getState().setToolsSubTab('crop');
+      expect(useEditorStore.getState().toolsSubTab).toBe('crop');
+      useEditorStore.getState().setToolsSubTab('erase');
+      expect(useEditorStore.getState().toolsSubTab).toBe('erase');
       useEditorStore.getState().setActiveTab('adjust');
-      useEditorStore.getState().setActiveTab('background');
+      useEditorStore.getState().setActiveTab('tools');
+      useEditorStore.getState().setToolsSubTab('background');
       expect(mattingSpy).toHaveBeenCalledTimes(1);
 
       // Auto-color applies returned parameters as an undoable step
@@ -180,7 +185,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       useEditorStore.getState().openSheet('export');
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().sheets).toEqual([]);
-      expect(useEditorStore.getState().activeTab).toBe('background');
+      expect(useEditorStore.getState().activeTab).toBe('tools');
 
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().activeTab).toBe('presets');
@@ -306,7 +311,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
         stats: null,
         aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
         mattingStatus: 'idle',
-        deepRetouchApplied: false,
       },
     });
 
@@ -415,7 +419,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
         stats: null,
         aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
         mattingStatus: 'idle',
-        deepRetouchApplied: false,
       },
     });
 
@@ -485,7 +488,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(putSpy).not.toHaveBeenCalled();
 
       await vi.waitFor(() => expect(analyzeSpy).toHaveBeenCalledTimes(1));
-      expect(analyzeSpy.mock.calls[0]?.[1]?.deepRetouch).toBe(false);
 
       // Export helper returns the in-memory original blob
       const exportBlob = await useEditorStore.getState().getActiveOriginalBlob();
@@ -653,7 +655,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
             masks: {},
           },
           mattingStatus: 'idle',
-          deepRetouchApplied: false,
         },
       });
 
@@ -950,7 +951,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
           stats: null,
           aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
           mattingStatus: 'idle',
-          deepRetouchApplied: false,
         },
       });
 
@@ -1027,7 +1027,6 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
           stats: null,
           aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
           mattingStatus: 'idle',
-          deepRetouchApplied: false,
           serverTaskId: 'tsk_orig_fail',
           serverProjectId: 'prj_1',
           serverOriginalUrl: '/api/tasks/tsk_orig_fail/files/original',
@@ -1067,7 +1066,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       sceneSummary: '自然光人像',
       sceneTags: ['portrait'],
       hasPortrait: true,
-      engine: 'colornet_promax_v4',
+      engine: 'colornet_promax_v5',
       customPresets: [
         {
           id: 'ai-rec-s0',
@@ -1076,7 +1075,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
           reason: '清透肤色 · 立体光影',
           badge: '最佳',
           style: 0,
-          engine: 'colornet_promax_v4',
+          engine: 'colornet_promax_v5',
           dualLut: true,
           lutZones: 3,
           previewGradient: 'linear-gradient(#111,#222)',
@@ -1187,7 +1186,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
         sceneSummary: '自然光人像',
         sceneTags: ['portrait'],
         hasPortrait: true,
-        engine: 'colornet_promax_v4',
+        engine: 'colornet_promax_v5',
         customPresets: [
           {
             id: 'ai-rec-s0',
@@ -1196,7 +1195,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
             reason: '清透肤色',
             badge: '最佳',
             style: 0,
-            engine: 'colornet_promax_v4',
+            engine: 'colornet_promax_v5',
             dualLut: true,
             lutZones: 3,
             previewGradient: '',

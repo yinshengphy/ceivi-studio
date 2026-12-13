@@ -391,10 +391,8 @@ export interface EditRecipe {
     amount: number;
     touched: string[];
   };
-  /** Per-photo AI analysis preferences (re-applied when the photo is reopened). */
-  ai?: {
-    deepRetouch?: boolean;
-  };
+  /** Reserved extensible per-photo AI metadata bag (retained for backwards recipe compatibility). */
+  ai?: Record<string, unknown>;
 }
 
 /**
@@ -698,9 +696,8 @@ export interface HealthResponse {
   face_parsing_engine?: string;
   pose_engine?: string;
   inpaint_engine?: string;
-  /** Optional capability flags (e.g. RetouchFormer, Pro models, /free trial). */
+  /** Capability flags (Pro-Max models, /free trial). */
   features?: {
-    deepRetouch?: boolean;
     proColor?: boolean;
     proParseMatte?: boolean;
     proRetouch?: boolean;

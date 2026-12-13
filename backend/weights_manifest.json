@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "1.2",
+  "schemaVersion": "2.0",
   "appVersion": "3.0.0",
-  "note": "Pinned SHA-256 integrity manifest for all 100% commercial-safe open-source weights (MIT / Apache-2.0). Verified at download and model load when CEIVI_VERIFY_WEIGHT_SHA256=1 (default).",
+  "note": "Pinned SHA-256 integrity manifest for the 4 required open-source single-purpose weights (MIT / Apache-2.0). All legacy/fallback models have been removed. Verified strictly at download and load when CEIVI_VERIFY_WEIGHT_SHA256=1 (default).",
   "models": {
     "mediapipe_face_landmarker": {
       "filename": "face_landmarker.task",
@@ -9,86 +9,6 @@
       "sha256": "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
       "license": "Apache-2.0",
       "url": "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-      "autoDownload": true
-    },
-    "mediapipe_selfie_multiclass": {
-      "filename": "selfie_multiclass_256x256.tflite",
-      "sizeBytes": 16371837,
-      "sha256": "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0",
-      "license": "Apache-2.0",
-      "url": "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
-      "autoDownload": true
-    },
-    "ben2_matting": {
-      "filename": "ben2_base.onnx",
-      "sizeBytes": 222932053,
-      "sha256": "22cea62108ff53b7ccc20f7a008bf30494228d84b1687f29ecbe76936a998101",
-      "license": "MIT",
-      "url": "https://huggingface.co/PramaLLC/BEN2/resolve/main/BEN2_Base.onnx",
-      "autoDownload": true
-    },
-    "birefnet_matting": {
-      "filename": "birefnet_matting.onnx",
-      "sizeBytes": 940840787,
-      "sha256": "f0843e38f6a4e88efc8c5fad4178ad7ed6c818346ce12f82e7b579324fe7e0c5",
-      "license": "MIT",
-      "url": "https://huggingface.co/emrikol/birefnet-matting-onnx/resolve/main/birefnet-matting.onnx",
-      "autoDownload": false
-    },
-    "birefnet_lite_matting": {
-      "filename": "birefnet_lite.onnx",
-      "sizeBytes": 224005088,
-      "sha256": "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
-      "license": "MIT",
-      "url": "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model.onnx",
-      "autoDownload": true
-    },
-    "easyportrait_face_parsing": {
-      "filename": "easyportrait_fpn_r50_512.onnx",
-      "sizeBytes": 113933593,
-      "sha256": "cc5e9ce11c8e51b00b2975ba24c560b82d298d428b8c4ee4d15e9d005d567d15",
-      "license": "Apache-2.0",
-      "url": "https://huggingface.co/sadzip/EasyPortrait-ONNX/resolve/main/fpn_resnet50_fp_512.onnx",
-      "autoDownload": true
-    },
-    "migan_inpaint": {
-      "filename": "migan_pipeline_v2.onnx",
-      "sizeBytes": 28079181,
-      "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
-      "license": "MIT",
-      "url": "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx",
-      "autoDownload": true
-    },
-    "abpn_retouch_generator": {
-      "filename": "retouch_generator.onnx",
-      "sizeBytes": 53567920,
-      "sha256": "84eecf2a3b46e58c02820c7ae5d90aa45c95435d7342636451e7da17004d4a4e",
-      "license": "Apache-2.0",
-      "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/pytorch_model.pt",
-      "autoDownload": false
-    },
-    "abpn_local_detection": {
-      "filename": "local_detection.onnx",
-      "sizeBytes": 72134598,
-      "sha256": "9436fafa0b5d8e476c32dedd2b9279b453e0c386b854e5063d3ce4193001256d",
-      "license": "Apache-2.0",
-      "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/joint_20210926.pth",
-      "autoDownload": false
-    },
-    "abpn_local_inpainting": {
-      "filename": "local_inpainting.onnx",
-      "sizeBytes": 144272586,
-      "sha256": "07b2c727efa6faa204db23212e15a1c40d09aec091ca53ea87b303cd94bf9684",
-      "license": "Apache-2.0",
-      "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/joint_20210926.pth",
-      "autoDownload": false
-    },
-    "lama_inpaint": {
-      "filename": "lama_fp32.onnx",
-      "sizeBytes": 208044816,
-      "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
-      "license": "Apache-2.0",
-      "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
       "autoDownload": true
     },
     "modnet_portrait_matting": {
@@ -99,27 +19,21 @@
       "url": "https://huggingface.co/onnx-community/modnet-webnn/resolve/main/onnx/model.onnx",
       "autoDownload": true
     },
-    "retouchformer": {
-      "filename": "retouchformer_fp32.onnx",
-      "sizeBytes": 697709727,
-      "sha256": "200b8c4e0b238a07adeed386df8cf366a04caa68e0852ba95e28e0b8c264a45d",
+    "migan_inpaint": {
+      "filename": "migan_pipeline_v2.onnx",
+      "sizeBytes": 28079181,
+      "sha256": "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
       "license": "MIT",
-      "url": null,
-      "optional": true,
-      "autoDownload": false,
-      "note": "Optional deep retouch model exported offline via backend/tools/retouchformer/export_onnx.py or `python3 backend/download_weights.py --with-retouchformer --retouchformer-python <torch-python>`. Pass --update-manifest / --retouchformer-repin if exported with a different PyTorch version.",
-      "variants": {
-        "fp32": {
-          "filename": "retouchformer_fp32.onnx",
-          "sizeBytes": 697709727,
-          "sha256": "200b8c4e0b238a07adeed386df8cf366a04caa68e0852ba95e28e0b8c264a45d"
-        },
-        "fp16": {
-          "filename": "retouchformer_fp16.onnx",
-          "sizeBytes": 363840035,
-          "sha256": "ee5e2c48881c793c669c063b72f5d08fd0e13da59974c4e37879af870fc2ac09"
-        }
-      }
+      "url": "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx",
+      "autoDownload": true
+    },
+    "lama_inpaint": {
+      "filename": "lama_fp32.onnx",
+      "sizeBytes": 208044816,
+      "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+      "license": "Apache-2.0",
+      "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+      "autoDownload": true
     }
   }
 }

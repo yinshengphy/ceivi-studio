@@ -5,7 +5,6 @@ import {
   Droplet,
   Eye,
   Focus,
-  Loader2,
   Smile,
   Sparkles,
   Sun,
@@ -14,7 +13,7 @@ import {
   Waves,
 } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
-import { Slider, Toggle, ToolChipRow, type ToolChipItem } from '../../ui';
+import { Slider, ToolChipRow, type ToolChipItem } from '../../ui';
 import {
   BEAUTY_TOOLS,
   DEFAULT_AUTO_AMOUNT,
@@ -40,15 +39,11 @@ const TOOL_ICONS: Record<BeautyToolId, React.ReactNode> = {
 export const BeautyTab: React.FC = () => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
-  const serverFeatures = useEditorStore((s) => s.serverFeatures);
-  const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const setBeautyToolValue = useEditorStore((s) => s.setBeautyToolValue);
   const clearBeauty = useEditorStore((s) => s.clearBeauty);
-  const toggleDeepRetouch = useEditorStore((s) => s.toggleDeepRetouch);
   const triggerEffectFeedback = useEditorStore((s) => s.triggerEffectFeedback);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
-  const addToast = useEditorStore((s) => s.addToast);
 
   const beautyActive = isBeautyActive(recipe);
   const [selectedId, setSelectedId] = useState<BeautyToolId>(() =>
@@ -68,10 +63,6 @@ export const BeautyTab: React.FC = () => {
     BEAUTY_TOOLS[0];
   const isNoneSelected = activeTool.id === 'none';
   const currentValue = getBeautyToolValue(recipe, activeTool);
-
-  const deepEnabled = Boolean(recipe.ai?.deepRetouch);
-  const deepAvailable = serverFeatures.deepRetouch;
-  const deepLoading = aiTaskLoading === 'deepRetouch';
 
   const facesCount = activePhoto?.aiAssets.faces.length ?? 0;
   const analysisReady = activePhoto?.aiAssets.status === 'ready';
@@ -125,36 +116,6 @@ export const BeautyTab: React.FC = () => {
           </p>
         )}
       </div>
-
-      {/* Deep retouch pill toggle (hidden in /free guest mode where RetouchFormer eviction is disabled) */}
-      {!activePhoto?.freeTrial && (
-        <div className="flex justify-center px-4">
-          <div
-            data-testid="deep-retouch-pill"
-            onClick={() => {
-              if (!deepAvailable) {
-                addToast('info', '服务端未启用深度祛瑕模型（RetouchFormer），当前使用标准祛瑕');
-              }
-            }}
-            className="inline-flex items-center gap-3 px-4 py-1.5 rounded-full bg-[#1C1E24] border border-white/[0.08]"
-          >
-            <span className="text-[14px] text-[#ECEEF2] flex items-center gap-1.5">
-              <span>智能祛瑕 · 深度</span>
-              {deepLoading && <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />}
-              {!deepAvailable && (
-                <span className="text-[12px] text-[#7E8594]">(服务未启用)</span>
-              )}
-            </span>
-            <Toggle
-              checked={deepEnabled && deepAvailable}
-              disabled={!deepAvailable || deepLoading}
-              label="智能祛瑕 · 深度"
-              onChange={(next) => void toggleDeepRetouch(next)}
-              testId="deep-retouch-toggle"
-            />
-          </div>
-        </div>
-      )}
 
       {/* Tool chips */}
       <ToolChipRow

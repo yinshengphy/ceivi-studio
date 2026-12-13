@@ -1,19 +1,13 @@
-"""L2 Portrait Retouching Delta Generators.
+"""Anatomical Neck & Crease Wrinkle Delta Helper.
 
-Produces Ceivi Studio L2 skin/portrait retouch textures:
-1. neutralGrayDelta: 128-centered Soft-Light map that evens out mid-frequency
-   skin shadow/highlight blotches while leaving fine pores 100% intact.
-2. blemishDelta: Full-strength RGB image with automatic acne, erythema, freckle,
-   and specular oil-shine removal inside skin regions (ABPN local detect + inpaint).
-3. wrinkleDelta: Full-strength RGB image with targeted reduction of dark circles
-   (undereye), nasolabial folds, forehead lines, crow's feet, and neck creases.
-4. deepRetouchDelta (optional): RetouchFormer mask-guided low-frequency fusion
-   built on top of blemishDelta when `deep_retouch=true` is requested.
+Complements `RetouchNet-Commercial` 768px (which handles all facial neutral-gray, blemish, and
+anatomical undereye/nasolabial/forehead retouching) by providing outside-face-ROI neck crease
+smoothing. All legacy ABPN and RetouchFormer wrappers have been permanently removed.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import cv2
 import numpy as np
@@ -28,76 +22,28 @@ def _avg_face_size_px(faces: List[Dict[str, Any]], w: int, h: int) -> float:
     return float(max(48.0, np.mean(sizes)))
 
 
-def generate_neutral_gray_delta(
-    rgb: np.ndarray,
-    masks: Dict[str, np.ndarray],
-    faces: List[Dict[str, Any]],
-) -> np.ndarray:
-    """Strictly run Alibaba DAMO ABPN (CVPR 2022) neural Pegtop Soft-Light Neutral-Gray map (zero fallback)."""
-    from app.algorithms.abpn_skin import run_abpn_neutral_gray
-
-    return run_abpn_neutral_gray(rgb, faces, masks)
-
-
-def generate_blemish_delta(
-    rgb: np.ndarray,
-    masks: Dict[str, np.ndarray],
-    faces: List[Dict[str, Any]],
-    neutral_gray_u8: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """Strictly run Alibaba DAMO ABPN neural local detection + inpainting ONNX (zero fallback)."""
-    from app.algorithms.abpn_skin import run_abpn_local_blemish
-
-    return run_abpn_local_blemish(rgb, faces, masks, neutral_gray_u8=neutral_gray_u8)
-
-
-def generate_deep_retouch_delta(
-    base_rgb: np.ndarray,
-    masks: Dict[str, np.ndarray],
-    faces: List[Dict[str, Any]],
-    strength: float = 0.6,
-):
-    """Optional RetouchFormer (AAAI 2024) mask-guided low-frequency deep retouch.
-
-    `base_rgb` is the ABPN-cleaned image (the blemishDelta result, i.e. after ABPN local repair +
-    neutral-gray spot blend). Returns a `DeepRetouchResult` whose `.rgb` is a full-strength RGB image
-    with the same semantics as blemishDelta (drop-in alternative) and `.imperfection_mask` the
-    full-resolution soft imperfection mask (can drive ABPN local inpainting via `guide_mask`).
-    """
-    from app.algorithms.retouchformer_skin import run_retouchformer_fusion
-
-    return run_retouchformer_fusion(base_rgb, faces, masks, strength=strength)
-
-
 def generate_wrinkle_delta(
     rgb: np.ndarray,
     masks: Dict[str, np.ndarray],
     faces: List[Dict[str, Any]],
 ) -> np.ndarray:
-    """Generate full-strength wrinkle & dark-circle reduction RGB image.
-
-    Applies targeted luminance lifting + discoloration neutralization + crease smoothing
-    on undereye, nasolabial, forehead, crow's feet, and neck zones.
-    """
+    """Generate full-strength anatomical crease & neck-ring reduction RGB image."""
     h, w = rgb.shape[:2]
     face_px = _avg_face_size_px(faces, w, h)
 
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
     L, A, B = lab[:, :, 0].copy(), lab[:, :, 1].copy(), lab[:, :, 2].copy()
 
-    # Smooth reference skin surface (mid-scale guided filter)
     r_smooth = max(6, int(round(face_px * 0.055)))
     L_norm = L / 255.0
     L_smooth = fast_guided_filter(L_norm, L_norm, radius=r_smooth, eps=0.012, subsample=2) * 255.0
     A_smooth = cv2.GaussianBlur(A, (0, 0), max(3.0, face_px * 0.04))
     B_smooth = cv2.GaussianBlur(B, (0, 0), max(3.0, face_px * 0.04))
 
-    # Fine pores to keep natural skin realism
     r_pore = max(2, int(round(face_px * 0.009)))
     L_fine = fast_guided_filter(L_norm, L_norm, radius=r_pore, eps=0.0015, subsample=1) * 255.0
     pores = (L - L_fine) * 0.55
 
-    # Build crow's feet mask near outer eye corners
     crows_feet = np.zeros((h, w), dtype=np.float32)
     for face in faces:
         kps = face.get("keyPoints", {})
@@ -115,20 +61,16 @@ def generate_wrinkle_delta(
     crows_feet = feather_mask(crows_feet, max(3, int(round(face_px * 0.03))))
     crows_feet *= masks.get("faceSkin", np.ones((h, w), dtype=np.float32)) * (1.0 - masks.get("eyes", 0.0))
 
-    # 1) Undereye dark circles: lift dark crescent shadows & neutralize cool/purplish cast
     ue = masks.get("undereye", np.zeros((h, w), dtype=np.float32))
     if ue.max() > 0.05:
-        # Compare undereye luminance to broader cheek neighborhood
         L_cheek = cv2.GaussianBlur(L, (0, 0), max(8.0, face_px * 0.11))
         A_cheek = cv2.GaussianBlur(A, (0, 0), max(8.0, face_px * 0.11))
         B_cheek = cv2.GaussianBlur(B, (0, 0), max(8.0, face_px * 0.11))
         dark_deficit = np.maximum(0.0, L_cheek - L)
         L = L + ue * (np.minimum(24.0, dark_deficit * 0.85) + np.maximum(0.0, L_smooth - L) * 0.45)
-        # Harmonize color cast toward adjacent cheek skin
         A = A + ue * (A_cheek - A) * 0.55
         B = B + ue * (B_cheek - B) * 0.55
 
-    # 2) Nasolabial folds: lift dark fold valley + smooth crease transition
     nl = masks.get("nasolabial", np.zeros((h, w), dtype=np.float32))
     if nl.max() > 0.05:
         valley = np.maximum(0.0, L_smooth - L)
@@ -136,7 +78,6 @@ def generate_wrinkle_delta(
         A = A + nl * (A_smooth - A) * 0.40
         B = B + nl * (B_smooth - B) * 0.40
 
-    # 3) Forehead lines & Crow's feet: suppress horizontal/radial wrinkle troughs while keeping pores
     fh = masks.get("forehead", np.zeros((h, w), dtype=np.float32))
     line_zone = np.clip(np.maximum(fh, crows_feet), 0.0, 1.0)
     if line_zone.max() > 0.05:
@@ -146,7 +87,6 @@ def generate_wrinkle_delta(
         A = A + line_zone * (A_smooth - A) * 0.35
         B = B + line_zone * (B_smooth - B) * 0.35
 
-    # 4) Neck creases: vertical smoothing specifically targets horizontal neck rings
     nk = masks.get("neck", np.zeros((h, w), dtype=np.float32))
     if nk.max() > 0.05:
         k_vert = max(7, int(round(face_px * 0.09)) | 1)
@@ -161,7 +101,6 @@ def generate_wrinkle_delta(
     lab[:, :, 2] = np.clip(B, 0, 255)
     out_rgb = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
 
-    # Strictly guard eyes, eyebrows, lips, teeth
     protect = np.clip(
         masks.get("eyes", 0.0) * 1.4
         + masks.get("eyebrows", 0.0) * 1.2

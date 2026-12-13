@@ -87,11 +87,17 @@ patches:
             sys.path.insert(0, "/app/backend")
             from core.device import DEVICE_INFO, required_model_names_for_device
             from core.model_manager import model_manager
+            from core.pro_models import REQUIRED_PRO_MODELS, pro_model_manager
             expected = set(required_model_names_for_device(DEVICE_INFO))
             invalid = []
             for name in sorted(expected):
                 path = model_manager.weight_path(name)
                 if path.is_file() and model_manager.verify_weight_integrity(name, path):
+                    print(f"Verified {name}", flush=True)
+                else:
+                    invalid.append(name)
+            for name in REQUIRED_PRO_MODELS:
+                if pro_model_manager.is_weight_ready(name):
                     print(f"Verified {name}", flush=True)
                 else:
                     invalid.append(name)

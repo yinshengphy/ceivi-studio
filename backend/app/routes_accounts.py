@@ -7,7 +7,7 @@ import mimetypes
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -70,12 +70,10 @@ class TaskUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=160)
     recipe: Optional[Dict[str, Any]] = Field(default=None)
     aiAssets: Optional[Dict[str, Any]] = Field(default=None)
-    deepRetouchApplied: Optional[bool] = Field(default=None)
 
 
 class TaskAnalyzeRequest(BaseModel):
-    deepRetouch: bool = Field(default=False)
-    deepStrength: float = Field(default=0.6, ge=0.0, le=1.0)
+    pass
 
 
 # ---------------------------------------------------------------------------
@@ -337,8 +335,6 @@ def create_project_tasks(
     project_id: str,
     request: Request,
     images: List[UploadFile] = File(...),
-    deep_retouch: Optional[str] = Form(default=None),
-    deep_strength: Optional[str] = Form(default=None),
 ) -> Dict[str, Any]:
     """Upload 1..N images into a project and immediately queue ALL for GPU portrait analysis."""
     auth = _current_auth(request)
@@ -351,14 +347,6 @@ def create_project_tasks(
     max_batch = ceivi_env_int("MAX_BATCH_UPLOAD_FILES", 30)
     if len(images) > max_batch:
         raise HTTPException(status_code=400, detail=f"单次最多导入 {max_batch} 张照片")
-
-    want_deep = str(deep_retouch or "").strip().lower() in ("1", "true", "yes", "on")
-    strength = 0.6
-    if deep_strength not in (None, ""):
-        try:
-            strength = max(0.0, min(1.0, float(deep_strength)))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="Invalid deep_strength") from exc
 
     used_bytes, quota_bytes = accounts_repo.get_user_storage_usage(auth.user_id)
     created: List[Dict[str, Any]] = []
@@ -399,8 +387,8 @@ def create_project_tasks(
                 proxy_path=stored.proxy_rel,
                 thumb_path=stored.thumb_rel,
                 file_bytes=stored.total_bytes,
-                deep_retouch_requested=want_deep,
-                deep_retouch_strength=strength,
+                deep_retouch_requested=False,
+                deep_retouch_strength=0.0,
                 initial_status="queued",
             )
             created.append(task)
@@ -436,7 +424,6 @@ def update_task(task_id: str, body: TaskUpdateRequest, request: Request) -> Dict
         name=body.name,
         recipe=body.recipe,
         ai_assets=body.aiAssets,
-        deep_retouch_applied=body.deepRetouchApplied,
     )
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -455,13 +442,18 @@ def delete_task(task_id: str, request: Request) -> Dict[str, Any]:
 
 
 @router.post("/tasks/{task_id}/analyze")
-def requeue_task(task_id: str, body: TaskAnalyzeRequest, request: Request) -> Dict[str, Any]:
+def requeue_task(
+    task_id: str,
+    request: Request,
+    body: Optional[TaskAnalyzeRequest] = None,
+) -> Dict[str, Any]:
+    _ = body
     auth = _current_auth(request)
     task = accounts_repo.requeue_task_analysis(
         auth.user_id,
         task_id,
-        deep_retouch=body.deepRetouch,
-        deep_strength=body.deepStrength,
+        deep_retouch=False,
+        deep_strength=0.0,
     )
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在")

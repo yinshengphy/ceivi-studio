@@ -29,12 +29,6 @@ patches:
         path: /data/NVIDIA_DRIVER_CAPABILITIES
         value: "compute,utility"
       - op: replace
-        path: /data/CEIVI_MATTING_ENGINE
-        value: "auto"
-      - op: replace
-        path: /data/CEIVI_PREFER_FP16
-        value: "1"
-      - op: replace
         path: /data/CEIVI_CUDNN_CONV_ALGO_SEARCH
         value: "auto"
       - op: replace

@@ -55,12 +55,34 @@ def account_env(monkeypatch, tmp_path):
     accounts_repo.ensure_bootstrap_admin()
 
     # Stub heavy ML pipeline stages for deterministic fast task worker execution
-    def fake_seg(rgb):
+    from app.algorithms.retouchnet_pro import RetouchNetProResult
+
+    def fake_pm_full(rgb):
         h, w = rgb.shape[:2]
         z = np.zeros((h, w), np.float32)
-        return {"hair": z, "person": np.ones((h, w), np.float32)}
+        ones = np.ones((h, w), np.float32)
+        return {
+            "hair": z,
+            "person": ones,
+            "alpha": ones,
+            "bg": z,
+            "clothes": z,
+            "faceSkin": ones,
+            "faceSkinRaw": ones,
+            "bodySkin": z,
+            "neck": z,
+            "eyes": z,
+            "eyebrows": z,
+            "lips": z,
+            "teeth": z,
+            "glasses": z,
+            "glassesFrame": z,
+            "glassesLens": z,
+            "ears": z,
+            "zones": np.stack([ones, z, z], axis=0),
+        }
 
-    def fake_masks(rgb, faces, **kw):
+    def fake_masks(rgb, faces, pm_seg):
         h, w = rgb.shape[:2]
         ones = np.ones((h, w), np.float32)
         zeros = np.zeros((h, w), np.float32)
@@ -68,19 +90,35 @@ def account_env(monkeypatch, tmp_path):
             "person": ones,
             "skin": ones,
             "faceSkin": ones,
+            "bodySkin": zeros,
+            "hair": zeros,
+            "clothes": zeros,
+            "background": zeros,
             "eyes": zeros,
             "eyebrows": zeros,
             "lips": zeros,
             "teeth": zeros,
-            "hair": zeros,
+            "undereye": zeros,
+            "nasolabial": zeros,
+            "forehead": zeros,
+            "neck": zeros,
         }
 
-    monkeypatch.setattr(main_mod, "segment_selfie_multiclass", fake_seg)
+    monkeypatch.setattr(main_mod, "run_parsematte_full", fake_pm_full)
+    monkeypatch.setattr(main_mod, "refine_parsematte_small_faces", lambda rgb, seg, faces: seg)
     monkeypatch.setattr(main_mod, "detect_faces", lambda rgb, hair_mask=None, **kwargs: [])
-    monkeypatch.setattr(main_mod, "build_semantic_masks", fake_masks)
-    monkeypatch.setattr(main_mod, "generate_neutral_gray_delta", lambda rgb, masks, faces: np.full_like(rgb, 128))
-    monkeypatch.setattr(main_mod, "generate_blemish_delta", lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy())
-    monkeypatch.setattr(main_mod, "generate_wrinkle_delta", lambda rgb, masks, faces: rgb.copy())
+    monkeypatch.setattr(main_mod, "build_semantic_masks_parsematte", fake_masks)
+    monkeypatch.setattr(
+        main_mod,
+        "run_retouchnet_pro",
+        lambda rgb, masks, faces, **kwargs: RetouchNetProResult(
+            neutral_gray_u8=np.full_like(rgb, 128),
+            blemish_rgb_u8=rgb.copy(),
+            wrinkle_rgb_u8=rgb.copy(),
+            imperfection_mask=np.zeros(rgb.shape[:2], dtype=np.float32),
+            faces_processed=0,
+        ),
+    )
 
     task_worker._analyzer = main_mod._analyze_persisted_task
 

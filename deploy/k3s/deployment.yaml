@@ -33,14 +33,13 @@ spec:
         fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      # First-boot weight sync + strict SHA-256 verification against /app/backend/weights_manifest.json.
-      # Pre-exported ABPN ONNX files (retouch_generator/local_detection/local_inpainting) are required in PVC;
-      # optional RetouchFormer ONNX (retouchformer_fp32.onnx / retouchformer_fp16.onnx) enables `features.deepRetouch`.
+      # First-boot weight sync + strict SHA-256 verification for all 4 open-source models (MediaPipe Face,
+      # MODNet, MI-GAN v2, LaMa) in PVC + 3 baked Pro-Max models (ColorNet v5, Parse-Pro-Max, RetouchNet-Commercial).
       initContainers:
         - name: weights-bootstrap
           image: ceivi-studio:3.0.0-cpu-amd64
           imagePullPolicy: IfNotPresent
-          command: ["python3", "/app/backend/download_weights.py", "--with-lama", "--with-modnet"]
+          command: ["python3", "/app/backend/download_weights.py"]
           envFrom:
             - configMapRef:
                 name: ceivi-config

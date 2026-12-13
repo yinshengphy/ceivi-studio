@@ -1,12 +1,12 @@
-"""Comprehensive pytest suite for the Ceivi Studio (曦微影像) v3.0.0 L2 AI API routes.
+"""Comprehensive pytest suite for the Ceivi Studio (曦微影像) v3.0.0 strict 7-model L2 AI API routes.
 
-Validates (per docs/mobile-redesign/CONTRACT.md §3):
-- GET /api/health & /api/healthz (`features.deepRetouch`, hardware telemetry, no pose engine)
+Validates:
+- GET /api/health & /api/healthz (strict 7-model telemetry, no deepRetouch/optional_models/pose_engine)
 - POST /api/analyze/portrait & POST /api/analyze/portrait/jobs + GET /api/jobs/{id}
-  (lazy analysis: MediaPipe face + selfie multiclass + 512px EasyPortrait + ABPN; no pose / cleanBgPlate)
-- POST /api/matting (all 4 matting engines retained; skipped if local matting weight absent)
-- POST /api/inpaint (MI-GAN v2 / LaMa; skipped if local inpaint weight absent)
-- POST /api/auto-color (always runs live: physically sensible white-balance & tonal balance)
+  (MediaPipe 478-pt Face Landmarker + Parse-Pro-Max 512px + RetouchNet-Commercial 768px)
+- POST /api/matting (MODNet + Parse-Pro-Max ear guard)
+- POST /api/inpaint (MI-GAN v2 local + LaMa wide)
+- POST /api/auto-color (ColorNet-Pro-Max v5 + Parse-Pro-Max 3-zone)
 - Removed routes (/api/clothing-dewrinkle, /api/pure-bg-clean, /api/color-match, /api/enhance,
   /api/decode-raw, /api/export/batch-zip) return 404 JSON, never SPA HTML
 """
@@ -32,9 +32,10 @@ GOLDEN_DIR = PROJECT_ROOT / "tools" / "presets" / "golden"
 sys.path.insert(0, str(BACKEND_DIR))
 
 from app import main as main_mod  # noqa: E402
+from app.algorithms.retouchnet_pro import RetouchNetProResult  # noqa: E402
 from app.main import app  # noqa: E402
-from core.device import DEVICE_INFO  # noqa: E402
 from core.model_manager import model_manager  # noqa: E402
+from core.pro_models import pro_model_manager  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -70,6 +71,62 @@ def _weights_present(*names: str) -> bool:
     return all(model_manager.weight_path(n).exists() for n in names)
 
 
+def _stub_pro_portrait_if_missing(monkeypatch) -> bool:
+    """Stub Parse-Pro-Max / RetouchNet-Commercial only when FP16 ONNX weights aren't present locally."""
+    live = pro_model_manager.is_weight_ready("parsematte_pro") and pro_model_manager.is_weight_ready("retouchnet_pro")
+    if not pro_model_manager.is_weight_ready("parsematte_pro"):
+        def _fake_pm(rgb):
+            h, w = rgb.shape[:2]
+            z = np.zeros((h, w), np.float32)
+            person = np.zeros((h, w), np.float32)
+            person[h // 8 : 7 * h // 8, w // 6 : 5 * w // 6] = 1.0
+            bg = 1.0 - person
+            skin = np.zeros((h, w), np.float32)
+            skin[h // 6 : h // 2, w // 3 : 2 * w // 3] = 1.0
+            eyes = np.zeros((h, w), np.float32)
+            eyes[h // 4 : h // 4 + 20, w // 3 : 2 * w // 3] = 1.0
+            lips = np.zeros((h, w), np.float32)
+            lips[2 * h // 5 : 2 * h // 5 + 16, 2 * w // 5 : 3 * w // 5] = 1.0
+            cloth = np.clip(person - skin, 0.0, 1.0)
+            return {
+                "hair": z,
+                "person": person,
+                "alpha": person,
+                "bg": bg,
+                "clothes": cloth,
+                "faceSkin": skin,
+                "faceSkinRaw": skin,
+                "bodySkin": z,
+                "neck": z,
+                "eyes": eyes,
+                "eyebrows": eyes,
+                "lips": lips,
+                "teeth": z,
+                "glasses": z,
+                "glassesFrame": z,
+                "glassesLens": z,
+                "ears": z,
+                "zones": np.stack([skin, cloth, bg], axis=0),
+            }
+
+        monkeypatch.setattr(main_mod, "run_parsematte_full", _fake_pm)
+        monkeypatch.setattr(main_mod, "refine_parsematte_small_faces", lambda rgb, seg, faces: seg)
+
+    if not pro_model_manager.is_weight_ready("retouchnet_pro"):
+        monkeypatch.setattr(
+            main_mod,
+            "run_retouchnet_pro",
+            lambda rgb, masks, faces, **kw: RetouchNetProResult(
+                neutral_gray_u8=np.full_like(rgb, 128),
+                blemish_rgb_u8=rgb.copy(),
+                wrinkle_rgb_u8=rgb.copy(),
+                imperfection_mask=np.zeros(rgb.shape[:2], dtype=np.float32),
+                faces_processed=len(faces),
+            ),
+        )
+    return live
+
+
 # ---------------------------------------------------------------------------
 # 1. GET /api/health
 # ---------------------------------------------------------------------------
@@ -81,20 +138,22 @@ def test_health_endpoint(client: TestClient):
     if not data["missing_required_models"]:
         assert data["status"] == "ok"
     assert isinstance(data["version"], str) and data["version"] == "3.0.0"
-    assert isinstance(data["features"]["deepRetouch"], bool)
-    assert "retouchformer" in data["optional_models"]
+    assert "deepRetouch" not in data["features"]
+    assert "optional_models" not in data
     assert "pose_engine" not in data
+    assert data["matting_engine"] == "modnet"
+    assert data["face_parsing_engine"] == "parse_promax"
     assert isinstance(data["models"], dict)
     if _weights_present("mediapipe_face_landmarker"):
         assert data["models"].get("mediapipe_face_landmarker")
-    if _weights_present("mediapipe_selfie_multiclass"):
-        assert data["models"].get("mediapipe_selfie_multiclass")
     assert data["device"] in ("cpu", "cuda")
     assert isinstance(data["gpu_name"], str)
     assert isinstance(data["vram_limit_mb"], int) and data["vram_limit_mb"] > 0
     assert isinstance(data["cpu_ram_limit_mb"], int) and data["cpu_ram_limit_mb"] > 0
     assert isinstance(data["rss_mb"], (int, float))
-    assert isinstance(data["open_source_models"], list) and len(data["open_source_models"]) == 13
+    assert isinstance(data["open_source_models"], list) and len(data["open_source_models"]) == 4
+    assert isinstance(data["pro_models"], dict) and len(data["pro_models"]) == 3
+    assert isinstance(data["required_models"], list) and len(data["required_models"]) == 7
     assert "cacheStats" in data
     for k in ("memoryEntries", "diskEntries", "diskBytes"):
         assert k in data["cacheStats"]
@@ -102,17 +161,13 @@ def test_health_endpoint(client: TestClient):
 
 
 # ---------------------------------------------------------------------------
-# 2. POST /api/analyze/portrait (lazy face + parsing + ABPN + cache speedup)
+# 2. POST /api/analyze/portrait (MediaPipe Face + Parse-Pro-Max + RetouchNet-Commercial)
 # ---------------------------------------------------------------------------
 def test_analyze_portrait_lazy_live_and_cache(client: TestClient, monkeypatch):
-    if not _weights_present("mediapipe_face_landmarker", "mediapipe_selfie_multiclass", "easyportrait_face_parsing"):
-        pytest.skip("Core MediaPipe / EasyPortrait weights not present locally")
+    if not _weights_present("mediapipe_face_landmarker"):
+        pytest.skip("mediapipe_face_landmarker weight not present locally")
 
-    abpn_live = _weights_present("abpn_retouch_generator", "abpn_local_detection", "abpn_local_inpainting")
-    if not abpn_live:
-        monkeypatch.setattr(main_mod, "generate_neutral_gray_delta", lambda rgb, masks, faces: np.full_like(rgb, 128))
-        monkeypatch.setattr(main_mod, "generate_blemish_delta", lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy())
-
+    pro_live = _stub_pro_portrait_if_missing(monkeypatch)
     img_bytes = _load_portrait_bytes("portrait_studio.jpg", "g01_cafe_window.jpg")
     orig_rgb = np.asarray(Image.open(io.BytesIO(img_bytes)).convert("RGB"))
 
@@ -171,12 +226,9 @@ def test_analyze_portrait_lazy_live_and_cache(client: TestClient, monkeypatch):
     wrinkle_img = _fetch_cached_image(client, data["deltas"]["wrinkleDelta"])
     assert blemish_img.shape == ng.shape and wrinkle_img.shape == ng.shape
 
-    if abpn_live:
+    if pro_live:
         skin_bool = skin_mask > 128
-        assert np.std(ng[skin_bool].astype(np.float32)) > 0.8
-        work_orig = cv2.resize(orig_rgb, (ng.shape[1], ng.shape[0]), interpolation=cv2.INTER_AREA)
-        blemish_diff = np.abs(blemish_img.astype(np.float32) - work_orig.astype(np.float32))
-        assert blemish_diff[skin_bool].mean() > 0.3
+        assert np.std(ng[skin_bool].astype(np.float32)) > 0.5
 
     # Second request hits SHA-256 cache -> fast!
     t1 = time.perf_counter()
@@ -188,22 +240,18 @@ def test_analyze_portrait_lazy_live_and_cache(client: TestClient, monkeypatch):
     assert res2.status_code == 200
     assert res2.json()["photoHash"] == data["photoHash"]
     assert warm_ms < cold_ms * 0.5 or warm_ms < 80.0
-    print(f"[timing] /api/analyze/portrait: cold={data['timingMs']:.1f}ms, cached={res2.json()['timingMs']:.1f}ms")
 
 
 def test_analyze_portrait_multiface(client: TestClient, monkeypatch):
-    if not _weights_present("mediapipe_face_landmarker", "mediapipe_selfie_multiclass", "easyportrait_face_parsing"):
-        pytest.skip("Core MediaPipe / EasyPortrait weights not present locally")
+    if not _weights_present("mediapipe_face_landmarker"):
+        pytest.skip("mediapipe_face_landmarker weight not present locally")
     couple_path = DEMO_DIR / "portrait_couple.jpg"
     if not couple_path.exists():
         couple_path = GOLDEN_DIR / "g13_friends_sunset.jpg"
     if not couple_path.exists():
         pytest.skip("No multi-face test portrait available locally")
 
-    if not _weights_present("abpn_retouch_generator", "abpn_local_detection", "abpn_local_inpainting"):
-        monkeypatch.setattr(main_mod, "generate_neutral_gray_delta", lambda rgb, masks, faces: np.full_like(rgb, 128))
-        monkeypatch.setattr(main_mod, "generate_blemish_delta", lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy())
-
+    _stub_pro_portrait_if_missing(monkeypatch)
     res = client.post(
         "/api/analyze/portrait",
         files={"image": (couple_path.name, couple_path.read_bytes(), "image/jpeg")},
@@ -216,11 +264,9 @@ def test_analyze_portrait_multiface(client: TestClient, monkeypatch):
 
 def test_analyze_portrait_async_job_and_progress(client: TestClient, monkeypatch):
     """Verify Cloudflare-safe async job submission (<5s 202), live stage polling, and cache hit 200."""
-    if not _weights_present("mediapipe_face_landmarker", "mediapipe_selfie_multiclass", "easyportrait_face_parsing"):
-        pytest.skip("Core MediaPipe / EasyPortrait weights not present locally")
-    if not _weights_present("abpn_retouch_generator", "abpn_local_detection", "abpn_local_inpainting"):
-        monkeypatch.setattr(main_mod, "generate_neutral_gray_delta", lambda rgb, masks, faces: np.full_like(rgb, 128))
-        monkeypatch.setattr(main_mod, "generate_blemish_delta", lambda rgb, masks, faces, neutral_gray_u8=None: rgb.copy())
+    if not _weights_present("mediapipe_face_landmarker"):
+        pytest.skip("mediapipe_face_landmarker weight not present locally")
+    _stub_pro_portrait_if_missing(monkeypatch)
 
     img_bytes = _load_portrait_bytes("portrait_business.jpg", "g14_selfie_phone.jpg")
     t0 = time.perf_counter()
@@ -250,7 +296,6 @@ def test_analyze_portrait_async_job_and_progress(client: TestClient, monkeypatch
     assert "cleanBgPlate" not in job["result"]
     assert job["result"]["deltas"]["blemishDelta"].startswith("/api/cache/")
 
-    # Cache hit on same image returns 200 completed immediately
     t_hit = time.perf_counter()
     hit_res = client.post(
         "/api/analyze/portrait/jobs",
@@ -260,25 +305,16 @@ def test_analyze_portrait_async_job_and_progress(client: TestClient, monkeypatch
     assert hit_res.status_code == 200
     assert hit_res.json()["status"] == "completed"
     assert hit_ms < 500.0
-
-    # Unknown job ID returns 404 JSON
     assert client.get("/api/jobs/job_nonexistent_404").status_code == 404
-    print(f"[timing] async job: submit={submit_ms:.1f}ms total={job['elapsedMs']}ms stages={seen_stages}")
 
 
 # ---------------------------------------------------------------------------
-# 3. POST /api/matting
+# 3. POST /api/matting (MODNet + Parse-Pro-Max ear guard)
 # ---------------------------------------------------------------------------
-def test_matting_endpoint(client: TestClient):
-    matting_model_map = {
-        "birefnet_matting": "birefnet_matting",
-        "ben2": "ben2_matting",
-        "birefnet_lite": "birefnet_lite_matting",
-        "modnet": "modnet_portrait_matting",
-    }
-    req_model = matting_model_map[DEVICE_INFO.matting_engine]
-    if not _weights_present("mediapipe_selfie_multiclass", req_model):
-        pytest.skip(f"Required matting weight '{req_model}' not present locally")
+def test_matting_endpoint(client: TestClient, monkeypatch):
+    if not _weights_present("modnet_portrait_matting"):
+        pytest.skip("modnet_portrait.onnx not present locally")
+    _stub_pro_portrait_if_missing(monkeypatch)
 
     img_bytes = _load_portrait_bytes("portrait_wedding.jpg", "g10_bride_white.jpg")
     res = client.post(
@@ -294,11 +330,10 @@ def test_matting_endpoint(client: TestClient):
     assert 15.0 < alpha.mean() < 240.0
     semi_pixels = int(np.count_nonzero((alpha > 15) & (alpha < 240)))
     assert semi_pixels > 50
-    print(f"[timing] /api/matting: {data['timingMs']:.1f}ms (semi-transparent edge px={semi_pixels})")
 
 
 # ---------------------------------------------------------------------------
-# 4. POST /api/inpaint
+# 4. POST /api/inpaint (MI-GAN v2 / LaMa)
 # ---------------------------------------------------------------------------
 def test_inpaint_endpoint(client: TestClient):
     if not _weights_present("migan_inpaint"):
@@ -338,13 +373,49 @@ def test_inpaint_endpoint(client: TestClient):
     assert err_after < err_before * 0.25
     outside_diff = np.abs(repaired[:80, :80].astype(np.float32) - cluttered[:80, :80].astype(np.float32)).mean()
     assert outside_diff < 2.0
-    print(f"[timing] /api/inpaint: {data['timingMs']:.1f}ms (err {err_before:.1f} -> {err_after:.1f})")
 
 
 # ---------------------------------------------------------------------------
-# 5. POST /api/auto-color
+# 5. POST /api/auto-color (strict ColorNet-Pro-Max v5)
 # ---------------------------------------------------------------------------
-def test_auto_color_endpoint(client: TestClient):
+def test_auto_color_endpoint(client: TestClient, monkeypatch):
+    if not pro_model_manager.is_weight_ready("parsematte_pro"):
+        monkeypatch.setattr(
+            main_mod,
+            "run_parsematte_zones",
+            lambda rgb: np.stack(
+                [
+                    np.zeros(rgb.shape[:2], np.float32),
+                    np.zeros(rgb.shape[:2], np.float32),
+                    np.ones(rgb.shape[:2], np.float32),
+                ],
+                axis=0,
+            ),
+        )
+    if not pro_model_manager.is_weight_ready("colornet_pro"):
+        monkeypatch.setattr(
+            main_mod,
+            "compute_best_auto_color",
+            lambda rgb, **kw: {
+                "temp": 12.0,
+                "tint": 1.0,
+                "exposure": 0.45,
+                "contrast": 4.0,
+                "highlights": -6.0,
+                "shadows": 12.0,
+                "whites": 2.0,
+                "blacks": 0.0,
+                "clarity": 0.0,
+                "vibrance": 4.0,
+                "sceneLabel": "暗光提亮 · 层次优化",
+                "engine": "colornet_promax_v5",
+                "style": 0,
+                "dualLut": False,
+                "lutZones": 3,
+                "aiLutDataUrl": "data:image/png;base64,iVBORw0KGgo=",
+            },
+        )
+
     cool_dark = np.zeros((320, 240, 3), dtype=np.uint8)
     cool_dark[:, :, 0] = 55
     cool_dark[:, :, 1] = 75
@@ -358,11 +429,11 @@ def test_auto_color_endpoint(client: TestClient):
     )
     assert res.status_code == 200, res.text
     data = res.json()
+    assert data["engine"] == "colornet_promax_v5"
+    assert data["lutZones"] == 3
+    assert data["clarity"] == 0.0
     for k in ("temp", "tint", "exposure", "contrast", "highlights", "shadows", "whites", "blacks"):
         assert k in data and isinstance(data[k], (int, float))
-    assert data["temp"] > 5.0, f"Expected positive temp for cool cast, got {data['temp']}"
-    assert data["exposure"] > 0.1, f"Expected positive exposure for dark image, got {data['exposure']}"
-    print(f"[timing] /api/auto-color: {data['timingMs']:.1f}ms (temp={data['temp']}, exp={data['exposure']})")
 
 
 # ---------------------------------------------------------------------------

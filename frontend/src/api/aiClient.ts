@@ -31,34 +31,13 @@ export interface AnalyzeProgressInfo {
 }
 
 export interface AnalyzeOptions {
-  /** RetouchFormer deep blemish removal (see CONTRACT §3). */
-  deepRetouch?: boolean;
-  /** 0..1, backend default 0.6. */
-  deepStrength?: number;
   onProgress?: (info: AnalyzeProgressInfo) => void;
   signal?: AbortSignal;
   pollIntervalMs?: number;
   maxWaitMs?: number;
 }
 
-/** Analysis payload may contain the optional deep-retouch delta (backend v3.1+). */
-export type AnalyzeResult = PortraitAnalyzeResponse & {
-  deltas: PortraitAnalyzeResponse['deltas'] & { deepRetouchDelta?: string; imperfectionMask?: string };
-  deepRetouch?: { applied?: boolean; available?: boolean; reason?: string | null };
-};
-
-/**
- * The ONLY place that knows the deep-retouch request parameter names registered by the
- * backend (`deep_retouch` bool-ish + `deep_strength` 0..1). Change here if they move.
- */
-export function appendAnalyzeOptions(fd: FormData, opts: Pick<AnalyzeOptions, 'deepRetouch' | 'deepStrength'>): void {
-  if (opts.deepRetouch) {
-    fd.append('deep_retouch', 'true');
-    if (typeof opts.deepStrength === 'number') {
-      fd.append('deep_strength', String(Math.max(0, Math.min(1, opts.deepStrength))));
-    }
-  }
-}
+export type AnalyzeResult = PortraitAnalyzeResponse;
 
 function isAbort(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError';
@@ -152,7 +131,6 @@ export const aiClient = {
     const makeForm = () => {
       const fd = new FormData();
       fd.append('image', image, 'portrait.jpg');
-      appendAnalyzeOptions(fd, opts);
       return fd;
     };
     opts.onProgress?.({ stage: 'uploading', stageLabel: '上传中', progress: 5, elapsedMs: 0 });
@@ -238,7 +216,7 @@ export const aiClient = {
   async runAutoColor(image: Blob, signal?: AbortSignal, style?: number): Promise<AutoColorResponse> {
     const fd = new FormData();
     fd.append('image', image, 'source.jpg');
-    if (style !== undefined && (style === 0 || style === 1 || style === 2)) {
+    if (style !== undefined && Number.isInteger(style) && style >= 0 && style <= 4) {
       fd.append('style', String(style));
     }
     return postForm<AutoColorResponse>(API_ENDPOINTS.AUTO_COLOR, fd, 60_000, signal);
@@ -279,13 +257,12 @@ export const aiClient = {
 };
 
 /** Convert an analysis payload into engine AI assets with absolute asset URLs. */
-export function analysisToAssets(res: AnalyzeResult, deepRetouch: boolean): Partial<PhotoAiAssets> {
+export function analysisToAssets(res: AnalyzeResult): Partial<PhotoAiAssets> {
   const masks: Record<string, string> = {};
   for (const [k, v] of Object.entries(res.masks || {})) {
     const u = resolveAssetUrl(v);
     if (u) masks[k] = u;
   }
-  const deep = deepRetouch ? resolveAssetUrl(res.deltas?.deepRetouchDelta) : undefined;
   return {
     photoHash: res.photoHash,
     faces: res.faces || [],
@@ -293,8 +270,7 @@ export function analysisToAssets(res: AnalyzeResult, deepRetouch: boolean): Part
     poses: [],
     masks,
     neutralGrayDelta: resolveAssetUrl(res.deltas?.neutralGrayDelta),
-    // Deep retouch result is built on top of the ABPN blemish plate, so it replaces it.
-    blemishDelta: deep ?? resolveAssetUrl(res.deltas?.blemishDelta),
+    blemishDelta: resolveAssetUrl(res.deltas?.blemishDelta),
     wrinkleDelta: resolveAssetUrl(res.deltas?.wrinkleDelta),
     cleanBgPlate: resolveAssetUrl(res.cleanBgPlate),
     timingMs: res.timingMs,

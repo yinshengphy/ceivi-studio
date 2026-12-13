@@ -1,13 +1,12 @@
-"""Ceivi-ParseMatte-Pro (Stage 3 v2, ConvNeXt-Tiny 512px FP16 ONNX) Inference & Post-Processing.
+"""Ceivi-Parse-Pro-Max (ConvNeXt-Small 512px FP16 ONNX) Inference & Post-Processing.
 
-Single unified model producing:
+Single unified semantic parsing model producing:
   - 11 mutually exclusive semantic classes (`bg`, `faceSkin`, `bodySkin`, `neck`, `hair`,
     `clothes`, `eyes`, `eyebrows`, `lips`, `teeth`, `other`)
-  - 2-channel glasses overlap head (`frame`, `lens`) refined via `estimate_glasses_frame_lens`
-    so eyeglass frames receive 0% smoothing and transparent lenses receive 50% smoothing
-  - Continuous hair-strand alpha matte (`P3M-500-NP SAD = 1.6205`) with 7px interior opacity fill
+  - Native 2-channel glasses head (`frame` = 0% smooth, `lens` = 50% smooth)
+  - Guided foreground person contour + normalized 3-zone `[skin, cloth, bg]` mask for ColorNet v5
 
-All math mirrors `training/models/parsematte_losses.py` & `train_stage3.py` 1:1 in pure NumPy/OpenCV.
+All legacy ParseMatte-Tiny v1 (3-output alpha head) fallback code has been removed.
 """
 
 from __future__ import annotations
@@ -38,93 +37,6 @@ CLASS_NAMES = (
     "other",
 )
 
-_SOBEL_X = np.array([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=np.float32) / 4.0
-_SOBEL_Y = _SOBEL_X.T.copy()
-
-
-def estimate_glasses_frame_lens_np(
-    rgb_01: np.ndarray,
-    glasses_prob: np.ndarray,
-    face_skin: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Split glasses union mask into opaque rim/frame (0% smooth) and transparent lens (50% smooth).
-
-    Exact NumPy/OpenCV equivalent of `parsematte_losses.py:estimate_glasses_frame_lens`.
-    """
-    g = np.clip(glasses_prob.astype(np.float32), 0.0, 1.0)
-    if float(g.max()) < 0.02:
-        zeros = np.zeros_like(g, dtype=np.float32)
-        return zeros, zeros
-
-    h, w = g.shape[:2]
-    rgb_s = (
-        cv2.resize(rgb_01.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
-        if rgb_01.shape[:2] != (h, w)
-        else rgb_01.astype(np.float32)
-    )
-    lum = 0.2126 * rgb_s[:, :, 0] + 0.7152 * rgb_s[:, :, 1] + 0.0722 * rgb_s[:, :, 2]
-    gx = cv2.filter2D(lum, cv2.CV_32F, _SOBEL_X, borderType=cv2.BORDER_CONSTANT)
-    gy = cv2.filter2D(lum, cv2.CV_32F, _SOBEL_Y, borderType=cv2.BORDER_CONSTANT)
-    edge = np.sqrt(gx * gx + gy * gy + 1e-8)
-
-    rim_raw = (edge > 0.12).astype(np.float32) * g
-    if face_skin is not None:
-        fs = (
-            cv2.resize(face_skin.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
-            if face_skin.shape[:2] != (h, w)
-            else face_skin.astype(np.float32)
-        )
-        w_skin = np.maximum(fs * (1.0 - g), 0.0)
-        denom = max(float(w_skin.sum()), 1e-3)
-        skin_mean = (rgb_s * w_skin[:, :, None]).sum(axis=(0, 1)) / denom
-        color_dev = np.abs(rgb_s - skin_mean[None, None, :]).mean(axis=2)
-        rim_raw = np.maximum(rim_raw, (color_dev > 0.22).astype(np.float32) * g)
-
-    m_frame = (
-        np.clip(
-            cv2.dilate(rim_raw, np.ones((5, 5), dtype=np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0.0),
-            0.0,
-            1.0,
-        )
-        * g
-    )
-    m_lens = np.clip(g * (1.0 - m_frame), 0.0, 1.0)
-    return m_frame.astype(np.float32), m_lens.astype(np.float32)
-
-
-def postprocess_alpha_and_glasses_np(
-    rgb_01: np.ndarray,
-    probs_512: np.ndarray,
-    glasses_512: np.ndarray,
-    alpha_512: np.ndarray,
-    erode_px: int = 7,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Apply Stage 3 v2 interior opacity fill and glasses frame/lens decoupling at 512px.
-
-    Returns:
-        (alpha_safe, m_frame, m_lens, effective_face_skin) all float32 [0, 1] of shape (512, 512).
-    """
-    fg_prob = np.clip(1.0 - probs_512[0], 0.0, 1.0).astype(np.float32)
-    k = 2 * int(erode_px) + 1
-    interior_fg = cv2.erode(
-        fg_prob,
-        np.ones((k, k), dtype=np.uint8),
-        borderType=cv2.BORDER_CONSTANT,
-        borderValue=1.0,
-    )
-    interior_solid = np.clip((interior_fg - 0.5) * 2.0, 0.0, 1.0)
-    alpha_safe = np.maximum(np.clip(alpha_512.astype(np.float32), 0.0, 1.0), interior_solid)
-
-    if glasses_512.shape[0] >= 2:
-        p_union = np.clip(1.0 - (1.0 - glasses_512[0]) * (1.0 - glasses_512[1]), 0.0, 1.0)
-    else:
-        p_union = np.clip(glasses_512[0], 0.0, 1.0)
-
-    face_skin = np.clip(probs_512[1], 0.0, 1.0).astype(np.float32)
-    m_frame, m_lens = estimate_glasses_frame_lens_np(rgb_01, p_union, face_skin)
-    skin_w = np.clip(face_skin * (1.0 - m_frame) * (1.0 - 0.5 * m_lens), 0.0, 1.0).astype(np.float32)
-    return alpha_safe.astype(np.float32), m_frame, m_lens, skin_w
-
 
 def postprocess_parse_promax_np(
     rgb_01: np.ndarray,
@@ -132,11 +44,7 @@ def postprocess_parse_promax_np(
     glasses_512: np.ndarray,
     erode_px: int = 7,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Postprocess Phase P2 Parse-Pro-Max (2 outputs: 11-class parsing + native 2ch [frame, lens]).
-
-    Matches `training/models/parse_promax.py:compute_native_skin_weight` 1:1 and snaps foreground
-    person contour edges with a lightweight guided filter for clean dual-LUT FG/BG blending.
-    """
+    """Postprocess Parse-Pro-Max (2 outputs: 11-class parsing + native 2ch [frame, lens])."""
     fg_prob = np.clip(1.0 - probs_512[0], 0.0, 1.0).astype(np.float32)
     k = 2 * int(erode_px) + 1
     interior_fg = cv2.erode(
@@ -175,7 +83,7 @@ def _resize_map(m: np.ndarray, w: int, h: int) -> np.ndarray:
 
 
 def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Dict[str, np.ndarray]:
-    """Run one 512x512 forward pass of Parse-Pro-Max (2 outputs) or ParseMatte-Pro (3 outputs)."""
+    """Run one 512x512 forward pass of Parse-Pro-Max (2 outputs: 11-class parsing + 2ch glasses)."""
     ch, cw = crop_rgb.shape[:2]
     rgb_512 = cv2.resize(crop_rgb, (size, size), interpolation=cv2.INTER_AREA)
     rgb_01 = rgb_512.astype(np.float32) / 255.0
@@ -185,8 +93,8 @@ def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Di
     with pro_model_manager.lock_for("parsematte_pro"):
         outs = sess.run(None, {input_name: inp})
 
-    if len(outs) < 2:
-        raise StrictModelUnavailableError("parsematte_pro", f"Expected 2 or 3 outputs, got {len(outs)}")
+    if len(outs) != 2:
+        raise StrictModelUnavailableError("parsematte_pro", f"Expected 2 outputs (parsing, glasses), got {len(outs)}")
 
     parsing_raw = np.asarray(outs[0][0], dtype=np.float32)  # (11, 256, 256)
     glasses_raw = np.asarray(outs[1][0], dtype=np.float32)  # (2, 256, 256)
@@ -200,23 +108,11 @@ def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Di
         axis=0,
     )
 
-    if len(outs) >= 3:
-        alpha_raw = np.asarray(outs[2][0, 0], dtype=np.float32)  # (512, 512)
-        alpha_512 = (
-            cv2.resize(alpha_raw, (size, size), interpolation=cv2.INTER_LINEAR)
-            if alpha_raw.shape[:2] != (size, size)
-            else alpha_raw
-        )
-        alpha_safe, m_frame, m_lens, skin_w = postprocess_alpha_and_glasses_np(
-            rgb_01, probs_512, glasses_512, alpha_512, erode_px=7
-        )
-    else:
-        # Phase P2 Parse-Pro-Max: native 2-channel [frame, lens] glasses, no alpha branch
-        alpha_safe, m_frame, m_lens, skin_w = postprocess_parse_promax_np(
-            rgb_01, probs_512, glasses_512, erode_px=7
-        )
+    person_safe, m_frame, m_lens, skin_w = postprocess_parse_promax_np(
+        rgb_01, probs_512, glasses_512, erode_px=7
+    )
 
-    out: Dict[str, np.ndarray] = {
+    return {
         "bg": _resize_map(probs_512[0], cw, ch),
         "faceSkinRaw": _resize_map(probs_512[1], cw, ch),
         "faceSkin": _resize_map(skin_w, cw, ch),
@@ -231,10 +127,8 @@ def _run_parsematte_crop(sess: Any, crop_rgb: np.ndarray, size: int = 512) -> Di
         "other": _resize_map(probs_512[10], cw, ch),
         "glassesFrame": _resize_map(m_frame, cw, ch),
         "glassesLens": _resize_map(m_lens, cw, ch),
-        "alpha": _resize_map(alpha_safe, cw, ch),
-        "person": _resize_map(alpha_safe, cw, ch),
+        "person": _resize_map(person_safe, cw, ch),
     }
-    return out
 
 
 def _make_roi_feather_weight(h: int, w: int, margin_ratio: float = 0.08) -> np.ndarray:
@@ -254,7 +148,7 @@ def _make_roi_feather_weight(h: int, w: int, margin_ratio: float = 0.08) -> np.n
 
 
 def run_parsematte_full(rgb: np.ndarray, session: Optional[Any] = None) -> Dict[str, np.ndarray]:
-    """Run full-frame Stage 3 v2 ParseMatte-Pro (parsing + glasses + hair alpha)."""
+    """Run full-frame Parse-Pro-Max 512px (strict zero-fallback)."""
     sess = session if session is not None else pro_model_manager.require_session("parsematte_pro")
     try:
         return _run_parsematte_crop(sess, rgb, size=512)
@@ -273,7 +167,7 @@ def refine_parsematte_small_faces(
     max_faces: int = 6,
     session: Optional[Any] = None,
 ) -> Dict[str, np.ndarray]:
-    """Refine small-face facial features & glasses via 2.15x ROI re-query (Handoff v2.2 §5.2)."""
+    """Refine small-face facial features & glasses via 2.15x ROI re-query."""
     if not faces:
         return full_out
 
@@ -342,20 +236,14 @@ def build_face_box_gate(faces: List[Dict[str, Any]], w: int, h: int, expand: flo
     return feather_mask(gate, max(6, int(round(min(h, w) * 0.015))))
 
 
-def run_parsematte_alpha(rgb: np.ndarray, session: Optional[Any] = None) -> np.ndarray:
-    """Run Stage 3 v2 ParseMatte-Pro for /api/matting -> float32 [0, 1] hair-strand alpha matte."""
-    out = run_parsematte_full(rgb, session=session)
-    return np.clip(out["alpha"], 0.0, 1.0).astype(np.float32)
-
-
 def run_parsematte_zones(rgb: np.ndarray, session: Optional[Any] = None) -> np.ndarray:
-    """Run Parse-Pro-Max and pack a normalized 3-zone mask `(3, H, W)` `[skin, cloth, bg]` for ColorNet v5/v4.
+    """Run Parse-Pro-Max and pack a normalized 3-zone mask `(3, H, W)` `[skin, cloth, bg]` for ColorNet v5.
 
     Unified with ColorNet v5 training (`zones_unified.py`) and frontend PASS4 shader (`shaders.ts`):
     eyes/eyebrows/lips/teeth stay inside the skin zone so facial features never bleed into cloth LUT.
     """
     out = run_parsematte_full(rgb, session=session)
-    person = np.clip(out.get("person", out.get("alpha", 1.0 - out["bg"])), 0.0, 1.0).astype(np.float32)
+    person = np.clip(out.get("person", 1.0 - out["bg"]), 0.0, 1.0).astype(np.float32)
     skin = np.clip(
         out.get("faceSkinRaw", out["faceSkin"])
         + out["bodySkin"]
@@ -371,4 +259,3 @@ def run_parsematte_zones(rgb: np.ndarray, session: Optional[Any] = None) -> np.n
     bg = np.clip(1.0 - np.maximum(person, skin), 0.0, 1.0).astype(np.float32)
     total = np.maximum(skin + cloth + bg, 1e-6)
     return np.stack([skin / total, cloth / total, bg / total], axis=0).astype(np.float32)
-

@@ -27,7 +27,6 @@ export interface CanvasStageProps {
 }
 
 const AI_TASK_LABELS: Record<string, string> = {
-  deepRetouch: 'RetouchFormer 深度祛瑕推理中…',
   autoColor: 'AI 一键调色分析中…',
   autoRetouch: 'AI 一键精修中（调色 + 美颜）…',
   matting: 'AI 精细抠图中…',
@@ -41,6 +40,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const historyCompareIndex = useEditorStore((s) => s.historyCompareIndex);
   const compareSplitMode = useEditorStore((s) => s.compareSplitMode);
   const activeTab = useEditorStore((s) => s.activeTab);
+  const toolsSubTab = useEditorStore((s) => s.toolsSubTab);
   const comparingOriginal = useEditorStore((s) => s.comparingOriginal);
   const zoom = useEditorStore((s) => s.zoom);
   const pan = useEditorStore((s) => s.pan);
@@ -81,7 +81,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const lastTapRef = useRef(0);
   const splitDraggingRef = useRef(false);
 
-  const ignoreCrop = activeTab === 'crop';
+  const isCropActive = activeTab === 'tools' && toolsSubTab === 'crop';
+  const isEraseActive = activeTab === 'tools' && toolsSubTab === 'erase';
+  const ignoreCrop = isCropActive;
   const renderedRecipe = useMemo(
     () => composeRenderRecipe(recipe, activePhoto?.stats),
     [recipe, activePhoto?.stats]
@@ -164,16 +166,17 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         const tl = getHistoryTimeline(st.history);
         const base =
           st.historyCompareIndex !== null ? tl.entries[st.historyCompareIndex] ?? null : null;
+        const stCrop = st.activeTab === 'tools' && st.toolsSubTab === 'crop';
         if (st.comparingOriginal && base) {
           engine.scheduleRender(composeRenderRecipe(base.state, st.activePhoto?.stats), {
             bypassEdits: false,
-            ignoreCrop: st.activeTab === 'crop',
+            ignoreCrop: stCrop,
           });
         } else {
           const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
           engine.scheduleRender(composed, {
             bypassEdits: st.comparingOriginal,
-            ignoreCrop: st.activeTab === 'crop',
+            ignoreCrop: stCrop,
           });
         }
       })
@@ -243,7 +246,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       const liveComposed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
       eng.renderNow(liveComposed, {
         bypassEdits: false,
-        ignoreCrop: st.activeTab === 'crop',
+        ignoreCrop: st.activeTab === 'tools' && st.toolsSubTab === 'crop',
       });
     };
 
@@ -306,7 +309,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     };
   };
 
-  const interactiveGestureEnabled = activeTab !== 'crop' && activeTab !== 'erase';
+  const interactiveGestureEnabled = !isCropActive && !isEraseActive;
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!interactiveGestureEnabled || splitDraggingRef.current) return;
@@ -430,7 +433,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       return {
         label: AI_TASK_LABELS[aiTaskLoading] ?? 'AI 效果处理中…',
         scan: true,
-        pct: aiTaskLoading === 'deepRetouch' ? (activePhoto?.aiAssets.progressPct ?? null) : null,
+        pct: null as number | null,
       };
     }
     if (mattingLoading) {
@@ -685,9 +688,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             </div>
           )}
 
-          {activeTab === 'crop' && <CropStageOverlay />}
+          {isCropActive && <CropStageOverlay />}
 
-          {activeTab === 'erase' && (
+          {isEraseActive && (
             <EraseStageOverlay
               overlayRef={eraseOverlayRef}
               displayWidth={fittedBox.width}
@@ -698,7 +701,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       )}
 
       {/* Viewport-pinned bottom-right controls (stay visible & interactive at ANY zoom level 100%..600%) */}
-      {!engineError && activeTab !== 'crop' && (
+      {!engineError && !isCropActive && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute right-3 bottom-3 z-30 flex items-center gap-2"

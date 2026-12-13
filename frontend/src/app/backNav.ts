@@ -3,7 +3,8 @@
  *   close the top sheet → exit the current tool → go home → let the platform exit.
  */
 
-export type EditorTab = 'presets' | 'beauty' | 'adjust' | 'background' | 'crop' | 'erase';
+export type EditorTab = 'presets' | 'beauty' | 'adjust' | 'tools';
+export type ToolsSubTab = 'background' | 'crop' | 'erase';
 export const DEFAULT_TAB: EditorTab = 'presets';
 
 export type AppRoute = 'home' | 'project' | 'editor' | 'settings';

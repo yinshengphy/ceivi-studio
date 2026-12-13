@@ -15,6 +15,7 @@ import {
   type AppRoute,
   type EditorTab,
   type SheetId,
+  type ToolsSubTab,
 } from '../app/backNav';
 import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
@@ -130,7 +131,6 @@ export interface ActivePhotoSession {
   aiAssets: PhotoAiAssets;
   mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
   mattingError?: string;
-  deepRetouchApplied: boolean;
   /** Set when opened from a server-persisted project task. */
   serverTaskId?: string;
   serverProjectId?: string;
@@ -150,12 +150,13 @@ export interface ActivePhotoSession {
   autoRetouchPending?: boolean;
 }
 
-export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting' | 'deepRetouch';
+export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting';
 
 interface EditorStoreState {
   // Navigation & sheets
   route: AppRoute;
   activeTab: EditorTab;
+  toolsSubTab: ToolsSubTab;
   sheets: SheetId[];
   photoActionTargetId: string | null;
 
@@ -193,9 +194,6 @@ interface EditorStoreState {
   // Backend / server state
   backendStatus: 'checking' | 'online' | 'offline';
   backendInfo: HealthResponse | null;
-  serverFeatures: {
-    deepRetouch: boolean;
-  };
   aiTaskLoading: AiTaskKind;
   webglContextLost: boolean;
   /** Transient canvas micro-sweep feedback when a discrete effect is applied. */
@@ -208,6 +206,7 @@ interface EditorStoreState {
   openSheet: (sheet: SheetId, photoTargetId?: string | null) => void;
   closeSheet: (sheet?: SheetId) => void;
   setActiveTab: (tab: EditorTab) => void;
+  setToolsSubTab: (sub: ToolsSubTab) => void;
   goHome: () => void;
   goProjectsHome: () => void;
   openSettings: () => void;
@@ -221,14 +220,10 @@ interface EditorStoreState {
   deleteProject: (id: string) => Promise<boolean>;
   openProject: (id: string) => Promise<void>;
   refreshProjectTasks: (projectId?: string) => Promise<void>;
-  importProjectPhotos: (
-    projectId: string,
-    picked: PickedImage[],
-    opts?: { deepRetouch?: boolean; deepStrength?: number }
-  ) => Promise<void>;
+  importProjectPhotos: (projectId: string, picked: PickedImage[]) => Promise<void>;
   openTask: (taskId: string) => Promise<void>;
   deleteTask: (taskId: string) => Promise<void>;
-  requeueTask: (taskId: string, opts?: { deepRetouch?: boolean; deepStrength?: number }) => Promise<void>;
+  requeueTask: (taskId: string) => Promise<void>;
 
   // Actions: Library & photo lifecycle
   loadLibrary: () => Promise<void>;
@@ -260,7 +255,6 @@ interface EditorStoreState {
   // Actions: Beauty
   setBeautyToolValue: (tool: BeautyTool, value: number) => void;
   clearBeauty: () => void;
-  toggleDeepRetouch: (enabled: boolean) => Promise<void>;
 
   // Actions: Adjust & Pro (Curve / HSL)
   setColorField: <K extends keyof ColorSettings>(key: K, value: ColorSettings[K], record?: boolean) => void;
@@ -302,7 +296,7 @@ interface EditorStoreState {
   resetView: () => void;
   setWebglContextLost: (lost: boolean) => void;
   triggerEffectFeedback: (label: string) => void;
-  analyzeCurrentPhoto: (opts?: { deepRetouch?: boolean; force?: boolean }) => Promise<void>;
+  analyzeCurrentPhoto: (opts?: { force?: boolean }) => Promise<void>;
 
   checkBackendHealth: () => Promise<boolean>;
 
@@ -387,7 +381,6 @@ function syncBackIntercept(state: { route: AppRoute; sheets: SheetId[]; activeTa
 function hydrateAiAssetsFromTask(task: TaskDetail): {
   aiAssets: PhotoAiAssets;
   mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
-  deepRetouchApplied: boolean;
 } {
   const base = createDefaultAiAssets();
   const raw = task.aiAssets || {};
@@ -403,7 +396,6 @@ function hydrateAiAssetsFromTask(task: TaskDetail): {
         masks: raw.masks ?? {},
       },
       mattingStatus: hasMatting ? 'ready' : 'idle',
-      deepRetouchApplied: Boolean(task.deepRetouchApplied),
     };
   }
   if (task.status === 'failed') {
@@ -417,7 +409,6 @@ function hydrateAiAssetsFromTask(task: TaskDetail): {
         masks: raw.masks ?? {},
       },
       mattingStatus: hasMatting ? 'ready' : 'idle',
-      deepRetouchApplied: Boolean(task.deepRetouchApplied),
     };
   }
   if (task.status === 'queued' || task.status === 'running') {
@@ -433,13 +424,11 @@ function hydrateAiAssetsFromTask(task: TaskDetail): {
         masks: raw.masks ?? {},
       },
       mattingStatus: hasMatting ? 'ready' : 'idle',
-      deepRetouchApplied: Boolean(task.deepRetouchApplied),
     };
   }
   return {
     aiAssets: base,
     mattingStatus: hasMatting ? 'ready' : 'idle',
-    deepRetouchApplied: Boolean(task.deepRetouchApplied),
   };
 }
 
@@ -551,7 +540,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     }, 320);
   };
 
-  const pollServerTaskUntilDone = async (taskId: string, signal: AbortSignal, wantDeep: boolean) => {
+  const pollServerTaskUntilDone = async (taskId: string, signal: AbortSignal) => {
     const started = Date.now();
     const maxWait = 240_000;
     while (!signal.aborted && Date.now() - started < maxWait) {
@@ -564,7 +553,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           return {
             activePhoto: {
               ...s.activePhoto,
-              deepRetouchApplied: hydrated.deepRetouchApplied,
               mattingStatus:
                 s.activePhoto.mattingStatus === 'ready' ? 'ready' : hydrated.mattingStatus,
               aiAssets: {
@@ -582,28 +570,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
                     stage: detail.stage,
                     stageLabel: detail.stageLabel,
                     progress: detail.progress,
-                    deepRetouchApplied: detail.deepRetouchApplied,
                     errorMessage: detail.errorMessage,
                   }
                 : t
             ),
-            ...(detail.status === 'completed' || detail.status === 'failed'
-              ? { aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading }
-              : {}),
           };
         });
         if (detail.status === 'completed') {
-          const dr = detail.aiAssets?.deepRetouch;
-          if (wantDeep && dr && dr.applied === false && dr.reason) {
-            const reasonMap: Record<string, string> = {
-              no_faces: '未检测到人脸，已保留标准祛瑕',
-              face_too_small: '画面中人脸尺寸过小，已保留标准祛瑕',
-              no_aligned_faces: '人脸角度或清晰度不足，已保留标准祛瑕',
-              zero_strength: '祛瑕强度为 0',
-            };
-            const friendly = reasonMap[dr.reason] ?? dr.reason;
-            get().addToast('warning', `深度祛瑕未生效：${friendly}`);
-          }
           maybeApplyInitialAutoRetouch(taskId);
           return;
         }
@@ -713,6 +686,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
   return {
     route: 'home',
     activeTab: DEFAULT_TAB,
+    toolsSubTab: 'background',
     sheets: [],
     photoActionTargetId: null,
 
@@ -744,7 +718,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     backendStatus: 'checking',
     backendInfo: null,
-    serverFeatures: { deepRetouch: false },
     aiTaskLoading: null,
     webglContextLost: false,
     effectFeedback: null,
@@ -783,15 +756,29 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       const prev = get().activeTab;
       if (prev === tab) return;
       platform.haptic('selection');
+      const sub = get().toolsSubTab;
       set((s) => {
         syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab });
         return {
           activeTab: tab,
           // Reset zoom/pan when entering crop so handles align cleanly
-          ...(tab === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+          ...(tab === 'tools' && sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
         };
       });
-      if (tab === 'background') {
+      if (tab === 'tools' && sub === 'background') {
+        void get().ensureMatting(false);
+      }
+    },
+
+    setToolsSubTab(sub) {
+      const prev = get().toolsSubTab;
+      if (prev !== sub) {
+        set({
+          toolsSubTab: sub,
+          ...(sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+        });
+      }
+      if (sub === 'background' && get().activeTab === 'tools') {
         void get().ensureMatting(false);
       }
     },
@@ -1148,7 +1135,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }
     },
 
-    async importProjectPhotos(projectId, picked, opts = {}) {
+    async importProjectPhotos(projectId, picked) {
       if (!picked.length) return;
       set({ importing: true });
       const BATCH_MAX_FILES = 5;
@@ -1178,7 +1165,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       try {
         for (const batch of batches) {
           try {
-            const res = await accountClient.uploadProjectTasks(projectId, batch, opts);
+            const res = await accountClient.uploadProjectTasks(projectId, batch);
             createdCount += res.tasks.length;
             if (res.errors.length > 0) {
               errors.push(...res.errors);
@@ -1266,7 +1253,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           stats: null,
           aiAssets: hydrated.aiAssets,
           mattingStatus: hydrated.mattingStatus,
-          deepRetouchApplied: hydrated.deepRetouchApplied,
           serverTaskId: detail.id,
           serverProjectId: detail.projectId,
           serverOriginalUrl: detail.originalUrl,
@@ -1286,6 +1272,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
+            toolsSubTab: 'background' as const,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1317,10 +1304,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         if (detail.status === 'queued' || detail.status === 'running') {
           const ctrl = new AbortController();
           portraitAbort = ctrl;
-          void pollServerTaskUntilDone(detail.id, ctrl.signal, detail.deepRetouchRequested);
+          void pollServerTaskUntilDone(detail.id, ctrl.signal);
         } else if (detail.status === 'idle') {
-          const wantDeep = Boolean(recipe.ai?.deepRetouch) && get().serverFeatures.deepRetouch;
-          void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+          void get().analyzeCurrentPhoto();
         }
       } catch (err) {
         get().addToast('error', err instanceof Error ? err.message : '打开图片任务失败');
@@ -1347,9 +1333,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }
     },
 
-    async requeueTask(taskId, opts = {}) {
+    async requeueTask(taskId) {
       try {
-        const updated = await accountClient.requeueTaskAnalysis(taskId, opts);
+        const updated = await accountClient.requeueTaskAnalysis(taskId);
         set((s) => ({
           projectTasks: s.projectTasks.map((t) =>
             t.id === taskId
@@ -1513,7 +1499,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           stats: null,
           aiAssets: createDefaultAiAssets(),
           mattingStatus: 'idle',
-          deepRetouchApplied: false,
           freeTrial: true,
           autoRetouchPending: isUntouchedDefaultRecipe(recipe),
         };
@@ -1530,6 +1515,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
+            toolsSubTab: 'background' as const,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1556,7 +1542,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         })();
 
         // Immediately run portrait analysis & AI preset recommendations in guest mode
-        void get().analyzeCurrentPhoto({ deepRetouch: false });
+        void get().analyzeCurrentPhoto();
         void get().fetchPresetRecommendations();
       } catch (err) {
         const heic = err instanceof ImageDecodeError || isLikelyHeic(picked.name, picked.blob.type);
@@ -1627,7 +1613,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         stats: null,
         aiAssets: createDefaultAiAssets(),
         mattingStatus: 'idle',
-        deepRetouchApplied: false,
         autoRetouchPending: isUntouchedDefaultRecipe(recipe),
       };
 
@@ -1643,7 +1628,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
-          eraseMode: 'paint',
+          toolsSubTab: 'background' as const,
+            eraseMode: 'paint',
           eraseHasStrokes: false,
           aiTaskLoading: null,
         };
@@ -1667,8 +1653,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       })();
 
       // Kick off lazy portrait analysis & per-photo AI preset recommendations
-      const wantDeep = Boolean(recipe.ai?.deepRetouch) && get().serverFeatures.deepRetouch;
-      void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+      void get().analyzeCurrentPhoto();
       void get().fetchPresetRecommendations();
     },
 
@@ -1995,23 +1980,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       get().triggerEffectFeedback('已关闭美颜');
     },
 
-    async toggleDeepRetouch(enabled) {
-      const st = get();
-      if (enabled && !st.serverFeatures.deepRetouch) {
-        get().addToast('warning', '服务器未启用深度祛瑕模型（RetouchFormer）');
-        return;
-      }
-      platform.haptic('selection');
-      get().mutateRecipe(
-        (draft) => {
-          draft.ai = { ...(draft.ai ?? {}), deepRetouch: enabled };
-        },
-        true,
-        enabled ? '开启深度祛瑕' : '关闭深度祛瑕'
-      );
-      await get().analyzeCurrentPhoto({ deepRetouch: enabled, force: true });
-    },
-
     // -----------------------------------------------------------------------
     // Adjust & Pro
     // -----------------------------------------------------------------------
@@ -2155,11 +2123,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       try {
         // Ensure portrait analysis is running in parallel if it hasn't started yet
         if (photo.aiAssets.status === 'idle') {
-          const wantDeep =
-            !photo.freeTrial &&
-            Boolean(get().history.present.ai?.deepRetouch) &&
-            get().serverFeatures.deepRetouch;
-          void get().analyzeCurrentPhoto({ deepRetouch: wantDeep });
+          void get().analyzeCurrentPhoto();
         }
 
         // Wait briefly while portrait face detection or per-photo AI recommendations are finishing
@@ -2664,12 +2628,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async analyzeCurrentPhoto(opts = {}) {
       const photo = get().activePhoto;
       if (!photo) return;
-      const wantDeep = photo.freeTrial ? false : Boolean(opts.deepRetouch);
-      if (
-        !opts.force &&
-        photo.aiAssets.status === 'ready' &&
-        photo.deepRetouchApplied === wantDeep
-      ) {
+      if (!opts.force && photo.aiAssets.status === 'ready') {
         return;
       }
 
@@ -2687,24 +2646,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
                   status: 'analyzing',
                   errorMessage: undefined,
                   progressPct: 8,
-                  progressLabel: wantDeep ? '深度人像解析中…' : '人像解析中…',
+                  progressLabel: '人像解析中…',
                 },
               },
-              ...(wantDeep ? { aiTaskLoading: 'deepRetouch' as const } : {}),
             }
           : s
       );
 
       try {
         if (photo.serverTaskId) {
-          await accountClient.requeueTaskAnalysis(photo.serverTaskId, { deepRetouch: wantDeep });
+          await accountClient.requeueTaskAnalysis(photo.serverTaskId);
           if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
-          await pollServerTaskUntilDone(photo.serverTaskId, ctrl.signal, wantDeep);
+          await pollServerTaskUntilDone(photo.serverTaskId, ctrl.signal);
           return;
         }
         const blob = await getAnalysisBlob(photo.id);
         const res = await aiClient.analyzePortrait(blob, {
-          deepRetouch: wantDeep,
           signal: ctrl.signal,
           onProgress: (info) => {
             if (ctrl.signal.aborted) return;
@@ -2728,14 +2685,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         });
         if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return;
 
-        const mapped = analysisToAssets(res, wantDeep);
-        const deepApplied = Boolean(wantDeep && res.deepRetouch?.applied !== false && res.deltas?.deepRetouchDelta);
+        const mapped = analysisToAssets(res);
         set((s) => {
           if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
           return {
             activePhoto: {
               ...s.activePhoto,
-              deepRetouchApplied: deepApplied,
               aiAssets: {
                 ...s.activePhoto.aiAssets,
                 ...mapped,
@@ -2747,19 +2702,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
                 errorMessage: undefined,
               },
             },
-            aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading,
           };
         });
-        if (wantDeep && res.deepRetouch?.applied === false && res.deepRetouch?.reason) {
-          const reasonMap: Record<string, string> = {
-            no_faces: '未检测到人脸，已保留标准祛瑕',
-            face_too_small: '画面中人脸尺寸过小，已保留标准祛瑕',
-            no_aligned_faces: '人脸角度或清晰度不足，已保留标准祛瑕',
-            zero_strength: '祛瑕强度为 0',
-          };
-          const friendly = reasonMap[res.deepRetouch.reason] ?? res.deepRetouch.reason;
-          get().addToast('warning', `深度祛瑕未生效：${friendly}`);
-        }
         maybeApplyInitialAutoRetouch(photo.id);
       } catch (err) {
         if (isAbortError(err)) return;
@@ -2775,7 +2719,6 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
                     errorMessage: msg,
                   },
                 },
-                aiTaskLoading: s.aiTaskLoading === 'deepRetouch' ? null : s.aiTaskLoading,
               }
             : s
         );
@@ -2794,16 +2737,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         set({
           backendStatus: 'online',
           backendInfo: res,
-          serverFeatures: {
-            deepRetouch: Boolean(res.features?.deepRetouch),
-          },
         });
         return true;
       } catch {
         set({
           backendStatus: 'offline',
           backendInfo: null,
-          serverFeatures: { deepRetouch: false },
         });
         return false;
       }

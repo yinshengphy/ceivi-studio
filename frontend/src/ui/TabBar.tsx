@@ -1,8 +1,6 @@
 import React from 'react';
 import {
-  Crop,
-  Eraser,
-  Image as ImageIcon,
+  LayoutGrid,
   Palette,
   SlidersHorizontal,
   Sparkles,
@@ -20,9 +18,7 @@ const TABS: Array<{ id: EditorTab; label: string; icon: React.ReactNode }> = [
   { id: 'presets', label: '预设', icon: <Palette className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
   { id: 'beauty', label: '美颜', icon: <Sparkles className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
   { id: 'adjust', label: '调整', icon: <SlidersHorizontal className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'background', label: '背景', icon: <ImageIcon className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'crop', label: '裁剪', icon: <Crop className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'erase', label: '消除', icon: <Eraser className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
+  { id: 'tools', label: '工具', icon: <LayoutGrid className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
 ];
 
 export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect, activeDots }) => {
@@ -31,7 +27,7 @@ export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect, activeDots 
       aria-label="编辑工具栏"
       className="w-full border-t border-white/[0.06] bg-[#0E0F12] pb-[env(safe-area-inset-bottom)]"
     >
-      <div className="mx-auto max-w-[720px] grid grid-cols-6">
+      <div className="mx-auto max-w-[720px] grid grid-cols-4">
         {TABS.map((tab) => {
           const active = tab.id === activeTab;
           const hasDot = Boolean(activeDots?.[tab.id]);

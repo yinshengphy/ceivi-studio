@@ -52,7 +52,6 @@ describe('PresetsTab & AdjustTab consolidated UX layout', () => {
         stats: null,
         aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
         mattingStatus: 'idle',
-        deepRetouchApplied: false,
         presetRecStatus: 'ready',
         sceneSummary: '自然光人像',
         aiRecommendedPresets: [

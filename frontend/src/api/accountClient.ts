@@ -52,9 +52,6 @@ export interface TaskSummary {
   thumbUrl: string;
   proxyUrl: string;
   originalUrl: string;
-  deepRetouchRequested: boolean;
-  deepRetouchStrength: number;
-  deepRetouchApplied: boolean;
   errorMessage: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -63,11 +60,7 @@ export interface TaskSummary {
 export interface TaskDetail extends TaskSummary {
   recipe: Partial<EditRecipe>;
   aiAssets: Partial<PhotoAiAssets> & {
-    standardBlemishDelta?: string;
-    deepRetouchDelta?: string;
-    imperfectionMask?: string;
     inpaintResultUrl?: string;
-    deepRetouch?: { applied?: boolean; available?: boolean; reason?: string | null } | null;
   };
 }
 
@@ -172,9 +165,6 @@ function normalizeTaskDetail(t: TaskDetail): TaskDetail {
       masks,
       neutralGrayDelta: resolveAssetUrl(ai.neutralGrayDelta),
       blemishDelta: resolveAssetUrl(ai.blemishDelta),
-      standardBlemishDelta: resolveAssetUrl(ai.standardBlemishDelta),
-      deepRetouchDelta: resolveAssetUrl(ai.deepRetouchDelta),
-      imperfectionMask: resolveAssetUrl(ai.imperfectionMask),
       wrinkleDelta: resolveAssetUrl(ai.wrinkleDelta),
       alphaMatteUrl: resolveAssetUrl(ai.alphaMatteUrl),
       decontaminatedFgUrl: resolveAssetUrl(ai.decontaminatedFgUrl),
@@ -306,18 +296,11 @@ export const accountClient = {
 
   async uploadProjectTasks(
     projectId: string,
-    files: Array<{ blob: Blob; name: string }>,
-    opts: { deepRetouch?: boolean; deepStrength?: number } = {}
+    files: Array<{ blob: Blob; name: string }>
   ): Promise<{ tasks: TaskDetail[]; errors: Array<{ name: string; error: string }> }> {
     const fd = new FormData();
     for (const f of files) {
       fd.append('images', f.blob, f.name || 'photo.jpg');
-    }
-    if (opts.deepRetouch) {
-      fd.append('deep_retouch', 'true');
-      if (typeof opts.deepStrength === 'number') {
-        fd.append('deep_strength', String(opts.deepStrength));
-      }
     }
     const res = await requestJson<{ tasks: TaskDetail[]; errors: Array<{ name: string; error: string }> }>(
       `/api/projects/${encodeURIComponent(projectId)}/tasks`,
@@ -342,7 +325,6 @@ export const accountClient = {
       name?: string;
       recipe?: EditRecipe;
       aiAssets?: Record<string, unknown>;
-      deepRetouchApplied?: boolean;
     }
   ): Promise<TaskDetail> {
     const res = await requestJson<{ task: TaskDetail }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
@@ -356,16 +338,10 @@ export const accountClient = {
     await requestJson(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
   },
 
-  async requeueTaskAnalysis(
-    taskId: string,
-    opts: { deepRetouch?: boolean; deepStrength?: number } = {}
-  ): Promise<TaskDetail> {
+  async requeueTaskAnalysis(taskId: string): Promise<TaskDetail> {
     const res = await requestJson<{ task: TaskDetail }>(`/api/tasks/${encodeURIComponent(taskId)}/analyze`, {
       method: 'POST',
-      body: JSON.stringify({
-        deepRetouch: Boolean(opts.deepRetouch),
-        deepStrength: typeof opts.deepStrength === 'number' ? opts.deepStrength : 0.6,
-      }),
+      body: JSON.stringify({}),
     });
     return normalizeTaskDetail(res.task);
   },

@@ -11,7 +11,6 @@ import {
   Pencil,
   RefreshCw,
   Settings,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { TaskSummary } from '../../api/accountClient';
@@ -43,7 +42,6 @@ export const ProjectScreen: React.FC = () => {
   const projectTasks = useEditorStore((s) => s.projectTasks);
   const tasksLoading = useEditorStore((s) => s.tasksLoading);
   const importing = useEditorStore((s) => s.importing);
-  const serverFeatures = useEditorStore((s) => s.serverFeatures);
   const sheets = useEditorStore((s) => s.sheets);
   const photoActionTargetId = useEditorStore((s) => s.photoActionTargetId);
 
@@ -64,7 +62,6 @@ export const ProjectScreen: React.FC = () => {
     [projects, activeProjectId]
   );
 
-  const [importDeepRetouch, setImportDeepRetouch] = useState(false);
   const [openingTaskId, setOpeningTaskId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editDesc, setEditDesc] = useState('');
@@ -94,17 +91,17 @@ export const ProjectScreen: React.FC = () => {
     if (!activeProjectId) return undefined;
     return platform.onDirectPickedImages?.((picked) => {
       if (picked.length > 0) {
-        void importProjectPhotos(activeProjectId, picked, { deepRetouch: importDeepRetouch });
+        void importProjectPhotos(activeProjectId, picked);
       }
     });
-  }, [activeProjectId, importDeepRetouch, importProjectPhotos]);
+  }, [activeProjectId, importProjectPhotos]);
 
   const handleImportGallery = async () => {
     if (!activeProjectId) return;
     platform.haptic('light');
     const picked = await platform.pickImages({ multiple: true, source: 'gallery' });
     if (picked.length > 0) {
-      await importProjectPhotos(activeProjectId, picked, { deepRetouch: importDeepRetouch });
+      await importProjectPhotos(activeProjectId, picked);
     }
   };
 
@@ -113,7 +110,7 @@ export const ProjectScreen: React.FC = () => {
     platform.haptic('light');
     const picked = await platform.pickImages({ multiple: false, source: 'camera' });
     if (picked.length > 0) {
-      await importProjectPhotos(activeProjectId, picked, { deepRetouch: importDeepRetouch });
+      await importProjectPhotos(activeProjectId, picked);
     }
   };
 
@@ -237,31 +234,6 @@ export const ProjectScreen: React.FC = () => {
                 <span>拍照</span>
               </button>
             </div>
-
-            {serverFeatures.deepRetouch && (
-              <div className="flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-[#16181D] border border-white/[0.06]">
-                <div className="flex items-center gap-2 text-[13px] text-[#D2D6E0]">
-                  <Sparkles className="w-4 h-4 text-[#FF8A65]" />
-                  <span>导入时默认开启深度祛瑕（RetouchFormer）</span>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={importDeepRetouch}
-                  data-testid="project-deep-toggle"
-                  onClick={() => setImportDeepRetouch((v) => !v)}
-                  className={`relative w-11 h-6 rounded-full transition-colors ${
-                    importDeepRetouch ? 'bg-[#FF8A65]' : 'bg-[#2A2D36]'
-                  }`}
-                >
-                  <span
-                    className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
-                      importDeepRetouch ? 'translate-x-5' : 'translate-x-0'
-                    }`}
-                  />
-                </button>
-              </div>
-            )}
           </section>
 
           {/* Auto-analysis Queue Banner */}
@@ -367,7 +339,7 @@ export const ProjectScreen: React.FC = () => {
                         {task.status === 'completed' && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm text-[11px] font-medium text-[#34D399]">
                             <CheckCircle2 className="w-3 h-3" />
-                            {task.deepRetouchApplied ? '深度就绪' : '已就绪'}
+                            已就绪
                           </span>
                         )}
                         {task.status === 'failed' && (
@@ -456,27 +428,13 @@ export const ProjectScreen: React.FC = () => {
               data-testid="task-action-requeue"
               onClick={() => {
                 closeSheet('taskActions');
-                void requeueTask(targetTask.id, { deepRetouch: targetTask.deepRetouchRequested });
+                void requeueTask(targetTask.id);
               }}
               className="w-full min-h-[46px] rounded-full bg-[#24272F] text-[#ECEEF2] text-[14px] font-medium flex items-center justify-center gap-2 active:bg-white/10"
             >
               <RefreshCw className="w-4 h-4" />
               <span>重新排队分析</span>
             </button>
-            {serverFeatures.deepRetouch && !targetTask.deepRetouchApplied && (
-              <button
-                type="button"
-                data-testid="task-action-deep"
-                onClick={() => {
-                  closeSheet('taskActions');
-                  void requeueTask(targetTask.id, { deepRetouch: true });
-                }}
-                className="w-full min-h-[46px] rounded-full bg-[#24272F] text-[#FF8A65] text-[14px] font-medium flex items-center justify-center gap-2 active:bg-white/10"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>使用深度祛瑕重新分析</span>
-              </button>
-            )}
             <button
               type="button"
               data-testid="task-action-delete"

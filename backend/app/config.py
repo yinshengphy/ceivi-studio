@@ -1,4 +1,4 @@
-"""Backend configuration for Ceivi Studio / 曦微影像 (v3.0.0 Strict Hardware-Best Engine)."""
+"""Backend configuration for Ceivi Studio / 曦微影像 (v3.0.0 Strict Zero-Fallback Engine)."""
 
 from __future__ import annotations
 
@@ -58,18 +58,9 @@ CORS_ALLOW_ORIGIN_REGEX = (
     else None
 )
 
-# Automatic CUDA FP16 preference (`CEIVI_PREFER_FP16=1` by default): when running on CUDA and a
-# pre-converted `<stem>_fp16.onnx` exists alongside a safe FP32 model (see `backend/tools/convert_fp16.py`),
-# load the FP16 variant automatically. LaMa stays FP32 because of FFT ops.
-PREFER_FP16_ON_CUDA = ceivi_env_str("PREFER_FP16", "1").strip().lower() not in (
-    "0",
-    "false",
-    "no",
-    "off",
-)
-
-# 100% Open-Source Commercial-Safe Model Registry (MIT / Apache-2.0, zero paid APIs)
-# Designed for Linux CUDA GPUs (e.g. RTX 2060 6GB+) and CPU hosts in strict zero-fallback hardware-best mode.
+# 4 Required Single-Responsibility Open-Source Models (MIT / Apache-2.0, zero fallback models).
+# Core color grading, portrait parsing, and commercial skin retouching run strictly on the 3 self-trained
+# Pro-Max FP16 ONNX models registered in `backend/core/pro_models.py`.
 MODEL_SPECS = {
     "mediapipe_face_landmarker": {
         "filename": "face_landmarker.task",
@@ -81,70 +72,17 @@ MODEL_SPECS = {
         "auto_download": True,
         "description": "MediaPipe Face Landmarker (478 3D face landmarks + iris + multi-face detection)",
     },
-    "mediapipe_selfie_multiclass": {
-        "filename": "selfie_multiclass_256x256.tflite",
-        "url": "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite",
+    "modnet_portrait_matting": {
+        "filename": "modnet_portrait.onnx",
+        "url": "https://huggingface.co/onnx-community/modnet-webnn/resolve/main/onnx/model.onnx",
         "license": "Apache-2.0",
-        "engine": "mediapipe",
+        "engine": "onnxruntime",
         "resident": True,
+        "resident_on_cuda": True,
+        "fixed_shape": False,  # dynamic aspect-matched 512px dimensions
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "MediaPipe Selfie Multiclass Segmenter (full-body hair/body-skin/clothes segmentation)",
-    },
-    "ben2_matting": {
-        "filename": "ben2_base.onnx",
-        "url": "https://huggingface.co/PramaLLC/BEN2/resolve/main/BEN2_Base.onnx",
-        "license": "MIT",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": False,
-        "fixed_shape": True,
-        "fp16_safe": False,  # upstream BEN2_Base.onnx is already FP16
-        "estimated_vram_mb": 720,
-        "auto_download": ceivi_env_str("MATTING_ENGINE", "").strip().lower() == "ben2",
-        "description": "BEN2 Base 1024px FP16 (2025, MIT) Confidence-Guided Refiner Matting (low-VRAM CUDA primary)",
-    },
-    "birefnet_matting": {
-        "filename": "birefnet_matting.onnx",
-        "url": "https://huggingface.co/emrikol/birefnet-matting-onnx/resolve/main/birefnet-matting.onnx",
-        "license": "MIT",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": True,
-        "fixed_shape": True,
-        "fp16_safe": True,  # offline FP16 conversion supported via backend/tools/convert_fp16.py
-        "estimated_vram_mb": 1650,
-        "auto_download": (
-            ceivi_env_str("MATTING_ENGINE", "auto").strip().lower() in ("birefnet_matting", "birefnet")
-            or ceivi_env_str("DEVICE", "auto").strip().lower() == "cuda"
-        ),
-        "description": "BiRefNet-Matting Swin-L 1024px (2025, MIT) Ultra Hair-Strand Alpha Matting (strict CUDA primary)",
-    },
-    "birefnet_lite_matting": {
-        "filename": "birefnet_lite.onnx",
-        "url": "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model.onnx",
-        "license": "MIT",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": False,
-        "fixed_shape": True,
-        "fp16_safe": False,
-        "estimated_vram_mb": 650,
-        "auto_download": True,
-        "description": "BiRefNet-Lite 1024px (2024, MIT) Dichotomous Portrait Matting (high-RAM CPU primary)",
-    },
-    "easyportrait_face_parsing": {
-        "filename": "easyportrait_fpn_r50_512.onnx",
-        "url": "https://huggingface.co/sadzip/EasyPortrait-ONNX/resolve/main/fpn_resnet50_fp_512.onnx",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": True,
-        "fixed_shape": True,
-        "fp16_safe": True,  # offline FP16 conversion supported via backend/tools/convert_fp16.py
-        "estimated_vram_mb": 380,
-        "auto_download": True,
-        "description": "EasyPortrait FPN-ResNet50 512px (WACV 2024, Apache-2.0) 8-Class Pixel-Exact Face Parsing (strict primary)",
+        "description": "MODNet Portrait Matting (25MB CUDA/CPU portrait alpha matting paired with Parse-Pro-Max ear guard)",
     },
     "migan_inpaint": {
         "filename": "migan_pipeline_v2.onnx",
@@ -154,48 +92,9 @@ MODEL_SPECS = {
         "resident": False,
         "resident_on_cuda": True,
         "fixed_shape": False,  # dynamic crop size per brush ROI
-        "fp16_safe": False,
         "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT) Local Object/Blemish Neural Inpainting (strict local primary)",
-    },
-    "abpn_retouch_generator": {
-        "filename": "retouch_generator.onnx",
-        "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/pytorch_model.pt",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": True,
-        "fixed_shape": True,
-        "fp16_safe": True,  # offline FP16 conversion supported via backend/tools/convert_fp16.py
-        "estimated_vram_mb": 350,
-        "auto_download": False,
-        "description": "Alibaba DAMO ABPN (CVPR 2022) Neural Neutral-Gray Skin Retouching Generator (ONNX)",
-    },
-    "abpn_local_detection": {
-        "filename": "local_detection.onnx",
-        "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/joint_20210926.pth",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": True,
-        "fixed_shape": True,
-        "fp16_safe": False,
-        "estimated_vram_mb": 320,
-        "auto_download": False,
-        "description": "Alibaba DAMO ABPN Local Acne/Freckle/Blemish Segmentation Detector (ONNX)",
-    },
-    "abpn_local_inpainting": {
-        "filename": "local_inpainting.onnx",
-        "url": "https://modelscope.cn/models/damo/cv_unet_skin_retouching_torch/resolve/master/joint_20210926.pth",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": True,
-        "fixed_shape": True,
-        "fp16_safe": False,
-        "estimated_vram_mb": 580,
-        "auto_download": False,
-        "description": "Alibaba DAMO ABPN Surgical Local Blemish Neural Inpainter (ONNX)",
+        "description": "Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT) Local Object/Blemish Neural Inpainting (span <= 420px)",
     },
     "lama_inpaint": {
         "filename": "lama_fp32.onnx",
@@ -204,44 +103,8 @@ MODEL_SPECS = {
         "engine": "onnxruntime",
         "resident": False,
         "fixed_shape": True,
-        "fp16_safe": False,  # explicitly kept FP32: Fast Fourier Convolution (FFT) ops degrade in FP16
         "estimated_vram_mb": 1850,
-        "auto_download": ceivi_env_str("ENABLE_LAMA", "1") == "1",
-        "description": "LaMa Large Mask Fourier Inpainting ONNX (large-area eraser, kept FP32 for FFT stability, auto-evicted on 6GB VRAM)",
-    },
-    "modnet_portrait_matting": {
-        "filename": "modnet_portrait.onnx",
-        "url": "https://huggingface.co/onnx-community/modnet-webnn/resolve/main/onnx/model.onnx",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": True,
-        "resident_on_cuda": True,
-        "fixed_shape": False,  # dynamic aspect-matched 512px dimensions
-        "fp16_safe": False,
-        "estimated_vram_mb": 220,
         "auto_download": True,
-        "description": "MODNet Portrait Matting (lightweight 220MB CUDA/CPU portrait alpha matting)",
-    },
-    # OPTIONAL model (never in required_model_names_for_device): absent weight => feature reported
-    # unavailable in /api/health (`features.deepRetouch=false`) without degrading strict mode.
-    "retouchformer": {
-        "filename": "retouchformer_fp32.onnx",
-        "filename_cuda": "retouchformer_fp16.onnx",
-        "precision_env": "RETOUCHFORMER_PRECISION",  # CEIVI_RETOUCHFORMER_PRECISION=auto|fp16|fp32
-        "url": None,  # exported offline: backend/tools/retouchformer/export_onnx.py
-        "export_tool": "backend/tools/retouchformer/export_onnx.py",
-        "license": "MIT",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": False,
-        "release_after_use": True,
-        "exclusive_cuda": True,
-        "fixed_shape": True,
-        "fp16_safe": True,
-        "optional": True,
-        "estimated_vram_mb": 2600,
-        "auto_download": False,
-        "description": "RetouchFormer (AAAI 2024, weights MIT) optional 512px FFHQ-aligned deep blemish retouching "
-        "(offline-exported ONNX; FP16 on CUDA / FP32 on CPU; mask-guided low-frequency fusion)",
+        "description": "LaMa Large Mask Fourier Inpainting ONNX (wide-area eraser span > 420px, FP32 for FFT stability)",
     },
 }

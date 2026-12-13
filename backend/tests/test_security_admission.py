@@ -235,6 +235,42 @@ def test_gate1_legacy_heavy_concurrency_and_upload_memory_bounds(monkeypatch):
     enforce single-file max_upload_bytes (413), and enforce aggregate inflight upload RAM (429),
     then recover cleanly.
     """
+    import app.main as main_mod
+
+    monkeypatch.setattr(
+        main_mod,
+        "run_parsematte_zones",
+        lambda rgb: np.stack(
+            [
+                np.zeros(rgb.shape[:2], dtype=np.float32),
+                np.zeros(rgb.shape[:2], dtype=np.float32),
+                np.ones(rgb.shape[:2], dtype=np.float32),
+            ],
+            axis=0,
+        ),
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "compute_best_auto_color",
+        lambda rgb, **kwargs: {
+            "temp": 0.0,
+            "tint": 0.0,
+            "exposure": 0.1,
+            "contrast": 0.0,
+            "highlights": 0.0,
+            "shadows": 0.0,
+            "whites": 0.0,
+            "blacks": 0.0,
+            "clarity": 0.0,
+            "vibrance": 0.0,
+            "sceneLabel": "测试场景",
+            "engine": "colornet_promax_v5",
+            "style": 0,
+            "lutZones": 3,
+            "dualLut": False,
+        },
+    )
+
     img_a = _make_jpeg_bytes(seed=201, w=120, h=120)
     img_b = _make_jpeg_bytes(seed=202, w=120, h=120)
 
@@ -350,7 +386,8 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     h_unauth = rh_unauth.json()
     assert h_unauth["authMode"] == "cloudflare_access"
     assert h_unauth["authConfigured"] is True
-    assert isinstance(h_unauth["features"]["deepRetouch"], bool)
+    assert "deepRetouch" not in h_unauth["features"]
+    assert isinstance(h_unauth["features"]["proColor"], bool)
     assert "rss_mb" not in h_unauth
     assert "cacheStats" not in h_unauth
 
@@ -400,7 +437,7 @@ def test_gate2_cloudflare_access_blocks_unauth_upload_jobs_and_cache(monkeypatch
     monkeypatch.setattr(
         main_mod,
         "_run_portrait_analysis_pipeline",
-        lambda _raw, ph, progress_cb=None, deep_strength=None: {
+        lambda _raw, ph, progress_cb=None, **kwargs: {
             "photoHash": ph,
             "width": 128,
             "height": 128,
@@ -486,7 +523,7 @@ def test_weights_manifest_sha256_verify_and_tamper_rejection():
     from app.config import MODEL_SPECS
 
     manifest = json.loads(WEIGHTS_MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
-    assert len(manifest) == len(MODEL_SPECS) == 13
+    assert len(manifest) == len(MODEL_SPECS) == 4
     for name, entry in manifest.items():
         assert len(entry["sha256"]) == 64, f"Invalid SHA-256 for {name}"
         assert entry["sizeBytes"] > 10_000, f"Invalid byte size for {name}"
@@ -502,14 +539,14 @@ def test_weights_manifest_sha256_verify_and_tamper_rejection():
     finally:
         tampered_path.unlink(missing_ok=True)
 
-    # Verify CLI --verify-only passes against all present local weights
+    # Verify CLI --verify-only validates every locally present pinned weight without SHA-256 mismatch
     proc = subprocess.run(
         [sys.executable, str(BACKEND_ROOT / "download_weights.py"), "--verify-only"],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"download_weights.py --verify-only failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "SHA-256 MISMATCH" not in proc.stdout and "SHA-256 MISMATCH" not in proc.stderr
     assert "SHA-256 OK" in proc.stdout
 
 

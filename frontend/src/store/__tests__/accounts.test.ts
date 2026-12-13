@@ -59,9 +59,6 @@ const SAMPLE_TASK_DETAIL: TaskDetail = {
   thumbUrl: '/api/tasks/tsk_1/files/thumb',
   proxyUrl: '/api/tasks/tsk_1/files/proxy',
   originalUrl: '/api/tasks/tsk_1/files/original',
-  deepRetouchRequested: false,
-  deepRetouchStrength: 0.6,
-  deepRetouchApplied: false,
   errorMessage: null,
   createdAt: '2026-12-08T00:00:00Z',
   updatedAt: '2026-12-08T01:00:00Z',
@@ -102,12 +99,12 @@ describe('store/useAuthStore & server project/task workflow', () => {
   it('bootstraps account mode, logs in, and resets editor workspace on logout', async () => {
     vi.spyOn(aiClient, 'checkHealth').mockResolvedValue({
       status: 'ok',
-      version: '2.1.0',
+      version: '3.0.0',
       authMode: 'account',
       dbReady: true,
       device: 'cuda',
       cuda_ready: true,
-      features: { deepRetouch: true },
+      features: { proColor: true, proParseMatte: true, proRetouch: true },
     });
     vi.spyOn(accountClient, 'getMe').mockRejectedValueOnce(new Error('401'));
     vi.spyOn(accountClient, 'login').mockResolvedValue({

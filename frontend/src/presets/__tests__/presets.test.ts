@@ -118,7 +118,7 @@ function makeRichRecipe(): EditRecipe {
   ];
   r.manual.eraseMaskDataUrl = 'data:image/png;base64,AAAA';
   r.beautyAuto = { amount: 50, touched: ['skin.smooth'] };
-  r.ai = { deepRetouch: true };
+  r.ai = { preservedMeta: true };
   return r;
 }
 

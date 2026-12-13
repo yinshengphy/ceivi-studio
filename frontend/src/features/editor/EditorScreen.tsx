@@ -1,6 +1,6 @@
 import React, { useMemo, useRef } from 'react';
 import { ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
-import type { EditorTab } from '../../app/backNav';
+import type { EditorTab, ToolsSubTab } from '../../app/backNav';
 import { isIdentityCurve } from '../../engine/curveMath';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
@@ -12,14 +12,12 @@ import {
 import { TabBar } from '../../ui';
 import { AdjustTab } from '../adjust/AdjustTab';
 import { ProAdjustSheet } from '../adjust/ProAdjustSheet';
-import { BackgroundTab } from '../background/BackgroundTab';
 import { isBeautyActive } from '../beauty/beautyModel';
 import { BeautyTab } from '../beauty/BeautyTab';
-import { CropTab } from '../crop/CropTab';
 import type { EraseOverlayHandle } from '../erase/EraseStageOverlay';
-import { EraseTab } from '../erase/EraseTab';
 import { ExportSheet } from '../export/ExportSheet';
 import { PresetsTab } from '../presets/PresetsTab';
+import { ToolsTab } from '../tools/ToolsTab';
 import { CanvasStage } from './CanvasStage';
 import { HistoryPanel } from './HistoryPanel';
 
@@ -62,7 +60,10 @@ export const EditorScreen: React.FC = () => {
 
   const eraseOverlayRef = useRef<EraseOverlayHandle>(null);
 
-  const tabActiveDots = useMemo<Partial<Record<EditorTab, boolean>>>(() => {
+  const { tabActiveDots, toolSubDots } = useMemo<{
+    tabActiveDots: Partial<Record<EditorTab, boolean>>;
+    toolSubDots: Partial<Record<ToolsSubTab, boolean>>;
+  }>(() => {
     const def = createDefaultColorSettings();
     const hasColorEdits =
       MANUAL_COLOR_KEYS.some(
@@ -78,24 +79,33 @@ export const EditorScreen: React.FC = () => {
       }) ||
       Boolean(recipe.color.bw);
 
+    const hasBgEdits =
+      recipe.bodyBg.background.mode !== 'original' || recipe.bodyBg.background.bokehBlur > 0;
+    const hasCropEdits = Boolean(
+      recipe.geometry.crop ||
+        Math.abs(recipe.geometry.rotation) > 1e-3 ||
+        recipe.geometry.flipH ||
+        recipe.geometry.flipV ||
+        (recipe.geometry.quarterTurns ?? 0) !== 0
+    );
+    const hasEraseEdits = Boolean(
+      recipe.manual.inpaintResultUrl ||
+        recipe.manual.inpaintMaskDataUrl ||
+        recipe.manual.eraseMaskDataUrl
+    );
+
     return {
-      presets: Boolean(recipe.preset.id || recipe.color.aiLutDataUrl || recipe.color.lutId),
-      beauty: isBeautyActive(recipe),
-      adjust: hasColorEdits,
-      background:
-        recipe.bodyBg.background.mode !== 'original' || recipe.bodyBg.background.bokehBlur > 0,
-      crop: Boolean(
-        recipe.geometry.crop ||
-          Math.abs(recipe.geometry.rotation) > 1e-3 ||
-          recipe.geometry.flipH ||
-          recipe.geometry.flipV ||
-          (recipe.geometry.quarterTurns ?? 0) !== 0
-      ),
-      erase: Boolean(
-        recipe.manual.inpaintResultUrl ||
-          recipe.manual.inpaintMaskDataUrl ||
-          recipe.manual.eraseMaskDataUrl
-      ),
+      tabActiveDots: {
+        presets: Boolean(recipe.preset.id || recipe.color.aiLutDataUrl || recipe.color.lutId),
+        beauty: isBeautyActive(recipe),
+        adjust: hasColorEdits,
+        tools: hasBgEdits || hasCropEdits || hasEraseEdits,
+      },
+      toolSubDots: {
+        background: hasBgEdits,
+        crop: hasCropEdits,
+        erase: hasEraseEdits,
+      },
     };
   }, [recipe]);
 
@@ -211,13 +221,13 @@ export const EditorScreen: React.FC = () => {
           {activeTab === 'presets' && <PresetsTab />}
           {activeTab === 'beauty' && <BeautyTab />}
           {activeTab === 'adjust' && <AdjustTab />}
-          {activeTab === 'background' && <BackgroundTab />}
-          {activeTab === 'crop' && <CropTab />}
-          {activeTab === 'erase' && <EraseTab onTriggerInpaint={handleTriggerInpaint} />}
+          {activeTab === 'tools' && (
+            <ToolsTab onTriggerInpaint={handleTriggerInpaint} subDots={toolSubDots} />
+          )}
         </div>
       </section>
 
-      {/* Bottom 6-Tab Bar with live active-module dots */}
+      {/* Bottom 4-Tab Bar with live active-module dots */}
       <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
 
       {/* Bottom Sheets */}

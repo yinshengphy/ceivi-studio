@@ -7,12 +7,7 @@ data:
   # CPU-first baseline for K3s v1.36.2+k3s1 (12 logical CPUs, ~10 GiB available RAM, RTX 2060 reserved by Ollama)
   CEIVI_DEVICE: "cpu"
   NVIDIA_VISIBLE_DEVICES: "none"
-  CEIVI_MATTING_ENGINE: "auto"
-  CEIVI_FACE_PARSING_ENGINE: "easyportrait"
-  CEIVI_INPAINT_ENGINE: "auto"
-  CEIVI_PREFER_FP16: "1"
   CEIVI_CUDNN_CONV_ALGO_SEARCH: "auto"
-  CEIVI_RETOUCHFORMER_PRECISION: "auto"
   CEIVI_UNLOAD_HEAVY_AFTER_USE: "1"
   CEIVI_CPU_RAM_LIMIT_MB: "2400"
   CEIVI_VRAM_LIMIT_MB: "4500"
@@ -20,7 +15,6 @@ data:
   # Tuned for 12-CPU host within 4000m pod CPU limit (2x faster cold CPU inference than 2-core dev VM)
   CEIVI_ORT_THREADS: "4"
   CEIVI_JOB_WORKERS: "1"
-  CEIVI_ENABLE_LAMA: "1"
   CEIVI_VERIFY_WEIGHT_SHA256: "1"
   # Hard admission control (bounds active/queued jobs & aggregate in-flight upload RAM on 4GiB CPU pod)
   CEIVI_MAX_CONCURRENT_HEAVY: "2"

@@ -323,7 +323,7 @@ void main() {
     }
   }
 
-  // 4. Neutral Gray Pegtop Soft-Light Skin Retouching (exact match for Alibaba DAMO ABPN ONNX — preserves 100% real pores!)
+  // 4. Neutral Gray Pegtop Soft-Light Skin Retouching (RetouchNet-Commercial ONNX — preserves 100% real pores!)
   if (neutralGray > 0.005) {
     if (uHasNeutralGrayDelta > 0.5) {
       vec3 ng = texture(uNeutralGrayDelta, vUv).rgb;
@@ -719,7 +719,7 @@ void main() {
   }
 
   // Compute alpha matte at liquified rest UV (person matte warps WITH the person!)
-  // Preserve BiRefNet's continuous hair-strand alpha directly — NEVER hard-threshold fine hair!
+  // Preserve portrait matting's continuous hair-strand alpha directly — NEVER hard-threshold fine hair!
   float alpha = 1.0;
   if (uHasPersonMask > 0.5) {
     float rawA = texture(uMaskA, vUv).r;

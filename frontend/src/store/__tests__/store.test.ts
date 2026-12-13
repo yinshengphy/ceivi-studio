@@ -58,12 +58,14 @@ describe('features/presets/compose — non-destructive preset + manual color lay
   });
 });
 
-describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back stack', () => {
+describe('store/useEditorStore — lazy AI flow, background modes & multi-step back stack', () => {
   beforeEach(() => {
     resetStoreInternals();
     useEditorStore.setState({
       route: 'home',
       activeTab: 'presets',
+      backgroundSubTab: 'bokeh',
+      historyPanelOpen: false,
       sheets: [],
       library: [],
       libraryLoaded: true,
@@ -77,7 +79,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     vi.restoreAllMocks();
   });
 
-  it('triggers portrait analysis on openPhoto and matting ONLY upon entering background tab', async () => {
+  it('triggers portrait analysis on openPhoto and matting ONLY on-demand when bokeh > 0 or non-original backdrop is chosen', async () => {
     const analyzeSpy = vi.spyOn(aiClient, 'analyzePortrait').mockResolvedValue({
       photoHash: 'h_1',
       width: 1000,
@@ -151,27 +153,40 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(mattingSpy).not.toHaveBeenCalled();
       expect(useEditorStore.getState().route).toBe('editor');
 
-      // Entering tools tab opens the clean launcher WITHOUT triggering matting!
-      useEditorStore.getState().setActiveTab('tools');
-      expect(useEditorStore.getState().toolsSubTab).toBeNull();
+      // Entering 背景 tab or switching to 消除 / 换底 MUST NOT eagerly trigger matting!
+      useEditorStore.getState().setActiveTab('background');
+      expect(useEditorStore.getState().backgroundSubTab).toBe('bokeh');
       expect(mattingSpy).not.toHaveBeenCalled();
 
-      // Matting triggers strictly on-demand when entering 背景 sub-tool
-      useEditorStore.getState().setToolsSubTab('background');
-      expect(useEditorStore.getState().toolsSubTab).toBe('background');
+      useEditorStore.getState().setBackgroundSubTab('erase');
+      expect(useEditorStore.getState().backgroundSubTab).toBe('erase');
+      expect(mattingSpy).not.toHaveBeenCalled();
+
+      useEditorStore.getState().setBackgroundSubTab('replace');
+      expect(useEditorStore.getState().backgroundSubTab).toBe('replace');
+      expect(mattingSpy).not.toHaveBeenCalled();
+
+      // Matting triggers strictly on-demand when user enables bokeh > 0 or picks a non-original backdrop
+      useEditorStore.getState().setBackgroundSubTab('bokeh');
+      useEditorStore.getState().setBackgroundParam('bokehBlur', 55, true);
       await vi.waitFor(() => expect(mattingSpy).toHaveBeenCalledTimes(1));
       await vi.waitFor(() => expect(useEditorStore.getState().activePhoto?.mattingStatus).toBe('ready'));
 
-      // Switching sub-tools & away/back does not re-fetch matting
-      useEditorStore.getState().setToolsSubTab('crop');
-      expect(useEditorStore.getState().toolsSubTab).toBe('crop');
-      useEditorStore.getState().setToolsSubTab('erase');
-      expect(useEditorStore.getState().toolsSubTab).toBe('erase');
+      // Switching to a solid backdrop auto-clears bokehBlur and does NOT re-fetch matting
+      useEditorStore.getState().setBackgroundSubTab('replace');
+      useEditorStore.getState().setBackgroundMode('solid', { solidColor: '#438EDB' });
+      expect(useEditorStore.getState().history.present.bodyBg.background.mode).toBe('solid');
+      expect(useEditorStore.getState().history.present.bodyBg.background.bokehBlur).toBe(0);
+      expect(mattingSpy).toHaveBeenCalledTimes(1);
+
+      // Undo reverts solid backdrop back to bokeh=55 cleanly
+      useEditorStore.getState().undo();
+      expect(useEditorStore.getState().history.present.bodyBg.background.mode).toBe('original');
+      expect(useEditorStore.getState().history.present.bodyBg.background.bokehBlur).toBe(55);
+
+      // Switching away and back does not re-fetch matting
       useEditorStore.getState().setActiveTab('adjust');
-      expect(useEditorStore.getState().toolsSubTab).toBeNull();
-      useEditorStore.getState().setActiveTab('tools');
-      expect(useEditorStore.getState().toolsSubTab).toBeNull();
-      useEditorStore.getState().setToolsSubTab('background');
+      useEditorStore.getState().setActiveTab('background');
       expect(mattingSpy).toHaveBeenCalledTimes(1);
 
       // Auto-color applies returned parameters as an undoable step
@@ -180,24 +195,11 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(useEditorStore.getState().history.present.color.exposure).toBe(0.25);
       expect(useEditorStore.getState().history.present.color.temp).toBe(8);
 
-      // Crop rotate90 + flipH + undo
-      useEditorStore.getState().rotate90();
-      expect(useEditorStore.getState().history.present.geometry.quarterTurns).toBe(1);
-      useEditorStore.getState().flipHorizontal();
-      expect(useEditorStore.getState().history.present.geometry.flipH).toBe(true);
-      useEditorStore.getState().undo();
-      expect(useEditorStore.getState().history.present.geometry.flipH).toBe(false);
-
-      // Multi-step back: close sheet -> exit sub-tool -> exit tools tab -> go home -> exit(false)
+      // Multi-step back: close sheet -> exit active tab to presets -> go home -> exit(false)
       useEditorStore.getState().openSheet('export');
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().sheets).toEqual([]);
-      expect(useEditorStore.getState().activeTab).toBe('tools');
-      expect(useEditorStore.getState().toolsSubTab).toBe('background');
-
-      expect(useEditorStore.getState().handleBack()).toBe(true);
-      expect(useEditorStore.getState().activeTab).toBe('tools');
-      expect(useEditorStore.getState().toolsSubTab).toBeNull();
+      expect(useEditorStore.getState().activeTab).toBe('background');
 
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().activeTab).toBe('presets');
@@ -553,14 +555,14 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
     store.setHistoryCompareIndex(null);
     store.selectPreset('portrait-cream'); // step 1
     store.setColorField('contrast', 18, true); // step 2
-    store.rotate90(); // step 3
+    store.setBackgroundParam('bokehBlur', 55, true); // step 3
 
     let s = useEditorStore.getState();
     const timeline3 = getHistoryTimeline(s.history);
     expect(timeline3.entries.length).toBe(4);
     expect(timeline3.entries[1].meta.label).toContain('奶油肌');
     expect(timeline3.entries[2].meta.label).toContain('对比度');
-    expect(timeline3.entries[3].meta.label).toBe('旋转 90°');
+    expect(timeline3.entries[3].meta.label).toBe('背景虚化 55');
 
     // Jump back to step 0 (原图) without losing steps 1..3
     store.jumpToHistory(0);
@@ -994,7 +996,11 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(st.history.present.color.aiLutIntensity).toBe(50);
       expect(st.history.present.portrait.global.skin.neutralGray).toBe(18);
 
-      // Switch to a built-in preset -> strips dynamic AI LUT & old sliders cleanly
+      // Pin this AI preset as a protected snapshot before switching to another preset
+      st.toggleHistorySnapshot();
+      expect(useEditorStore.getState().history.presentMeta?.pinned).toBe(true);
+
+      // Switch to a built-in preset -> strips dynamic AI LUT & old sliders cleanly, creates new step because snapshot is pinned
       st.selectPreset('portrait-cream');
       st = useEditorStore.getState();
       expect(st.history.present.preset.id).toBe('portrait-cream');
@@ -1002,7 +1008,7 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(st.history.present.color.aiLutIntensity).toBe(0);
       expect(st.history.present.color.lutId).toBe('cream');
 
-      // Undo restores dynamic AI preset cleanly
+      // Undo restores pinned dynamic AI preset cleanly
       st.undo();
       st = useEditorStore.getState();
       expect(st.history.present.preset.id).toBe('ai-rec-s0');
@@ -1232,5 +1238,120 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       await photoStore.delete(freshRec.id);
       await photoStore.delete(editedRec.id);
     }
+  });
+
+  it('coalesces repeated same-dimension edits, auto-dedupes reverts to baseline, and protects pinned snapshots', () => {
+    const store = useEditorStore.getState();
+
+    // 1. Repeated preset trials coalesce into ONE step instead of flooding History
+    store.selectPreset('portrait-cream');
+    store.selectPreset('portrait-jfresh');
+    store.selectPreset('film-portra400');
+    let tl = getHistoryTimeline(useEditorStore.getState().history);
+    expect(tl.entries.length).toBe(2); // [原图, 预设 · ...]
+    expect(tl.entries[1].meta.mergeKey).toBe('preset');
+    expect(useEditorStore.getState().history.present.preset.id).toBe('film-portra400');
+
+    // Reverting preset back to null matches exact step 0 baseline -> auto-dedupes the step!
+    store.selectPreset(null);
+    tl = getHistoryTimeline(useEditorStore.getState().history);
+    expect(tl.entries.length).toBe(1);
+    expect(tl.entries[0].meta.label).toBe('原图');
+
+    // 2. Repeated tweaks to the same color slider coalesce; switching slider creates a new step
+    store.setColorField('exposure', 0.25, true);
+    store.setColorField('exposure', 0.6, true);
+    store.setColorField('exposure', 0.85, true);
+    tl = getHistoryTimeline(useEditorStore.getState().history);
+    expect(tl.entries.length).toBe(2);
+    expect(tl.entries[1].meta.label).toBe('曝光 +0.85');
+
+    // Reverting exposure back to 0 auto-dedupes cleanly
+    store.setColorField('exposure', 0, true);
+    expect(getHistoryTimeline(useEditorStore.getState().history).entries.length).toBe(1);
+
+    // 3. Repeated backdrop color picks coalesce into ONE step with exact swatch label
+    store.setBackgroundMode('solid', { solidColor: '#438EDB' });
+    store.setBackgroundMode('solid', { solidColor: '#D93B3F' });
+    store.setBackgroundMode('solid', { solidColor: '#F7F8FA' });
+    tl = getHistoryTimeline(useEditorStore.getState().history);
+    expect(tl.entries.length).toBe(2);
+    expect(tl.entries[1].meta.label).toBe('换底 · 纯色 · 纯净白');
+    expect(tl.entries[1].meta.mergeKey).toBe('bg:replace');
+
+    // 4. Pinning as a Snapshot protects it from being overwritten by subsequent same-dimension edits
+    store.toggleHistorySnapshot();
+    expect(useEditorStore.getState().history.presentMeta?.pinned).toBe(true);
+    expect(useEditorStore.getState().history.presentMeta?.snapshotName).toBe('快照 1');
+
+    store.setBackgroundMode('solid', { solidColor: '#438EDB' });
+    tl = getHistoryTimeline(useEditorStore.getState().history);
+    expect(tl.entries.length).toBe(3); // [原图, 快照1(纯净白), 换底·证件蓝]
+    expect(tl.entries[1].meta.pinned).toBe(true);
+    expect(tl.entries[2].meta.label).toBe('换底 · 纯色 · 证件蓝');
+  });
+
+  it('tracks AI 超清 (clarityEnabled) in History and syncs activePhoto proxy/clarity state on undo/redo/jump', async () => {
+    useEditorStore.setState({
+      route: 'editor',
+      history: createHistory(createDefaultRecipe(), '原图'),
+      activePhoto: {
+        id: 'photo_clarity_hist',
+        name: 'shot.jpg',
+        width: 800,
+        height: 1000,
+        proxyWidth: 800,
+        proxyHeight: 1000,
+        mimeType: 'image/jpeg',
+        proxyUrl: 'blob:orig-proxy',
+        thumbUrl: 'blob:thumb',
+        createdAt: 1000,
+        updatedAt: 1000,
+        stats: null,
+        aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
+        mattingStatus: 'idle',
+        clarityStatus: 'applied',
+        clarityEnabled: false,
+        clarityScale: 2,
+        clarityProxyUrl: 'blob:clarity-2x',
+        clarityOriginalProxyUrl: 'blob:orig-proxy',
+        clarityWidth: 1600,
+        clarityHeight: 2000,
+        clarityOriginalWidth: 800,
+        clarityOriginalHeight: 1000,
+      },
+    });
+
+    // Toggle ON -> creates history step with clarityEnabled = true and switches proxyUrl
+    await useEditorStore.getState().toggleClarityEnhance();
+    let st = useEditorStore.getState();
+    expect(st.history.past.length).toBe(1);
+    expect(st.history.present.bodyBg.enhance.clarityEnabled).toBe(true);
+    expect(st.history.presentMeta?.label).toBe('开启 AI 超清 2×');
+    expect(st.activePhoto?.clarityEnabled).toBe(true);
+    expect(st.activePhoto?.proxyUrl).toBe('blob:clarity-2x');
+    expect(st.activePhoto?.proxyWidth).toBe(1600);
+
+    // Undo cleanly reverts clarityEnabled & proxyUrl back to original
+    st.undo();
+    st = useEditorStore.getState();
+    expect(Boolean(st.history.present.bodyBg.enhance.clarityEnabled)).toBe(false);
+    expect(st.activePhoto?.clarityEnabled).toBe(false);
+    expect(st.activePhoto?.proxyUrl).toBe('blob:orig-proxy');
+    expect(st.activePhoto?.proxyWidth).toBe(800);
+
+    // Redo restores clarityEnabled & 2x proxyUrl
+    st.redo();
+    st = useEditorStore.getState();
+    expect(st.history.present.bodyBg.enhance.clarityEnabled).toBe(true);
+    expect(st.activePhoto?.clarityEnabled).toBe(true);
+    expect(st.activePhoto?.proxyUrl).toBe('blob:clarity-2x');
+
+    // Toggle OFF right after ON auto-dedupes back to Step 0 baseline!
+    await st.toggleClarityEnhance();
+    st = useEditorStore.getState();
+    expect(st.history.past.length).toBe(0);
+    expect(st.activePhoto?.clarityEnabled).toBe(false);
+    expect(st.activePhoto?.proxyUrl).toBe('blob:orig-proxy');
   });
 });

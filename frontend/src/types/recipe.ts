@@ -252,6 +252,7 @@ export interface RelightSettings {
 export interface EnhanceSettings {
   denoise: number; // 0 ~ 100 AI 降噪
   detail: number; // 0 ~ 100 AI 画质超清细节
+  clarityEnabled?: boolean; // PASS 0 AI 超清画质开关（纳入历史记录与撤销）
 }
 
 export interface BodyBgSettings {

@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  LayoutGrid,
+  Image as ImageIcon,
   SlidersHorizontal,
   Sparkles,
   Wand2,
@@ -18,7 +18,7 @@ const TABS: Array<{ id: EditorTab; label: string; icon: React.ReactNode }> = [
   { id: 'presets', label: '精修', icon: <Sparkles className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
   { id: 'beauty', label: '美颜', icon: <Wand2 className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
   { id: 'adjust', label: '调色', icon: <SlidersHorizontal className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'tools', label: '工具', icon: <LayoutGrid className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
+  { id: 'background', label: '背景', icon: <ImageIcon className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
 ];
 
 export const TabBar: React.FC<TabBarProps> = ({ activeTab, onSelect, activeDots }) => {

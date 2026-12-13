@@ -79,9 +79,9 @@ export const BeautyTab: React.FC = () => {
     if (toolId === 'auto' && (recipe.beautyAuto?.amount ?? 0) === 0) {
       const autoTool = BEAUTY_TOOLS.find((t) => t.id === 'auto');
       if (autoTool) {
-        beginTransaction();
+        beginTransaction('beauty:auto');
         setBeautyToolValue(autoTool, DEFAULT_AUTO_AMOUNT);
-        commitTransaction('自然美颜');
+        commitTransaction();
         triggerEffectFeedback('已应用自然美颜');
       }
     }

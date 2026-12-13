@@ -13,9 +13,9 @@ import {
   isAtRoot,
   resolveBack,
   type AppRoute,
+  type BackgroundSubTab,
   type EditorTab,
   type SheetId,
-  type ToolsSubTab,
 } from '../app/backNav';
 import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
@@ -38,17 +38,6 @@ import {
   type ImageStatsLike,
 } from '../features/presets/presetApi';
 import { sharedPresetThumbRenderer } from '../features/presets/thumbnailRenderer';
-import {
-  aspectRatioValue,
-  cropForAspect,
-  effectiveCrop,
-  fitCropToRotation,
-  frameSize,
-  mirrorCropH,
-  normalizeQuarterTurns,
-  rotateCropClockwise,
-  swapAspectId,
-} from '../lib/geometry';
 import {
   blobToDataUrl,
   blobToImageData,
@@ -80,11 +69,9 @@ import {
   type BackgroundSettings,
   type BuiltinPresetRecommendation,
   type ColorSettings,
-  type CropRect,
   type CurveChannel,
   type CurvePoint,
   type EditRecipe,
-  type GeometrySettings,
   type HealthResponse,
   type HslColor,
   type PhotoAiAssets,
@@ -104,10 +91,16 @@ import {
   MAX_HISTORY,
   redo as historyRedo,
   setPresent as historySetPresent,
+  togglePinSnapshot as historyTogglePinSnapshot,
   undo as historyUndo,
   type History,
 } from './history';
-import { diffRecipes, inferRecipeStepLabel } from './historyDiff';
+import {
+  describeBackgroundSource,
+  diffRecipes,
+  inferRecipeStepLabel,
+  recipesEqual,
+} from './historyDiff';
 import { normalizeRecipe } from './recipeUtils';
 
 export interface LibraryEntry {
@@ -166,7 +159,7 @@ interface EditorStoreState {
   // Navigation & sheets
   route: AppRoute;
   activeTab: EditorTab;
-  toolsSubTab: ToolsSubTab | null;
+  backgroundSubTab: BackgroundSubTab;
   sheets: SheetId[];
   photoActionTargetId: string | null;
 
@@ -219,7 +212,7 @@ interface EditorStoreState {
   openSheet: (sheet: SheetId, photoTargetId?: string | null) => void;
   closeSheet: (sheet?: SheetId) => void;
   setActiveTab: (tab: EditorTab) => void;
-  setToolsSubTab: (sub: ToolsSubTab | null) => void;
+  setBackgroundSubTab: (sub: BackgroundSubTab) => void;
   goHome: () => void;
   goProjectsHome: () => void;
   openSettings: () => void;
@@ -246,8 +239,8 @@ interface EditorStoreState {
   deletePhoto: (id: string) => Promise<void>;
 
   // Actions: History & recipe mutations
-  beginTransaction: () => void;
-  commitTransaction: (label?: string) => void;
+  beginTransaction: (mergeKey?: string) => void;
+  commitTransaction: (label?: string, mergeKey?: string) => void;
   undo: () => void;
   redo: () => void;
   canUndo: () => boolean;
@@ -255,9 +248,15 @@ interface EditorStoreState {
   setHistoryPanelOpen: (open: boolean) => void;
   toggleHistoryPanel: () => void;
   jumpToHistory: (index: number) => void;
+  toggleHistorySnapshot: (index?: number, name?: string) => void;
   setHistoryCompareIndex: (index: number | null) => void;
   setCompareSplitMode: (split: boolean) => void;
-  mutateRecipe: (mutator: (draft: EditRecipe) => void, record?: boolean, label?: string) => void;
+  mutateRecipe: (
+    mutator: (draft: EditRecipe) => void,
+    record?: boolean,
+    label?: string,
+    mergeKey?: string
+  ) => void;
   resetRecipe: () => void;
 
   // Actions: Presets
@@ -277,7 +276,7 @@ interface EditorStoreState {
   runAutoColor: (opts?: { resetPreset?: boolean; style?: number }) => Promise<void>;
   runAutoRetouch: (opts?: { resetPreset?: boolean; style?: number }) => Promise<void>;
 
-  // Actions: Background
+  // Actions: Background (虚化 / 消除 / 换底)
   setBackgroundMode: (mode: BackgroundMode, extra?: Partial<BackgroundSettings>) => void;
   setBackgroundParam: <K extends keyof BackgroundSettings>(
     key: K,
@@ -287,15 +286,7 @@ interface EditorStoreState {
   pickCustomBackground: () => Promise<void>;
   ensureMatting: (force?: boolean) => Promise<void>;
 
-  // Actions: Crop & Geometry
-  setCropRect: (crop: CropRect | null, record?: boolean) => void;
-  setStraighten: (deg: number, record?: boolean) => void;
-  setAspectRatio: (aspectId: string) => void;
-  rotate90: () => void;
-  flipHorizontal: () => void;
-  resetCrop: () => void;
-
-  // Actions: Erase / Inpaint
+  // Actions: Erase / Inpaint (nested under 背景 → 消除)
   setEraseMode: (mode: 'paint' | 'eraser') => void;
   setEraseBrushSize: (size: number) => void;
   setEraseHasStrokes: (has: boolean) => void;
@@ -396,9 +387,32 @@ function syncBackIntercept(state: {
   route: AppRoute;
   sheets: SheetId[];
   activeTab: EditorTab;
-  toolsSubTab?: ToolsSubTab | null;
 }): void {
   platform.setBackInterceptEnabled(!isAtRoot(state));
+}
+
+function syncPhotoClarityWithRecipe(
+  photo: ActivePhotoSession | null,
+  recipe: EditRecipe
+): ActivePhotoSession | null {
+  if (!photo || !photo.clarityProxyUrl || !photo.clarityOriginalProxyUrl) return photo;
+  const wantClarity = Boolean(recipe.bodyBg.enhance?.clarityEnabled);
+  if (Boolean(photo.clarityEnabled) === wantClarity) return photo;
+  const nextW = wantClarity
+    ? (photo.clarityWidth ?? photo.width)
+    : (photo.clarityOriginalWidth ?? photo.width);
+  const nextH = wantClarity
+    ? (photo.clarityHeight ?? photo.height)
+    : (photo.clarityOriginalHeight ?? photo.height);
+  return {
+    ...photo,
+    clarityEnabled: wantClarity,
+    proxyUrl: wantClarity ? photo.clarityProxyUrl : photo.clarityOriginalProxyUrl,
+    width: nextW,
+    height: nextH,
+    proxyWidth: nextW,
+    proxyHeight: nextH,
+  };
 }
 
 function hydrateAiAssetsFromTask(task: TaskDetail): {
@@ -668,6 +682,17 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
           : s
       );
+      if (photo.clarityEnabled && !st.history.present.bodyBg.enhance?.clarityEnabled) {
+        const scaleTag = (photo.clarityScale ?? 1) > 1 ? ` ${photo.clarityScale}×` : '';
+        get().mutateRecipe(
+          (draft) => {
+            draft.bodyBg.enhance.clarityEnabled = true;
+          },
+          true,
+          `开启 AI 超清${scaleTag}`,
+          'clarity'
+        );
+      }
       return;
     }
 
@@ -692,9 +717,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         if (hasFace) {
           applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
         }
+        if (photo.clarityEnabled) {
+          draft.bodyBg.enhance.clarityEnabled = true;
+        }
       },
       true,
-      stepLabel
+      stepLabel,
+      'autoRetouch'
     );
 
     if (hasFace) {
@@ -709,7 +738,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
   return {
     route: 'home',
     activeTab: DEFAULT_TAB,
-    toolsSubTab: null,
+    backgroundSubTab: 'bokeh',
     sheets: [],
     photoActionTargetId: null,
 
@@ -726,7 +755,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     activePhoto: null,
     history: createHistory(createDefaultRecipe()),
-    historyPanelOpen: typeof window !== 'undefined' && window.innerWidth >= 1024,
+    historyPanelOpen: false,
     historyCompareIndex: null,
     compareSplitMode: false,
 
@@ -755,12 +784,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     openSheet(sheet, photoTargetId = null) {
       set((s) => {
         const sheets = s.sheets.includes(sheet) ? s.sheets : [...s.sheets, sheet];
-        syncBackIntercept({
-          route: s.route,
-          sheets,
-          activeTab: s.activeTab,
-          toolsSubTab: s.toolsSubTab,
-        });
+        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
         return { sheets, photoActionTargetId: photoTargetId ?? s.photoActionTargetId };
       });
     },
@@ -769,12 +793,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set((s) => {
         if (s.sheets.length === 0) return s;
         const sheets = sheet ? s.sheets.filter((id) => id !== sheet) : s.sheets.slice(0, -1);
-        syncBackIntercept({
-          route: s.route,
-          sheets,
-          activeTab: s.activeTab,
-          toolsSubTab: s.toolsSubTab,
-        });
+        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
         const keepTarget =
           sheets.includes('photoActions') ||
           sheets.includes('projectActions') ||
@@ -788,37 +807,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     setActiveTab(tab) {
       const prev = get().activeTab;
-      if (prev === tab && get().toolsSubTab === null) return;
+      if (prev === tab) return;
       platform.haptic('selection');
       set((s) => {
-        syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab, toolsSubTab: null });
-        return {
-          activeTab: tab,
-          // Always open 工具 at its clean 3-card launcher (zero wasted matting) and exit sub-tools when switching tabs
-          toolsSubTab: null,
-        };
+        syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab });
+        return { activeTab: tab };
       });
     },
 
-    setToolsSubTab(sub) {
-      const prev = get().toolsSubTab;
-      if (prev !== sub) {
-        set((s) => {
-          syncBackIntercept({
-            route: s.route,
-            sheets: s.sheets,
-            activeTab: s.activeTab,
-            toolsSubTab: sub,
-          });
-          return {
-            toolsSubTab: sub,
-            ...(sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
-          };
-        });
-      }
-      if (sub === 'background' && get().activeTab === 'tools') {
-        void get().ensureMatting(false);
-      }
+    setBackgroundSubTab(sub) {
+      if (get().backgroundSubTab === sub) return;
+      platform.haptic('selection');
+      set({ backgroundSubTab: sub });
     },
 
     goHome() {
@@ -872,11 +872,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           route: nextRoute,
           sheets: [] as SheetId[],
           activeTab: DEFAULT_TAB,
-          toolsSubTab: null,
         };
         syncBackIntercept(next);
         return {
           ...next,
+          backgroundSubTab: 'bokeh' as const,
           activeProjectId: targetProjectId ?? (nextRoute === 'home' ? null : s.activeProjectId),
           activePhoto: null,
           historyCompareIndex: null,
@@ -936,11 +936,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           route: 'home' as const,
           sheets: [] as SheetId[],
           activeTab: DEFAULT_TAB,
-          toolsSubTab: null,
         };
         syncBackIntercept(next);
         return {
           ...next,
+          backgroundSubTab: 'bokeh' as const,
           activeProjectId: null,
           projectTasks: [],
           activePhoto: null,
@@ -969,11 +969,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           route: 'settings' as const,
           sheets: [] as SheetId[],
           activeTab: DEFAULT_TAB,
-          toolsSubTab: null,
         };
         syncBackIntercept(next);
         return {
           ...next,
+          backgroundSubTab: 'bokeh' as const,
           photoActionTargetId: null,
         };
       });
@@ -985,14 +985,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         route: s.route,
         sheets: s.sheets,
         activeTab: s.activeTab,
-        toolsSubTab: s.toolsSubTab,
       });
       if (action === 'closeSheet') {
         get().closeSheet();
-        return true;
-      }
-      if (action === 'exitSubTool') {
-        get().setToolsSubTab(null);
         return true;
       }
       if (action === 'exitTool') {
@@ -1039,11 +1034,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         route: 'home' as const,
         sheets: [] as SheetId[],
         activeTab: DEFAULT_TAB,
-        toolsSubTab: null,
       };
       syncBackIntercept(nav);
       set({
         ...nav,
+        backgroundSubTab: 'bokeh' as const,
         photoActionTargetId: null,
         projects: [],
         projectsLoaded: false,
@@ -1359,7 +1354,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
-            toolsSubTab: null,
+            backgroundSubTab: 'bokeh' as const,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1615,7 +1610,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
-            toolsSubTab: null,
+            backgroundSubTab: 'bokeh' as const,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1746,7 +1741,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
-          toolsSubTab: null,
+          backgroundSubTab: 'bokeh' as const,
           eraseMode: 'paint',
           eraseHasStrokes: false,
           aiTaskLoading: null,
@@ -1806,16 +1801,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // History & Recipe
     // -----------------------------------------------------------------------
 
-    beginTransaction() {
+    beginTransaction(mergeKey) {
       set((s) => ({
-        history: historyBegin(s.history),
+        history: historyBegin(s.history, undefined, mergeKey),
         ...(s.activePhoto?.autoRetouchPending
           ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
           : {}),
       }));
     },
 
-    commitTransaction(label) {
+    commitTransaction(label, mergeKey) {
       set((s) => {
         if (s.history.txBase === null) return s;
         const resolvedLabel =
@@ -1824,9 +1819,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           (s.history.txBase !== s.history.present
             ? inferRecipeStepLabel(s.history.txBase, s.history.present)
             : undefined);
-        const nextHistory = historyCommit(s.history, undefined, resolvedLabel);
+        const nextHistory = historyCommit(
+          s.history,
+          undefined,
+          resolvedLabel,
+          mergeKey,
+          recipesEqual
+        );
         return {
           history: nextHistory,
+          activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
@@ -1836,14 +1838,26 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     undo() {
       if (!historyCanUndo(get().history)) return;
       platform.haptic('light');
-      set((s) => ({ history: historyUndo(s.history) }));
+      set((s) => {
+        const nextHistory = historyUndo(s.history);
+        return {
+          history: nextHistory,
+          activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+        };
+      });
       schedulePersistRecipe();
     },
 
     redo() {
       if (!historyCanRedo(get().history)) return;
       platform.haptic('light');
-      set((s) => ({ history: historyRedo(s.history) }));
+      set((s) => {
+        const nextHistory = historyRedo(s.history);
+        return {
+          history: nextHistory,
+          activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+        };
+      });
       schedulePersistRecipe();
     },
 
@@ -1872,16 +1886,37 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             (baseHistory.txBase !== baseHistory.present
               ? inferRecipeStepLabel(baseHistory.txBase, baseHistory.present)
               : undefined);
-          baseHistory = historyCommit(baseHistory, undefined, resolvedLabel);
+          baseHistory = historyCommit(baseHistory, undefined, resolvedLabel, undefined, recipesEqual);
         }
         const nextHistory = historyJumpTo(baseHistory, index);
         if (nextHistory === s.history) return s;
         return {
           history: nextHistory,
+          activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
       schedulePersistRecipe();
+    },
+
+    toggleHistorySnapshot(index, name) {
+      platform.haptic('selection');
+      let nowPinned = false;
+      set((s) => {
+        const targetIdx = index ?? s.history.past.length;
+        const nextHistory = historyTogglePinSnapshot(s.history, targetIdx, name);
+        if (nextHistory === s.history) return s;
+        const curIdx = nextHistory.past.length;
+        const targetMeta =
+          targetIdx < curIdx
+            ? nextHistory.pastMeta?.[targetIdx]
+            : targetIdx === curIdx
+              ? nextHistory.presentMeta
+              : nextHistory.futureMeta?.[targetIdx - curIdx - 1];
+        nowPinned = Boolean(targetMeta?.pinned);
+        return { history: nextHistory };
+      });
+      get().addToast('info', nowPinned ? '已保存为版本快照（不会被后续微调覆盖）' : '已取消快照标记');
     },
 
     setHistoryCompareIndex(index) {
@@ -1904,7 +1939,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       });
     },
 
-    mutateRecipe(mutator, record = true, label) {
+    mutateRecipe(mutator, record = true, label, mergeKey) {
       set((s) => {
         const next = produce(s.history.present, mutator);
         if (next === s.history.present) return s;
@@ -1913,12 +1948,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           (record && s.history.txBase === null
             ? inferRecipeStepLabel(s.history.present, next)
             : undefined);
-        const nextHistory = historySetPresent(s.history, next, record, undefined, resolvedLabel);
+        const nextHistory = historySetPresent(
+          s.history,
+          next,
+          record,
+          undefined,
+          resolvedLabel,
+          mergeKey,
+          recipesEqual
+        );
+        const basePhoto = s.activePhoto?.autoRetouchPending
+          ? { ...s.activePhoto, autoRetouchPending: false }
+          : s.activePhoto;
         return {
           history: nextHistory,
-          ...(s.activePhoto?.autoRetouchPending
-            ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
-            : {}),
+          activePhoto: syncPhotoClarityWithRecipe(basePhoto, nextHistory.present),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
@@ -1961,7 +2005,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             syncPresetSlidersToRecipe(draft, null, 0, photo?.stats);
           },
           true,
-          '无预设'
+          '无预设',
+          'preset'
         );
         get().triggerEffectFeedback('已清除调色预设');
         return;
@@ -1976,7 +2021,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           syncPresetSlidersToRecipe(draft, preset, targetIntensity, photo?.stats);
         },
         true,
-        preset.isDynamicAi ? `AI 推荐 · ${preset.name}` : `预设 · ${preset.name}`
+        preset.isDynamicAi ? `AI 推荐 · ${preset.name}` : `预设 · ${preset.name}`,
+        'preset'
       );
       get().triggerEffectFeedback(`已应用 · ${preset.name}`);
     },
@@ -1984,14 +2030,19 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     setPresetIntensity(intensity) {
       const clamped = Math.max(0, Math.min(100, Math.round(intensity)));
       const photo = get().activePhoto;
-      get().mutateRecipe((draft) => {
-        const preset = resolvePresetForPhoto(draft.preset.id, photo);
-        if (!preset) {
-          draft.preset.intensity = clamped;
-          return;
-        }
-        syncPresetSlidersToRecipe(draft, preset, clamped, photo?.stats);
-      }, false);
+      get().mutateRecipe(
+        (draft) => {
+          const preset = resolvePresetForPhoto(draft.preset.id, photo);
+          if (!preset) {
+            draft.preset.intensity = clamped;
+            return;
+          }
+          syncPresetSlidersToRecipe(draft, preset, clamped, photo?.stats);
+        },
+        false,
+        undefined,
+        'preset'
+      );
     },
 
     async fetchPresetRecommendations(force = false) {
@@ -2076,19 +2127,24 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // -----------------------------------------------------------------------
 
     setBeautyToolValue(tool, value) {
-      get().mutateRecipe((draft) => {
-        applyBeautyTool(draft, tool, value);
-        // If one-tap beauty overwrote untouched fields, clear stale preset beauty deltas for them
-        // so switching presets or reverting to 原图 preserves the one-tap beauty values cleanly.
-        if (tool.id === 'auto' && draft.preset.appliedBeauty) {
-          const touched = new Set(draft.beautyAuto?.touched ?? []);
-          for (const field of Object.keys(BEAUTY_BUNDLE)) {
-            if (!touched.has(field)) {
-              delete draft.preset.appliedBeauty[field as PresetBeautyKey];
+      get().mutateRecipe(
+        (draft) => {
+          applyBeautyTool(draft, tool, value);
+          // If one-tap beauty overwrote untouched fields, clear stale preset beauty deltas for them
+          // so switching presets or reverting to 原图 preserves the one-tap beauty values cleanly.
+          if (tool.id === 'auto' && draft.preset.appliedBeauty) {
+            const touched = new Set(draft.beautyAuto?.touched ?? []);
+            for (const field of Object.keys(BEAUTY_BUNDLE)) {
+              if (!touched.has(field)) {
+                delete draft.preset.appliedBeauty[field as PresetBeautyKey];
+              }
             }
           }
-        }
-      }, false);
+        },
+        false,
+        undefined,
+        `beauty:${tool.id}`
+      );
     },
 
     clearBeauty() {
@@ -2106,7 +2162,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           clearAllBeauty(draft);
         },
         true,
-        '无美颜'
+        '无美颜',
+        'beauty:clear'
       );
       get().triggerEffectFeedback('已关闭美颜');
     },
@@ -2116,21 +2173,36 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // -----------------------------------------------------------------------
 
     setColorField(key, value, record = false) {
-      get().mutateRecipe((draft) => {
-        (draft.color as unknown as Record<string, unknown>)[key] = value;
-      }, record);
+      get().mutateRecipe(
+        (draft) => {
+          (draft.color as unknown as Record<string, unknown>)[key] = value;
+        },
+        record,
+        undefined,
+        `color:${String(key)}`
+      );
     },
 
     setCurvePoints(channel, points, record = false) {
-      get().mutateRecipe((draft) => {
-        draft.color.curve[channel] = points;
-      }, record);
+      get().mutateRecipe(
+        (draft) => {
+          draft.color.curve[channel] = points;
+        },
+        record,
+        undefined,
+        `color:curve:${channel}`
+      );
     },
 
     setHslValue(color, prop, value, record = false) {
-      get().mutateRecipe((draft) => {
-        draft.color.hsl[color][prop] = Math.max(-100, Math.min(100, Math.round(value)));
-      }, record);
+      get().mutateRecipe(
+        (draft) => {
+          draft.color.hsl[color][prop] = Math.max(-100, Math.min(100, Math.round(value)));
+        },
+        record,
+        undefined,
+        `color:hsl:${color}:${prop}`
+      );
     },
 
     resetProAdjust() {
@@ -2447,44 +2519,70 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     },
 
     // -----------------------------------------------------------------------
-    // Background
+    // Background (虚化 / 消除 / 换底) — strictly on-demand matting
     // -----------------------------------------------------------------------
 
     setBackgroundMode(mode, extra) {
       platform.haptic('selection');
-      const stepLabels: Record<BackgroundMode, string> = {
-        original: '还原原图背景',
-        solid: '切换纯色背景',
-        preset: '切换预设背景',
-        custom: '自定义背景',
+      const previewBg: BackgroundSettings = {
+        ...get().history.present.bodyBg.background,
+        mode,
+        ...(mode === 'original' ? { presetBgId: null, customBgUrl: null } : {}),
+        ...(mode === 'solid' || mode === 'preset' ? { bokehBlur: 0 } : {}),
+        ...(extra ?? {}),
       };
+      const desc = describeBackgroundSource(previewBg);
+      const stepLabel = mode === 'original' ? '还原原图背景' : `换底 · ${desc}`;
       get().mutateRecipe(
         (draft) => {
           draft.bodyBg.background.mode = mode;
           if (mode === 'original') {
             draft.bodyBg.background.presetBgId = null;
             draft.bodyBg.background.customBgUrl = null;
+          } else if (mode === 'solid' || mode === 'preset') {
+            // Flat solid / studio gradient backdrops should not inherit accidental bokeh blur
+            draft.bodyBg.background.bokehBlur = 0;
           }
           if (extra) {
             Object.assign(draft.bodyBg.background, extra);
           }
         },
         true,
-        stepLabels[mode] ?? '更新背景'
+        stepLabel,
+        'bg:replace'
       );
-      const modeLabels: Record<BackgroundMode, string> = {
-        original: '已还原原图背景',
-        solid: '已切换纯色背景',
-        preset: '已切换预设背景',
-        custom: '已应用自定义背景',
-      };
-      get().triggerEffectFeedback(modeLabels[mode] ?? '已更新背景');
+      if (mode !== 'original') {
+        void get().ensureMatting(false);
+      }
+      get().triggerEffectFeedback(mode === 'original' ? '已还原原图背景' : `已切换 · ${desc}`);
     },
 
     setBackgroundParam(key, value, record = false) {
-      get().mutateRecipe((draft) => {
-        (draft.bodyBg.background as unknown as Record<string, unknown>)[key] = value;
-      }, record);
+      const mergeKey =
+        key === 'bokehBlur'
+          ? 'bg:bokeh'
+          : key === 'edgeFeather'
+            ? 'bg:feather'
+            : `bg:${String(key)}`;
+      const label =
+        record && key === 'bokehBlur'
+          ? Number(value) > 0
+            ? `背景虚化 ${Math.round(Number(value))}`
+            : '关闭背景虚化'
+          : record && key === 'edgeFeather'
+            ? `边缘柔化 ${Math.round(Number(value))}`
+            : undefined;
+      get().mutateRecipe(
+        (draft) => {
+          (draft.bodyBg.background as unknown as Record<string, unknown>)[key] = value;
+        },
+        record,
+        label,
+        mergeKey
+      );
+      if (key === 'bokehBlur' && Number(value) > 0) {
+        void get().ensureMatting(false);
+      }
     },
 
     async pickCustomBackground() {
@@ -2561,105 +2659,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     },
 
     // -----------------------------------------------------------------------
-    // Crop & Geometry
-    // -----------------------------------------------------------------------
-
-    setCropRect(crop, record = false) {
-      get().mutateRecipe((draft) => {
-        draft.geometry.crop = crop;
-      }, record);
-    },
-
-    setStraighten(deg, record = false) {
-      const photo = get().activePhoto;
-      const clamped = Math.max(-45, Math.min(45, Math.round(deg * 10) / 10));
-      get().mutateRecipe((draft) => {
-        draft.geometry.rotation = clamped;
-        if (photo && Math.abs(clamped) > 0.05) {
-          const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
-          const cur = effectiveCrop(draft.geometry, false);
-          draft.geometry.crop = fitCropToRotation(cur, clamped, f.w / Math.max(1, f.h));
-        }
-      }, record);
-    },
-
-    setAspectRatio(aspectId) {
-      const photo = get().activePhoto;
-      platform.haptic('selection');
-      get().mutateRecipe(
-        (draft) => {
-          draft.geometry.aspectRatio = aspectId;
-          if (!photo) return;
-          const f = frameSize(photo.proxyWidth, photo.proxyHeight, draft.geometry.quarterTurns);
-          const ratio = aspectRatioValue(aspectId, f.w, f.h);
-          if (ratio === null) return;
-          const cur = effectiveCrop(draft.geometry, false);
-          const center = { x: cur.x + cur.w / 2, y: cur.y + cur.h / 2 };
-          let nextCrop = cropForAspect(ratio, f.w, f.h, center);
-          if (Math.abs(draft.geometry.rotation) > 0.05) {
-            nextCrop = fitCropToRotation(nextCrop, draft.geometry.rotation, f.w / Math.max(1, f.h));
-          }
-          draft.geometry.crop = nextCrop;
-        },
-        true,
-        aspectId === 'free' ? '自由裁剪' : `裁剪比例 ${aspectId}`
-      );
-    },
-
-    rotate90() {
-      platform.haptic('light');
-      get().mutateRecipe(
-        (draft) => {
-          draft.geometry.quarterTurns = normalizeQuarterTurns((draft.geometry.quarterTurns ?? 0) + 1);
-          draft.geometry.aspectRatio = swapAspectId(draft.geometry.aspectRatio);
-          if (draft.geometry.crop) {
-            draft.geometry.crop = rotateCropClockwise(draft.geometry.crop);
-          }
-        },
-        true,
-        '旋转 90°'
-      );
-      get().triggerEffectFeedback('已旋转 90°');
-    },
-
-    flipHorizontal() {
-      platform.haptic('light');
-      get().mutateRecipe(
-        (draft) => {
-          draft.geometry.flipH = !draft.geometry.flipH;
-          if (draft.geometry.crop) {
-            draft.geometry.crop = mirrorCropH(draft.geometry.crop);
-          }
-        },
-        true,
-        '水平翻转'
-      );
-      get().triggerEffectFeedback('已水平翻转');
-    },
-
-    resetCrop() {
-      platform.haptic('light');
-      get().mutateRecipe(
-        (draft) => {
-          const g: GeometrySettings = {
-            crop: null,
-            aspectRatio: 'free',
-            rotation: 0,
-            flipH: false,
-            flipV: false,
-            distortion: 0,
-            quarterTurns: 0,
-          };
-          draft.geometry = g;
-        },
-        true,
-        '重置裁剪'
-      );
-      get().triggerEffectFeedback('已重置裁剪');
-    },
-
-    // -----------------------------------------------------------------------
-    // Erase / Inpaint
+    // Erase / Inpaint (nested under 背景 → 消除; never triggers matting)
     // -----------------------------------------------------------------------
 
     setEraseMode(mode) {
@@ -2956,6 +2956,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         });
 
         const scaleTag = res.scale > 1 ? ` ${res.scale}×` : '';
+        // When triggered manually (or if initial auto-retouch isn't pending to fold it into Step 1),
+        // record AI 超清 directly into the history timeline so it can be undone/compared!
+        const curPhotoAfter = get().activePhoto;
+        if (!silent || !curPhotoAfter?.autoRetouchPending) {
+          get().mutateRecipe(
+            (draft) => {
+              draft.bodyBg.enhance.clarityEnabled = true;
+            },
+            true,
+            `开启 AI 超清${scaleTag}`,
+            'clarity'
+          );
+        }
+
         const dimNote =
           res.scale > 1
             ? `（${res.inputWidth}×${res.inputHeight} → ${res.outputWidth}×${res.outputHeight}）`
@@ -2988,27 +3002,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       if (!photo) return;
       if (photo.clarityStatus === 'loading') return;
 
-      // Instant zero-cost toggle if already generated for this photo
+      // Instant zero-cost toggle if already generated for this photo (recorded in history!)
       if (photo.clarityProxyUrl && photo.clarityOriginalProxyUrl) {
         const nextEnabled = !photo.clarityEnabled;
-        set((s) => {
-          if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
-          return {
-            activePhoto: {
-              ...s.activePhoto,
-              clarityEnabled: nextEnabled,
-              proxyUrl: nextEnabled
-                ? (s.activePhoto.clarityProxyUrl ?? s.activePhoto.proxyUrl)
-                : (s.activePhoto.clarityOriginalProxyUrl ?? s.activePhoto.proxyUrl),
-              width: nextEnabled
-                ? (s.activePhoto.clarityWidth ?? s.activePhoto.width)
-                : (s.activePhoto.clarityOriginalWidth ?? s.activePhoto.width),
-              height: nextEnabled
-                ? (s.activePhoto.clarityHeight ?? s.activePhoto.height)
-                : (s.activePhoto.clarityOriginalHeight ?? s.activePhoto.height),
-            },
-          };
-        });
+        const scaleTag = (photo.clarityScale ?? 1) > 1 ? ` ${photo.clarityScale}×` : '';
+        get().mutateRecipe(
+          (draft) => {
+            draft.bodyBg.enhance.clarityEnabled = nextEnabled;
+          },
+          true,
+          nextEnabled ? `开启 AI 超清${scaleTag}` : '关闭 AI 超清',
+          'clarity'
+        );
         platform.haptic('selection');
         get().addToast('info', nextEnabled ? '已开启 AI 超清画质' : '已切回原始清晰度');
         return;

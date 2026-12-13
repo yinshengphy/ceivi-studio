@@ -18,7 +18,6 @@ import {
 import { getHistoryTimeline } from '../../store/history';
 import { useEditorStore } from '../../store/useEditorStore';
 import { BrandLogo } from '../../ui';
-import { CropStageOverlay } from '../crop/CropStageOverlay';
 import { EraseStageOverlay, type EraseOverlayHandle } from '../erase/EraseStageOverlay';
 import { composeRenderRecipe } from '../presets/compose';
 
@@ -41,7 +40,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const historyCompareIndex = useEditorStore((s) => s.historyCompareIndex);
   const compareSplitMode = useEditorStore((s) => s.compareSplitMode);
   const activeTab = useEditorStore((s) => s.activeTab);
-  const toolsSubTab = useEditorStore((s) => s.toolsSubTab);
+  const backgroundSubTab = useEditorStore((s) => s.backgroundSubTab);
   const comparingOriginal = useEditorStore((s) => s.comparingOriginal);
   const zoom = useEditorStore((s) => s.zoom);
   const pan = useEditorStore((s) => s.pan);
@@ -82,9 +81,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const lastTapRef = useRef(0);
   const splitDraggingRef = useRef(false);
 
-  const isCropActive = activeTab === 'tools' && toolsSubTab === 'crop';
-  const isEraseActive = activeTab === 'tools' && toolsSubTab === 'erase';
-  const ignoreCrop = isCropActive;
+  const isEraseActive = activeTab === 'background' && backgroundSubTab === 'erase';
   const renderedRecipe = useMemo(
     () => composeRenderRecipe(recipe, activePhoto?.stats),
     [recipe, activePhoto?.stats]
@@ -100,7 +97,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     [compareBaseEntry, activePhoto?.stats]
   );
   const splitActive = Boolean(
-    compareSplitMode && compareBaseEntry && compareBaseRecipe && !ignoreCrop && !comparingOriginal
+    compareSplitMode && compareBaseEntry && compareBaseRecipe && !comparingOriginal
   );
 
   // Trigger a crisp luminous micro-sweep & feedback pill whenever a discrete effect is applied
@@ -167,17 +164,16 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         const tl = getHistoryTimeline(st.history);
         const base =
           st.historyCompareIndex !== null ? tl.entries[st.historyCompareIndex] ?? null : null;
-        const stCrop = st.activeTab === 'tools' && st.toolsSubTab === 'crop';
         if (st.comparingOriginal && base) {
           engine.scheduleRender(composeRenderRecipe(base.state, st.activePhoto?.stats), {
             bypassEdits: false,
-            ignoreCrop: stCrop,
+            ignoreCrop: false,
           });
         } else {
           const composed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
           engine.scheduleRender(composed, {
             bypassEdits: st.comparingOriginal,
-            ignoreCrop: stCrop,
+            ignoreCrop: false,
           });
         }
       })
@@ -196,22 +192,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     void engine.setAiAssets(activePhoto.aiAssets);
   }, [activePhoto?.aiAssets]);
 
-  // Render whenever composed recipe, compare mode, pinned Step A, or crop mode changes
+  // Render whenever composed recipe, compare mode, or pinned Step A changes
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;
     if (comparingOriginal && compareBaseRecipe) {
       engine.scheduleRender(compareBaseRecipe, {
         bypassEdits: false,
-        ignoreCrop,
+        ignoreCrop: false,
       });
       return;
     }
     engine.scheduleRender(renderedRecipe, {
       bypassEdits: comparingOriginal,
-      ignoreCrop,
+      ignoreCrop: false,
     });
-  }, [activePhoto?.id, renderedRecipe, compareBaseRecipe, comparingOriginal, ignoreCrop]);
+  }, [activePhoto?.id, renderedRecipe, compareBaseRecipe, comparingOriginal]);
 
   // Synchronously capture Step A into the clipped overlay canvas for zero-flicker split-screen compare
   useEffect(() => {
@@ -247,7 +243,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       const liveComposed = composeRenderRecipe(st.history.present, st.activePhoto?.stats);
       eng.renderNow(liveComposed, {
         bypassEdits: false,
-        ignoreCrop: st.activeTab === 'tools' && st.toolsSubTab === 'crop',
+        ignoreCrop: false,
       });
     };
 
@@ -275,7 +271,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       recipe.geometry,
       activePhoto.proxyWidth,
       activePhoto.proxyHeight,
-      ignoreCrop
+      false
     );
     const padX = 16;
     const padY = 8;
@@ -287,7 +283,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       return { width: Math.round(availW), height: Math.round(availW / imgRatio) };
     }
     return { width: Math.round(availH * imgRatio), height: Math.round(availH) };
-  }, [activePhoto, recipe.geometry, ignoreCrop, stageBox.width, stageBox.height]);
+  }, [activePhoto, recipe.geometry, stageBox.width, stageBox.height]);
 
   const cancelLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -310,7 +306,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     };
   };
 
-  const interactiveGestureEnabled = !isCropActive && !isEraseActive;
+  const interactiveGestureEnabled = !isEraseActive;
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!interactiveGestureEnabled || splitDraggingRef.current) return;
@@ -495,7 +491,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
               <span className="text-[11px] text-[#FF8A65] tabular-nums">{Math.round(busyInfo.pct)}%</span>
             )}
           </span>
-        ) : compareBaseEntry && currentEntry && !ignoreCrop ? (
+        ) : compareBaseEntry && currentEntry ? (
           <div
             data-testid="history-compare-bar"
             onPointerDown={(e) => e.stopPropagation()}
@@ -568,7 +564,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             width: `${fittedBox.width}px`,
             height: `${fittedBox.height}px`,
             transform:
-              !ignoreCrop && (zoom > 1.001 || pan.x !== 0 || pan.y !== 0)
+              zoom > 1.001 || pan.x !== 0 || pan.y !== 0
                 ? `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`
                 : undefined,
             transformOrigin: 'center center',
@@ -689,8 +685,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             </div>
           )}
 
-          {isCropActive && <CropStageOverlay />}
-
           {isEraseActive && (
             <EraseStageOverlay
               overlayRef={eraseOverlayRef}
@@ -702,7 +696,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       )}
 
       {/* Viewport-pinned bottom-right controls (stay visible & interactive at ANY zoom level 100%..600%) */}
-      {!engineError && !isCropActive && (
+      {!engineError && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute right-3 bottom-3 z-30 flex items-center gap-2"

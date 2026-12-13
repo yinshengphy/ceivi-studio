@@ -1,6 +1,6 @@
 import React, { useMemo, useRef } from 'react';
-import { Check, ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
-import type { EditorTab, ToolsSubTab } from '../../app/backNav';
+import { ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
+import type { BackgroundSubTab, EditorTab } from '../../app/backNav';
 import { isIdentityCurve } from '../../engine/curveMath';
 import { platform } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
@@ -12,12 +12,12 @@ import {
 import { TabBar } from '../../ui';
 import { AdjustTab } from '../adjust/AdjustTab';
 import { ProAdjustSheet } from '../adjust/ProAdjustSheet';
+import { BackgroundTab } from '../background/BackgroundTab';
 import { isBeautyActive } from '../beauty/beautyModel';
 import { BeautyTab } from '../beauty/BeautyTab';
 import type { EraseOverlayHandle } from '../erase/EraseStageOverlay';
 import { ExportSheet } from '../export/ExportSheet';
 import { PresetsTab } from '../presets/PresetsTab';
-import { TOOL_LAUNCHERS, ToolsTab } from '../tools/ToolsTab';
 import { CanvasStage } from './CanvasStage';
 import { HistoryPanel } from './HistoryPanel';
 
@@ -42,7 +42,6 @@ const MANUAL_COLOR_KEYS: PresetNumericColorKey[] = [
 
 export const EditorScreen: React.FC = () => {
   const activeTab = useEditorStore((s) => s.activeTab);
-  const toolsSubTab = useEditorStore((s) => s.toolsSubTab);
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
   const canUndo = useEditorStore((s) => s.history.past.length > 0);
@@ -51,7 +50,6 @@ export const EditorScreen: React.FC = () => {
   const historyPanelOpen = useEditorStore((s) => s.historyPanelOpen);
   const historyCompareActive = useEditorStore((s) => s.historyCompareIndex !== null);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
-  const setToolsSubTab = useEditorStore((s) => s.setToolsSubTab);
   const toggleHistoryPanel = useEditorStore((s) => s.toggleHistoryPanel);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
@@ -62,9 +60,9 @@ export const EditorScreen: React.FC = () => {
 
   const eraseOverlayRef = useRef<EraseOverlayHandle>(null);
 
-  const { tabActiveDots, toolSubDots } = useMemo<{
+  const { tabActiveDots, bgSubDots } = useMemo<{
     tabActiveDots: Partial<Record<EditorTab, boolean>>;
-    toolSubDots: Partial<Record<ToolsSubTab, boolean>>;
+    bgSubDots: Partial<Record<BackgroundSubTab, boolean>>;
   }>(() => {
     const def = createDefaultColorSettings();
     const hasColorEdits =
@@ -81,15 +79,8 @@ export const EditorScreen: React.FC = () => {
       }) ||
       Boolean(recipe.color.bw);
 
-    const hasBgEdits =
-      recipe.bodyBg.background.mode !== 'original' || recipe.bodyBg.background.bokehBlur > 0;
-    const hasCropEdits = Boolean(
-      recipe.geometry.crop ||
-        Math.abs(recipe.geometry.rotation) > 1e-3 ||
-        recipe.geometry.flipH ||
-        recipe.geometry.flipV ||
-        (recipe.geometry.quarterTurns ?? 0) !== 0
-    );
+    const hasBokehEdits = recipe.bodyBg.background.bokehBlur > 0;
+    const hasReplaceEdits = recipe.bodyBg.background.mode !== 'original';
     const hasEraseEdits = Boolean(
       recipe.manual.inpaintResultUrl ||
         recipe.manual.inpaintMaskDataUrl ||
@@ -106,20 +97,15 @@ export const EditorScreen: React.FC = () => {
         ),
         beauty: isBeautyActive(recipe),
         adjust: hasColorEdits,
-        tools: hasBgEdits || hasCropEdits || hasEraseEdits,
+        background: hasBokehEdits || hasReplaceEdits || hasEraseEdits,
       },
-      toolSubDots: {
-        background: hasBgEdits,
-        crop: hasCropEdits,
+      bgSubDots: {
+        bokeh: hasBokehEdits,
         erase: hasEraseEdits,
+        replace: hasReplaceEdits,
       },
     };
   }, [recipe, activePhoto?.clarityEnabled]);
-
-  const focusedSubTool =
-    activeTab === 'tools' && toolsSubTab
-      ? TOOL_LAUNCHERS.find((t) => t.id === toolsSubTab) ?? null
-      : null;
 
   const handleTriggerInpaint = async () => {
     const exported = await eraseOverlayRef.current?.exportSourceMask();
@@ -217,7 +203,7 @@ export const EditorScreen: React.FC = () => {
         </div>
       </header>
 
-      {/* Main full-bleed canvas stage + right-side History panel */}
+      {/* Main full-bleed canvas stage + collapsible right-side History panel */}
       <main className="relative flex-1 min-h-0 w-full flex overflow-hidden">
         <div className="flex-1 min-w-0 h-full flex flex-col items-center justify-center overflow-hidden">
           <div className="w-full h-full max-w-[960px] flex flex-col">
@@ -233,58 +219,14 @@ export const EditorScreen: React.FC = () => {
           {activeTab === 'presets' && <PresetsTab />}
           {activeTab === 'beauty' && <BeautyTab />}
           {activeTab === 'adjust' && <AdjustTab />}
-          {activeTab === 'tools' && (
-            <ToolsTab onTriggerInpaint={handleTriggerInpaint} subDots={toolSubDots} />
+          {activeTab === 'background' && (
+            <BackgroundTab onTriggerInpaint={handleTriggerInpaint} subDots={bgSubDots} />
           )}
         </div>
       </section>
 
-      {/* Bottom Bar: 4-Tab Nav OR focused single-row Sub-Tool Footer (zero nesting) */}
-      {focusedSubTool ? (
-        <nav
-          aria-label={`${focusedSubTool.label}操作栏`}
-          data-testid="subtool-footer"
-          className="w-full border-t border-white/[0.06] bg-[#0E0F12] pb-[env(safe-area-inset-bottom)]"
-        >
-          <div className="mx-auto max-w-[720px] min-h-[54px] px-4 flex items-center justify-between">
-            <button
-              type="button"
-              data-testid="subtool-back-btn"
-              onClick={() => {
-                platform.haptic('selection');
-                setToolsSubTab(null);
-              }}
-              className="h-[36px] pl-1.5 pr-3 rounded-full bg-white/[0.05] border border-white/[0.08] text-[#D2D6E0] text-[13px] font-medium flex items-center gap-0.5 hover:bg-white/10 active:scale-[0.97] transition-all"
-            >
-              <ChevronLeft className="w-4 h-4" strokeWidth={2} />
-              <span>工具</span>
-            </button>
-
-            <div
-              data-testid="subtool-title"
-              className="flex items-center gap-1.5 text-[14px] font-semibold text-[#F4F5F7]"
-            >
-              <span className="text-[#FF8A65]">{focusedSubTool.icon}</span>
-              <span>{focusedSubTool.label}</span>
-            </div>
-
-            <button
-              type="button"
-              data-testid="subtool-done-btn"
-              onClick={() => {
-                platform.haptic('light');
-                setToolsSubTab(null);
-              }}
-              className="h-[36px] px-3.5 rounded-full bg-[#FF8A65]/18 border border-[#FF8A65]/45 text-[#FFD5C6] text-[13px] font-semibold flex items-center gap-1 hover:bg-[#FF8A65]/26 active:scale-[0.97] transition-all"
-            >
-              <Check className="w-4 h-4 text-[#FF8A65]" strokeWidth={2.4} />
-              <span>完成</span>
-            </button>
-          </div>
-        </nav>
-      ) : (
-        <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
-      )}
+      {/* Direct Single-Layer 4-Tab Bottom Bar: 精修 / 美颜 / 调色 / 背景 */}
+      <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
 
       {/* Bottom Sheets */}
       <ProAdjustSheet />

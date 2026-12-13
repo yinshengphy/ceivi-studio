@@ -1,5 +1,5 @@
 import React, { useMemo, useRef } from 'react';
-import { ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
+import { ChevronLeft, History, Loader2, Redo2, Sparkles, Undo2 } from 'lucide-react';
 import type { EditorTab, ToolsSubTab } from '../../app/backNav';
 import { isIdentityCurve } from '../../engine/curveMath';
 import { platform } from '../../platform';
@@ -49,8 +49,10 @@ export const EditorScreen: React.FC = () => {
   const historyCount = useEditorStore((s) => s.history.past.length + 1 + s.history.future.length);
   const historyPanelOpen = useEditorStore((s) => s.historyPanelOpen);
   const historyCompareActive = useEditorStore((s) => s.historyCompareIndex !== null);
+  const clarityAvailable = useEditorStore((s) => s.serverFeatures.clarityEnhance);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
   const toggleHistoryPanel = useEditorStore((s) => s.toggleHistoryPanel);
+  const toggleClarityEnhance = useEditorStore((s) => s.toggleClarityEnhance);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
   const goHome = useEditorStore((s) => s.goHome);
@@ -189,6 +191,35 @@ export const EditorScreen: React.FC = () => {
               <span>历史</span>
               <span className="text-[11px] opacity-80 tabular-nums">{historyCount}</span>
             </button>
+            {clarityAvailable && (
+              <button
+                type="button"
+                aria-label="AI 超清画质"
+                data-testid="editor-clarity-btn"
+                disabled={activePhoto?.clarityStatus === 'loading'}
+                onClick={() => void toggleClarityEnhance()}
+                className={`h-[34px] px-2.5 rounded-full flex items-center gap-1 text-[12px] font-medium transition-colors border disabled:opacity-70 ${
+                  activePhoto?.clarityEnabled
+                    ? 'bg-[#FF8A65]/18 border-[#FF8A65]/45 text-[#FFD5C6]'
+                    : 'bg-white/[0.05] border-white/[0.08] text-[#D2D6E0] hover:bg-white/10'
+                }`}
+              >
+                {activePhoto?.clarityStatus === 'loading' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF8A65]" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-[#FF8A65]" strokeWidth={1.9} />
+                )}
+                <span>
+                  {activePhoto?.clarityStatus === 'loading'
+                    ? '超清中'
+                    : activePhoto?.clarityEnabled
+                      ? (activePhoto.clarityScale ?? 1) > 1
+                        ? `超清 ${activePhoto.clarityScale}×`
+                        : '已超清'
+                      : 'AI 超清'}
+                </span>
+              </button>
+            )}
           </div>
 
           <button

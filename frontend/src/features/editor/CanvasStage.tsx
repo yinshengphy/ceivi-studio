@@ -27,6 +27,7 @@ export interface CanvasStageProps {
 }
 
 const AI_TASK_LABELS: Record<string, string> = {
+  clarity: 'AI 超清画质增强中（Real-ESRGAN + GPEN）…',
   autoColor: 'AI 一键调色分析中…',
   autoRetouch: 'AI 一键精修中（调色 + 美颜）…',
   matting: 'AI 精细抠图中…',

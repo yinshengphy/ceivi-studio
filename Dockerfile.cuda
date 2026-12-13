@@ -80,7 +80,7 @@ RUN (id -u ceivi >/dev/null 2>&1 || useradd --create-home --uid 10001 --shell /u
 
 FROM ${CEIVI_CUDA_RUNTIME} AS backend-runtime
 USER root
-ARG CEIVI_PRO_WEIGHTS_REF=1e64521
+ARG CEIVI_PRO_WEIGHTS_REF=a5b54dd
 RUN set -eu; \
     rm -rf /app/backend/pro_weights; \
     install -d -o 10001 -g 10001 /app/backend/pro_weights; \
@@ -118,7 +118,23 @@ RUN set -eu; \
     fetch_part "retouchnet_commercial_768.fp16.onnx.part01" \
       "9b37cec2c26cf4a3e3ebba54154127c7b224ae03c246dfdd44646fea491d7881" \
       "/tmp/retouch.part01" & p6=$!; \
+    fetch_part "real_esrgan_x2.fp16.onnx" \
+      "e0e9d002a4dabd23e2f87da20a1a676745097f9c77dcd7d32d359b679a55be48" \
+      "/app/backend/pro_weights/real_esrgan_x2.fp16.onnx" & p7=$!; \
+    fetch_part "gpen_bfr_512.fp16.onnx.part00" \
+      "20852e0f83d3f18cb9c50353951628d7f1a1b6884140d74c43a29bfa4b08af59" \
+      "/tmp/gpen.part00" & p8=$!; \
+    fetch_part "gpen_bfr_512.fp16.onnx.part01" \
+      "f3e674e995ab103807f8c21281d8fe059c1818a0ed3ab1f2503c17c64e729bbe" \
+      "/tmp/gpen.part01" & p9=$!; \
+    fetch_part "gpen_bfr_512.fp16.onnx.part02" \
+      "80320f56cb7394eec4d94351af3428eae342170a43b45734bdbf4ae9e285c795" \
+      "/tmp/gpen.part02" & p10=$!; \
+    fetch_part "yunet_2023mar.onnx" \
+      "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4" \
+      "/app/backend/pro_weights/yunet_2023mar.onnx" & p11=$!; \
     wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; wait "$p6"; \
+    wait "$p7"; wait "$p8"; wait "$p9"; wait "$p10"; wait "$p11"; \
     cat /tmp/color.part00 /tmp/color.part01 > /app/backend/pro_weights/colornet_promax_v5_multistyle_3zone.fp16.onnx; \
     rm -f /tmp/color.part00 /tmp/color.part01; \
     echo "ee7576327e1d5b98a6b0b495a6d16f3cd8a5297b5887c9def647941f947f08ee  /app/backend/pro_weights/colornet_promax_v5_multistyle_3zone.fp16.onnx" | sha256sum -c -; \
@@ -128,6 +144,9 @@ RUN set -eu; \
     cat /tmp/retouch.part00 /tmp/retouch.part01 > /app/backend/pro_weights/retouchnet_commercial_768.fp16.onnx; \
     rm -f /tmp/retouch.part00 /tmp/retouch.part01; \
     echo "d3ff85338d88694b632c03e1e5c1925c32b92f1e1725b1f199c81e935666ae88  /app/backend/pro_weights/retouchnet_commercial_768.fp16.onnx" | sha256sum -c -; \
+    cat /tmp/gpen.part00 /tmp/gpen.part01 /tmp/gpen.part02 > /app/backend/pro_weights/gpen_bfr_512.fp16.onnx; \
+    rm -f /tmp/gpen.part00 /tmp/gpen.part01 /tmp/gpen.part02; \
+    echo "4a2ee22e9656bdb37bb7b1a73c0d12030b25e0758507dad885b47dceadf9a487  /app/backend/pro_weights/gpen_bfr_512.fp16.onnx" | sha256sum -c -; \
     chown 10001:10001 /app/backend/pro_weights/*.onnx; \
     chmod 644 /app/backend/pro_weights/*.onnx
 RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations

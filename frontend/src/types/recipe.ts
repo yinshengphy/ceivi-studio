@@ -509,6 +509,7 @@ export const API_ENDPOINTS = {
   JOBS: '/api/jobs',
   MATTING: '/api/matting',
   INPAINT: '/api/inpaint',
+  ENHANCE_CLARITY: '/api/enhance-clarity',
   AUTO_COLOR: '/api/auto-color',
   RECOMMEND_PRESETS: '/api/recommend-presets',
 } as const;
@@ -682,6 +683,25 @@ export interface RawDecodeResponse {
   timingMs: number;
 }
 
+export interface ClarityEnhanceResponse {
+  photoHash: string;
+  applied: boolean;
+  reason: string;
+  engine: string;
+  scale: number;
+  inputWidth: number;
+  inputHeight: number;
+  outputWidth: number;
+  outputHeight: number;
+  facesDetected: number;
+  facesRestored: number;
+  sharpnessBefore: number;
+  sharpnessAfter: number;
+  faceBlend: number;
+  resultUrl: string | null;
+  timingMs: number;
+}
+
 export interface HealthResponse {
   status: 'ok' | 'degraded';
   version: string;
@@ -696,8 +716,9 @@ export interface HealthResponse {
   face_parsing_engine?: string;
   pose_engine?: string;
   inpaint_engine?: string;
-  /** Capability flags (Pro-Max models, /free trial). */
+  /** Capability flags (PASS 0 clarity, Pro-Max models, /free trial). */
   features?: {
+    clarityEnhance?: boolean;
     proColor?: boolean;
     proParseMatte?: boolean;
     proRetouch?: boolean;

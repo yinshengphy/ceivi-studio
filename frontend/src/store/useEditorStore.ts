@@ -148,9 +148,19 @@ export interface ActivePhotoSession {
    * (or is cancelled because the user edited first / recommendations failed).
    */
   autoRetouchPending?: boolean;
+  /** PASS 0 AI Resolution & Sharpness Enhancement (Real-ESRGAN-2x + GPEN-BFR-512 80%). */
+  clarityStatus?: 'idle' | 'loading' | 'applied' | 'skipped' | 'error';
+  clarityEnabled?: boolean;
+  clarityProxyUrl?: string | null;
+  clarityWidth?: number;
+  clarityHeight?: number;
+  clarityScale?: number;
+  clarityOriginalProxyUrl?: string | null;
+  clarityOriginalWidth?: number;
+  clarityOriginalHeight?: number;
 }
 
-export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting';
+export type AiTaskKind = null | 'autoColor' | 'autoRetouch' | 'inpaint' | 'matting' | 'clarity';
 
 interface EditorStoreState {
   // Navigation & sheets
@@ -194,6 +204,9 @@ interface EditorStoreState {
   // Backend / server state
   backendStatus: 'checking' | 'online' | 'offline';
   backendInfo: HealthResponse | null;
+  serverFeatures: {
+    clarityEnhance?: boolean;
+  };
   aiTaskLoading: AiTaskKind;
   webglContextLost: boolean;
   /** Transient canvas micro-sweep feedback when a discrete effect is applied. */
@@ -297,6 +310,8 @@ interface EditorStoreState {
   setWebglContextLost: (lost: boolean) => void;
   triggerEffectFeedback: (label: string) => void;
   analyzeCurrentPhoto: (opts?: { force?: boolean }) => Promise<void>;
+  enhanceClarityCurrentPhoto: (opts?: { mode?: 'auto' | 'force'; silent?: boolean }) => Promise<boolean>;
+  toggleClarityEnhance: () => Promise<void>;
 
   checkBackendHealth: () => Promise<boolean>;
 
@@ -311,10 +326,12 @@ interface EditorStoreState {
 // Module-level transient resources (non-serializable blobs, object URLs, abort controllers)
 let activeOriginalBlob: Blob | null = null;
 let activeProxyBlob: Blob | null = null;
+let activeClarityBlob: Blob | null = null;
 let activeAnalysisBlobCache: { photoId: string; blob: Blob } | null = null;
 let portraitAbort: AbortController | null = null;
 let mattingAbort: AbortController | null = null;
 let presetRecAbort: AbortController | null = null;
+let clarityAbort: AbortController | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 let effectFeedbackSeq = 0;
@@ -718,6 +735,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     backendStatus: 'checking',
     backendInfo: null,
+    serverFeatures: { clarityEnhance: false },
     aiTaskLoading: null,
     webglContextLost: false,
     effectFeedback: null,
@@ -1208,6 +1226,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       portraitAbort = null;
       mattingAbort = null;
       presetRecAbort = null;
+      clarityAbort?.abort();
+      clarityAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1224,10 +1244,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         if (prev) {
           revokeUrlSafe(prev.proxyUrl);
           revokeUrlSafe(prev.thumbUrl);
+          revokeUrlSafe(prev.clarityProxyUrl);
+          revokeUrlSafe(prev.clarityOriginalProxyUrl);
         }
 
         activeOriginalBlob = null;
         activeProxyBlob = proxyBlob;
+        activeClarityBlob = null;
         activeAnalysisBlobCache = null;
 
         const proxyUrl = URL.createObjectURL(proxyBlob);
@@ -1297,8 +1320,17 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           }
         })();
 
-        // Kick off per-photo AI preset recommendations in parallel
-        void get().fetchPresetRecommendations();
+        // Kick off PASS 0 auto clarity (only on low-res/soft <2200px server tasks) & recommendations
+        void (async () => {
+          if (
+            get().serverFeatures.clarityEnhance &&
+            Math.max(session.width, session.height) < 2200
+          ) {
+            await get().enhanceClarityCurrentPhoto({ mode: 'auto', silent: true });
+          }
+          if (get().activePhoto?.id !== detail.id) return;
+          void get().fetchPresetRecommendations();
+        })();
 
         // Poll server worker automatically if the task is still queued/running
         if (detail.status === 'queued' || detail.status === 'running') {
@@ -1541,9 +1573,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           }
         })();
 
-        // Immediately run portrait analysis & AI preset recommendations in guest mode
-        void get().analyzeCurrentPhoto();
-        void get().fetchPresetRecommendations();
+        // Run PASS 0 auto clarity enhancement first on low-res/soft photos (<2200px), then portrait + preset analysis
+        void (async () => {
+          if (
+            get().serverFeatures.clarityEnhance &&
+            Math.max(imported.width, imported.height) < 2200
+          ) {
+            await get().enhanceClarityCurrentPhoto({ mode: 'auto', silent: true });
+          }
+          if (get().activePhoto?.id !== id) return;
+          void get().analyzeCurrentPhoto();
+          void get().fetchPresetRecommendations();
+        })();
       } catch (err) {
         const heic = err instanceof ImageDecodeError || isLikelyHeic(picked.name, picked.blob.type);
         get().addToast(
@@ -1562,9 +1603,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       portraitAbort?.abort();
       mattingAbort?.abort();
       presetRecAbort?.abort();
+      clarityAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
       presetRecAbort = null;
+      clarityAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -1588,10 +1631,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       if (prev) {
         revokeUrlSafe(prev.proxyUrl);
         revokeUrlSafe(prev.thumbUrl);
+        revokeUrlSafe(prev.clarityProxyUrl);
+        revokeUrlSafe(prev.clarityOriginalProxyUrl);
       }
 
       activeOriginalBlob = null;
       activeProxyBlob = proxyBlob;
+      activeClarityBlob = null;
       activeAnalysisBlobCache = null;
 
       const proxyUrl = URL.createObjectURL(proxyBlob);
@@ -1652,9 +1698,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }
       })();
 
-      // Kick off lazy portrait analysis & per-photo AI preset recommendations
-      void get().analyzeCurrentPhoto();
-      void get().fetchPresetRecommendations();
+      // Kick off PASS 0 auto clarity (only for low-res/soft <2200px photos), then portrait & preset recommendations
+      void (async () => {
+        if (
+          get().serverFeatures.clarityEnhance &&
+          Math.max(record.width, record.height) < 2200
+        ) {
+          await get().enhanceClarityCurrentPhoto({ mode: 'auto', silent: true });
+        }
+        if (get().activePhoto?.id !== id) return;
+        void get().analyzeCurrentPhoto();
+        void get().fetchPresetRecommendations();
+      })();
     },
 
     async deletePhoto(id) {
@@ -2726,6 +2781,170 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }
     },
 
+    async enhanceClarityCurrentPhoto(opts = {}) {
+      const photo = get().activePhoto;
+      if (!photo) return false;
+      const mode = opts.mode ?? 'auto';
+      const silent = Boolean(opts.silent);
+
+      clarityAbort?.abort();
+      const ctrl = new AbortController();
+      clarityAbort = ctrl;
+
+      set((s) =>
+        s.activePhoto && s.activePhoto.id === photo.id
+          ? {
+              activePhoto: { ...s.activePhoto, clarityStatus: 'loading' },
+              aiTaskLoading: silent ? s.aiTaskLoading : 'clarity',
+            }
+          : s
+      );
+
+      try {
+        // Send original (un-enhanced) blob so backend evaluates true native resolution & sharpness
+        let srcBlob: Blob | null = null;
+        if (photo.freeTrial) {
+          srcBlob = activeOriginalBlob ?? activeProxyBlob;
+        } else if (photo.serverOriginalUrl) {
+          srcBlob = activeProxyBlob;
+        } else {
+          srcBlob = (await photoStore.getBlob(photo.id, 'original')) ?? activeProxyBlob;
+        }
+        if (!srcBlob) {
+          throw new Error('当前图片数据不可用');
+        }
+
+        const res = await aiClient.enhanceClarity(srcBlob, {
+          mode,
+          faceBlend: 0.8,
+          taskId: photo.serverTaskId,
+          signal: ctrl.signal,
+        });
+
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return false;
+
+        if (!res.applied || !res.resultUrl) {
+          set((s) =>
+            s.activePhoto && s.activePhoto.id === photo.id
+              ? {
+                  activePhoto: { ...s.activePhoto, clarityStatus: 'skipped' },
+                  aiTaskLoading: s.aiTaskLoading === 'clarity' ? null : s.aiTaskLoading,
+                }
+              : s
+          );
+          if (!silent) {
+            get().addToast('info', '当前照片已足够高清锐利，无需超清增强');
+          }
+          return false;
+        }
+
+        const enhancedBlob = await fetchAuthorizedBlob(res.resultUrl);
+        if (ctrl.signal.aborted || get().activePhoto?.id !== photo.id) return false;
+
+        const enhancedUrl = URL.createObjectURL(enhancedBlob);
+        activeClarityBlob = enhancedBlob;
+        activeProxyBlob = enhancedBlob;
+        activeAnalysisBlobCache = null;
+
+        set((s) => {
+          if (!s.activePhoto || s.activePhoto.id !== photo.id) {
+            revokeUrlSafe(enhancedUrl);
+            return s;
+          }
+          const origProxyUrl = s.activePhoto.clarityOriginalProxyUrl ?? s.activePhoto.proxyUrl;
+          const origW = s.activePhoto.clarityOriginalWidth ?? s.activePhoto.width;
+          const origH = s.activePhoto.clarityOriginalHeight ?? s.activePhoto.height;
+          if (s.activePhoto.clarityProxyUrl && s.activePhoto.clarityProxyUrl !== enhancedUrl) {
+            revokeUrlSafe(s.activePhoto.clarityProxyUrl);
+          }
+          return {
+            activePhoto: {
+              ...s.activePhoto,
+              proxyUrl: enhancedUrl,
+              width: res.outputWidth,
+              height: res.outputHeight,
+              proxyWidth: res.outputWidth,
+              proxyHeight: res.outputHeight,
+              clarityStatus: 'applied',
+              clarityEnabled: true,
+              clarityProxyUrl: enhancedUrl,
+              clarityWidth: res.outputWidth,
+              clarityHeight: res.outputHeight,
+              clarityScale: res.scale,
+              clarityOriginalProxyUrl: origProxyUrl,
+              clarityOriginalWidth: origW,
+              clarityOriginalHeight: origH,
+            },
+            aiTaskLoading: s.aiTaskLoading === 'clarity' ? null : s.aiTaskLoading,
+          };
+        });
+
+        const scaleTag = res.scale > 1 ? ` ${res.scale}×` : '';
+        const dimNote =
+          res.scale > 1
+            ? `（${res.inputWidth}×${res.inputHeight} → ${res.outputWidth}×${res.outputHeight}）`
+            : '（人像锐度增强）';
+        get().triggerEffectFeedback(`AI 超清${scaleTag}`);
+        get().addToast(
+          'success',
+          `${silent ? '已自动应用' : '已完成'} AI 超清画质增强${dimNote}`
+        );
+        return true;
+      } catch (err) {
+        if (isAbortError(err)) return false;
+        set((s) =>
+          s.activePhoto && s.activePhoto.id === photo.id
+            ? {
+                activePhoto: { ...s.activePhoto, clarityStatus: 'error' },
+                aiTaskLoading: s.aiTaskLoading === 'clarity' ? null : s.aiTaskLoading,
+              }
+            : s
+        );
+        if (!silent) {
+          get().addToast('error', err instanceof Error ? err.message : 'AI 超清增强失败');
+        }
+        return false;
+      }
+    },
+
+    async toggleClarityEnhance() {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      if (photo.clarityStatus === 'loading') return;
+
+      // Instant zero-cost toggle if already generated for this photo
+      if (photo.clarityProxyUrl && photo.clarityOriginalProxyUrl) {
+        const nextEnabled = !photo.clarityEnabled;
+        set((s) => {
+          if (!s.activePhoto || s.activePhoto.id !== photo.id) return s;
+          return {
+            activePhoto: {
+              ...s.activePhoto,
+              clarityEnabled: nextEnabled,
+              proxyUrl: nextEnabled
+                ? (s.activePhoto.clarityProxyUrl ?? s.activePhoto.proxyUrl)
+                : (s.activePhoto.clarityOriginalProxyUrl ?? s.activePhoto.proxyUrl),
+              width: nextEnabled
+                ? (s.activePhoto.clarityWidth ?? s.activePhoto.width)
+                : (s.activePhoto.clarityOriginalWidth ?? s.activePhoto.width),
+              height: nextEnabled
+                ? (s.activePhoto.clarityHeight ?? s.activePhoto.height)
+                : (s.activePhoto.clarityOriginalHeight ?? s.activePhoto.height),
+            },
+          };
+        });
+        platform.haptic('selection');
+        get().addToast('info', nextEnabled ? '已开启 AI 超清画质' : '已切回原始清晰度');
+        return;
+      }
+
+      if (!get().serverFeatures.clarityEnhance) {
+        get().addToast('warning', '当前服务器未启用 AI 超清画质模型');
+        return;
+      }
+      await get().enhanceClarityCurrentPhoto({ mode: 'force', silent: false });
+    },
+
     // -----------------------------------------------------------------------
     // Server health
     // -----------------------------------------------------------------------
@@ -2737,12 +2956,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         set({
           backendStatus: 'online',
           backendInfo: res,
+          serverFeatures: {
+            clarityEnhance: Boolean(res.features?.clarityEnhance),
+          },
         });
         return true;
       } catch {
         set({
           backendStatus: 'offline',
           backendInfo: null,
+          serverFeatures: { clarityEnhance: false },
         });
         return false;
       }
@@ -2755,6 +2978,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     async getActiveOriginalBlob() {
       const photo = get().activePhoto;
       if (!photo) return null;
+      if (photo.clarityEnabled && activeClarityBlob) {
+        return activeClarityBlob;
+      }
       if (photo.freeTrial) {
         return activeOriginalBlob ?? activeProxyBlob;
       }

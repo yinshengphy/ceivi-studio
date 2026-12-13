@@ -86,6 +86,55 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Optional on-demand PASS 0 clarity enhancement models (preload=False, release-after-use, 0 MB idle VRAM).
+# Kept separate from strict 3-model `PRO_MODEL_SPECS` / `REQUIRED_PRO_MODELS` so zero-fallback startup
+# guarantees and health `pro_models` schema remain 100% unchanged.
+OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "clarity_sr_pro": {
+        "env_flag": "PRO_CLARITY",
+        "license": "BSD-3-Clause (Real-ESRGAN-x2plus FP16 ONNX, on-demand release-after-use)",
+        "engine": "onnxruntime",
+        "engine_name": "realesrgan_x2",
+        "fixed_shape": False,
+        "preload": False,
+        "estimated_vram_mb": 1100,
+        "filename": "real_esrgan_x2.fp16.onnx",
+        "default_filename": "real_esrgan_x2.fp16.onnx",
+        "sha256": "e0e9d002a4dabd23e2f87da20a1a676745097f9c77dcd7d32d359b679a55be48",
+        "scale": 2,
+        "description": "PASS 0 Whole-Image 2x Super-Resolution & Deblur (Real-ESRGAN-x2plus FP16, tiled, 0 MB idle VRAM)",
+    },
+    "clarity_face_pro": {
+        "env_flag": "PRO_CLARITY",
+        "license": "Research / Non-Commercial (GPEN-BFR-512 FP16 ONNX, on-demand release-after-use)",
+        "engine": "onnxruntime",
+        "engine_name": "gpen_bfr_512",
+        "fixed_shape": True,
+        "preload": False,
+        "estimated_vram_mb": 900,
+        "filename": "gpen_bfr_512.fp16.onnx",
+        "default_filename": "gpen_bfr_512.fp16.onnx",
+        "sha256": "4a2ee22e9656bdb37bb7b1a73c0d12030b25e0758507dad885b47dceadf9a487",
+        "input_size": 512,
+        "description": "PASS 0 High-Fidelity Face Restoration (GPEN-BFR-512 FP16, 80% blend + Parse-Pro-Max gating, 0 MB idle VRAM)",
+    },
+    "clarity_yunet": {
+        "env_flag": "PRO_CLARITY",
+        "license": "MIT (OpenCV Zoo YuNet 2023mar 5-point face detector, CPU 0 MB VRAM)",
+        "engine": "opencv_yunet",
+        "engine_name": "yunet_2023mar",
+        "fixed_shape": False,
+        "preload": False,
+        "estimated_vram_mb": 0,
+        "filename": "yunet_2023mar.onnx",
+        "default_filename": "yunet_2023mar.onnx",
+        "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+        "description": "PASS 0 Fast 5-Point Face Landmark Detector (YuNet 228 KB, CPU-only)",
+    },
+}
+
+ALL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {**PRO_MODEL_SPECS, **OPTIONAL_PRO_MODEL_SPECS}
+
 REQUIRED_PRO_MODELS: Tuple[str, ...] = ("colornet_pro", "parsematte_pro", "retouchnet_pro")
 
 _BUNDLED_PRO_WEIGHTS_DIR = Path(__file__).resolve().parent.parent / "pro_weights"
@@ -160,7 +209,7 @@ class ProModelManager:
 
     def candidate_paths(self, name: str, style: Optional[int] = None) -> List[Path]:
         _ = style
-        fname = PRO_MODEL_SPECS[name]["filename"]
+        fname = ALL_PRO_MODEL_SPECS[name]["filename"]
         return [wdir / fname for wdir in pro_weights_search_dirs()]
 
     def resolve_weight_path(self, name: str, style: Optional[int] = None) -> Optional[Path]:
@@ -170,7 +219,7 @@ class ProModelManager:
         return None
 
     def expected_sha256(self, name: str, path: Path) -> Optional[str]:
-        spec = PRO_MODEL_SPECS.get(name)
+        spec = ALL_PRO_MODEL_SPECS.get(name)
         if not spec or path.name != spec["filename"]:
             return None
         return str(spec["sha256"]).strip().lower()
@@ -216,7 +265,7 @@ class ProModelManager:
 
     def active_variant_engine_name(self, name: str, style: Optional[int] = None) -> str:
         _ = style
-        return str(PRO_MODEL_SPECS[name]["engine_name"])
+        return str(ALL_PRO_MODEL_SPECS[name]["engine_name"])
 
     def _use_cuda_for(self, name: str) -> bool:
         if self.device_info.device != "cuda":
@@ -230,7 +279,7 @@ class ProModelManager:
     def _create_session(self, name: str, path: Path) -> Tuple[Any, str]:
         import onnxruntime as ort
 
-        spec = PRO_MODEL_SPECS[name]
+        spec = ALL_PRO_MODEL_SPECS[name]
         est_vram = int(spec.get("estimated_vram_mb", 512))
         cpu_threads = ceivi_env_int("ORT_THREADS", min(4, os.cpu_count() or 2))
         use_cuda = self._use_cuda_for(name)
@@ -320,7 +369,7 @@ class ProModelManager:
             logger.debug("Pro ONNX warmup skipped for %s: %s", key, exc)
 
     def warmup_active_models(self) -> List[str]:
-        """Preload & warm up all 3 required Pro-Max models at startup."""
+        """Preload & warm up all 3 required Pro-Max models at startup (PASS 0 clarity stays on-demand)."""
         warmed: List[str] = []
         for name in REQUIRED_PRO_MODELS:
             path = self.resolve_weight_path(name)
@@ -333,6 +382,20 @@ class ProModelManager:
                     self._warmup_session(key, sess)
                 warmed.append(key)
         return warmed
+
+    def is_active(self, name: str) -> bool:
+        """True when model weight is present & verified and not disabled by its optional env_flag."""
+        spec = ALL_PRO_MODEL_SPECS.get(name)
+        if not spec:
+            return False
+        env_flag = spec.get("env_flag")
+        if env_flag and ceivi_env_str(str(env_flag), "auto").strip().lower() in _FALSY:
+            return False
+        return self.is_weight_ready(name)
+
+    def is_clarity_active(self) -> bool:
+        """True when at least one PASS 0 clarity enhancement model (SR or face) is active."""
+        return self.is_active("clarity_sr_pro") or self.is_active("clarity_face_pro")
 
     def unload_session(self, key: str) -> bool:
         lock = self._lock_for_key(key)
@@ -371,11 +434,18 @@ class ProModelManager:
         for key in self._sessions:
             if self._providers.get(key) == "CUDAExecutionProvider":
                 base = key.split(":", 1)[0]
-                total += int(PRO_MODEL_SPECS.get(base, {}).get("estimated_vram_mb", 0))
+                total += int(ALL_PRO_MODEL_SPECS.get(base, {}).get("estimated_vram_mb", 0))
         return total
 
     def active_engines_report(self) -> Dict[str, str]:
+        clarity_parts: List[str] = []
+        if self.is_active("clarity_sr_pro"):
+            clarity_parts.append(OPTIONAL_PRO_MODEL_SPECS["clarity_sr_pro"]["engine_name"])
+        if self.is_active("clarity_face_pro"):
+            clarity_parts.append(OPTIONAL_PRO_MODEL_SPECS["clarity_face_pro"]["engine_name"])
+        clarity_eng = "+".join(clarity_parts) if clarity_parts else "disabled"
         return {
+            "clarity": clarity_eng,
             "color": PRO_MODEL_SPECS["colornet_pro"]["engine_name"],
             "parsing": PRO_MODEL_SPECS["parsematte_pro"]["engine_name"],
             "matting": "modnet",

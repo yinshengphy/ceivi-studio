@@ -1,6 +1,7 @@
 import {
   API_ENDPOINTS,
   type AutoColorResponse,
+  type ClarityEnhanceResponse,
   type HealthResponse,
   type InpaintResponse,
   type MattingResponse,
@@ -226,6 +227,31 @@ export const aiClient = {
     const fd = new FormData();
     fd.append('image', image, 'source.jpg');
     return postForm<RecommendPresetsResponse>(API_ENDPOINTS.RECOMMEND_PRESETS, fd, 45_000, signal);
+  },
+
+  async enhanceClarity(
+    image: Blob,
+    opts: { mode?: 'auto' | 'force'; faceBlend?: number; taskId?: string; signal?: AbortSignal } = {}
+  ): Promise<ClarityEnhanceResponse> {
+    const fd = new FormData();
+    fd.append('image', image, 'source.jpg');
+    fd.append('mode', opts.mode ?? 'auto');
+    if (typeof opts.faceBlend === 'number') {
+      fd.append('face_blend', String(Math.max(0, Math.min(1, opts.faceBlend))));
+    }
+    if (opts.taskId) {
+      fd.append('task_id', opts.taskId);
+    }
+    const res = await postForm<ClarityEnhanceResponse>(
+      API_ENDPOINTS.ENHANCE_CLARITY,
+      fd,
+      120_000,
+      opts.signal
+    );
+    return {
+      ...res,
+      resultUrl: res.resultUrl ? (resolveAssetUrl(res.resultUrl) ?? res.resultUrl) : null,
+    };
   },
 
   async initFreeTrialSession(signal?: AbortSignal): Promise<{

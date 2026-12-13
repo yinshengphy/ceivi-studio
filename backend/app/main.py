@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import accounts_repo
 from app.admission import AdmissionRejected, admission_controller
+from app.algorithms.clarity_enhance import DEFAULT_FACE_BLEND, run_clarity_enhance
 from app.algorithms.color_ai import (
     compute_best_auto_color,
     compute_preset_recommendations,
@@ -355,6 +356,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
     db_ready = db.ping() if mode == "account" else True
     status_str = "ok" if (resident_loaded and not missing_required and db_ready) else "degraded"
     features = {
+        "clarityEnhance": pro_model_manager.is_clarity_active(),
         "proColor": bool(pro_status["colornet_pro"]["active"]),
         "proParseMatte": bool(pro_status["parsematte_pro"]["active"]),
         "proRetouch": bool(pro_status["retouchnet_pro"]["active"]),
@@ -804,6 +806,97 @@ def inpaint_endpoint(
             payload = {
                 "photoHash": combo_hash,
                 "resultUrl": res_url,
+                "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            if task_row is None:
+                cache_store.set_json(ns, payload)
+            return payload
+
+
+# ---------------------------------------------------------------------------
+# 4b. POST /api/enhance-clarity  (PASS 0: Real-ESRGAN-2x + GPEN-BFR-512 80%)
+# ---------------------------------------------------------------------------
+@app.post("/api/enhance-clarity")
+def enhance_clarity_endpoint(
+    request: Request,
+    image: UploadFile = File(...),
+    mode: str = Form(default="auto"),
+    face_blend: float = Form(default=DEFAULT_FACE_BLEND),
+    task_id: Optional[str] = Form(default=None),
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+    if is_guest:
+        task_id = None
+    owner_uid = _owner_user_id(request)
+    task_row = None
+    if task_id and owner_uid and not is_guest:
+        task_row = accounts_repo.get_task_raw(owner_uid, task_id)
+        if task_row is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+
+    mode_norm = (mode or "auto").strip().lower()
+    if mode_norm not in ("auto", "force"):
+        mode_norm = "auto"
+    blend_clamped = round(max(0.0, min(1.0, float(face_blend))), 2)
+
+    with admission_controller.byte_reservation() as res:
+        img_bytes = admission_controller.read_bounded_upload(image, res)
+        if not img_bytes:
+            raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
+
+        photo_hash = sha256_bytes(
+            f"clarity_v1:{mode_norm}:{blend_clamped:.2f}:".encode("ascii"),
+            img_bytes,
+        )
+        ns = f"{_cache_ns_prefix(request)}clarity_{photo_hash}"
+        if task_row is None:
+            cached = cache_store.get_json(ns)
+            if cached is not None:
+                cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+                return cached
+
+        with admission_controller.heavy_slot():
+            try:
+                rgb_orig, _, _ = decode_image_bytes(img_bytes)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
+
+            enhanced_rgb, meta = run_clarity_enhance(
+                rgb_orig,
+                mode=mode_norm,
+                face_blend=blend_clamped,
+            )
+
+            res_url: Optional[str] = None
+            if meta.get("applied"):
+                if task_row is not None and owner_uid:
+                    pid = task_row["project_id"]
+                    tid = task_row["id"]
+                    res_url = tenant_storage.save_ai_rgb_jpg(
+                        owner_uid,
+                        pid,
+                        tid,
+                        f"clarity_{photo_hash[:12]}",
+                        enhanced_rgb,
+                        quality=96,
+                    )
+                    total_bytes = tenant_storage.measure_task_bytes(owner_uid, pid, tid)
+                    accounts_repo.merge_task_ai_fields(
+                        owner_uid,
+                        tid,
+                        {"clarityResultUrl": res_url},
+                        file_bytes=total_bytes,
+                    )
+                else:
+                    res_url = cache_store.save_rgb_jpg(ns, "clarity_enhanced", enhanced_rgb, quality=96)
+
+            payload: Dict[str, Any] = {
+                "photoHash": photo_hash,
+                "resultUrl": res_url,
+                **meta,
                 "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
             }
             if task_row is None:

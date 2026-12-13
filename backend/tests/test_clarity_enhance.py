@@ -174,3 +174,28 @@ def test_enhance_clarity_allowed_for_free_trial_guests(monkeypatch):
     assert resp.json()["applied"] is False
 
 
+def test_realesrgan_tiled_pads_odd_dimensions_for_pixel_unshuffle():
+    """Real-ESRGAN-x2plus starts with PixelUnshuffle(2); odd W/H tiles must be padded to even & unpadded cleanly."""
+    from types import SimpleNamespace
+    from app.algorithms.clarity_enhance import _run_realesrgan_x2_tiled
+
+    class _EvenOnlyFakeSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input")]
+
+        def run(self, _outputs, feeds):
+            arr = feeds["input"]
+            _, _, h, w = arr.shape
+            assert h % 2 == 0 and w % 2 == 0, f"Odd tile passed to PixelUnshuffle(2): {(h, w)}"
+            out = np.repeat(np.repeat(arr, 2, axis=2), 2, axis=3)
+            return [out]
+
+    sess = _EvenOnlyFakeSession()
+    for h, w in ((320, 213), (257, 259), (639, 960)):
+        img = np.full((h, w, 3), 128, dtype=np.uint8)
+        out = _run_realesrgan_x2_tiled(sess, img)
+        assert out.shape == (h * 2, w * 2, 3)
+        assert int(out.min()) == 128 and int(out.max()) == 128
+
+
+

@@ -206,10 +206,22 @@ def _run_realesrgan_x2_tiled(
             in_y0 = max(ofs_y - tile_pad, 0)
             in_y1 = min(ofs_y + tile_size + tile_pad, h)
 
-            tile = rgb_u8[in_y0:in_y1, in_x0:in_x1].astype(np.float32) / 255.0
+            tile_u8 = rgb_u8[in_y0:in_y1, in_x0:in_x1]
+            th, tw = tile_u8.shape[:2]
+            # Real-ESRGAN-x2plus begins with PixelUnshuffle(2), which strictly requires even H & W.
+            pad_b = th % 2
+            pad_r = tw % 2
+            if pad_b or pad_r:
+                tile_u8 = cv2.copyMakeBorder(
+                    tile_u8, 0, pad_b, 0, pad_r, borderType=cv2.BORDER_REPLICATE
+                )
+
+            tile = tile_u8.astype(np.float32) / 255.0
             inp = np.ascontiguousarray(tile.transpose(2, 0, 1)[None, ...], dtype=np.float32)
             pred = sess.run(None, {in_name: inp})[0][0]
             pred = np.clip(pred.transpose(1, 2, 0), 0.0, 1.0)
+            if pad_b or pad_r:
+                pred = pred[: th * scale, : tw * scale, :]
 
             vx0 = (ofs_x - in_x0) * scale
             vy0 = (ofs_y - in_y0) * scale

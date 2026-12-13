@@ -151,8 +151,13 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       expect(mattingSpy).not.toHaveBeenCalled();
       expect(useEditorStore.getState().route).toBe('editor');
 
-      // Entering tools tab (defaults to background sub-tool) triggers matting lazily
+      // Entering tools tab opens the clean launcher WITHOUT triggering matting!
       useEditorStore.getState().setActiveTab('tools');
+      expect(useEditorStore.getState().toolsSubTab).toBeNull();
+      expect(mattingSpy).not.toHaveBeenCalled();
+
+      // Matting triggers strictly on-demand when entering 背景 sub-tool
+      useEditorStore.getState().setToolsSubTab('background');
       expect(useEditorStore.getState().toolsSubTab).toBe('background');
       await vi.waitFor(() => expect(mattingSpy).toHaveBeenCalledTimes(1));
       await vi.waitFor(() => expect(useEditorStore.getState().activePhoto?.mattingStatus).toBe('ready'));
@@ -163,7 +168,9 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       useEditorStore.getState().setToolsSubTab('erase');
       expect(useEditorStore.getState().toolsSubTab).toBe('erase');
       useEditorStore.getState().setActiveTab('adjust');
+      expect(useEditorStore.getState().toolsSubTab).toBeNull();
       useEditorStore.getState().setActiveTab('tools');
+      expect(useEditorStore.getState().toolsSubTab).toBeNull();
       useEditorStore.getState().setToolsSubTab('background');
       expect(mattingSpy).toHaveBeenCalledTimes(1);
 
@@ -181,11 +188,16 @@ describe('store/useEditorStore — lazy AI flow, crop actions & multi-step back 
       useEditorStore.getState().undo();
       expect(useEditorStore.getState().history.present.geometry.flipH).toBe(false);
 
-      // Multi-step back: close sheet -> exit tool -> go home -> exit(false)
+      // Multi-step back: close sheet -> exit sub-tool -> exit tools tab -> go home -> exit(false)
       useEditorStore.getState().openSheet('export');
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().sheets).toEqual([]);
       expect(useEditorStore.getState().activeTab).toBe('tools');
+      expect(useEditorStore.getState().toolsSubTab).toBe('background');
+
+      expect(useEditorStore.getState().handleBack()).toBe(true);
+      expect(useEditorStore.getState().activeTab).toBe('tools');
+      expect(useEditorStore.getState().toolsSubTab).toBeNull();
 
       expect(useEditorStore.getState().handleBack()).toBe(true);
       expect(useEditorStore.getState().activeTab).toBe('presets');

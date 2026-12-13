@@ -208,4 +208,34 @@ describe('PresetsTab & AdjustTab consolidated UX layout', () => {
     expect(unappliedBtn?.getAttribute('data-applied')).toBe('false');
     expect(unappliedBtn?.textContent).toContain('AI 一键精修');
   });
+
+  it('hosts AI 超清 toggle in the 精修 Hero Bar when server supports clarityEnhance', () => {
+    useEditorStore.setState({ serverFeatures: { clarityEnhance: false } });
+    act(() => {
+      root.render(React.createElement(PresetsTab));
+    });
+    expect(container.querySelector('[data-testid="preset-clarity-btn"]')).toBeNull();
+
+    useEditorStore.setState({ serverFeatures: { clarityEnhance: true } });
+    act(() => {
+      root.render(React.createElement(PresetsTab));
+    });
+    const idleClarity = container.querySelector('[data-testid="preset-clarity-btn"]');
+    expect(idleClarity).not.toBeNull();
+    expect(idleClarity?.textContent).toContain('AI 超清');
+    expect(idleClarity?.getAttribute('data-enabled')).toBe('false');
+
+    useEditorStore.setState((s) => ({
+      activePhoto: s.activePhoto
+        ? { ...s.activePhoto, clarityEnabled: true, clarityScale: 2, clarityStatus: 'applied' }
+        : null,
+    }));
+    act(() => {
+      root.render(React.createElement(PresetsTab));
+    });
+    const activeClarity = container.querySelector('[data-testid="preset-clarity-btn"]');
+    expect(activeClarity?.getAttribute('data-enabled')).toBe('true');
+    expect(activeClarity?.textContent).toContain('超清 2×');
+    expect(container.querySelector('[data-testid="preset-status-line"]')?.textContent).toContain('AI 超清 2×');
+  });
 });

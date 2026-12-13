@@ -50,12 +50,12 @@ export const BEAUTY_TOOLS: BeautyTool[] = [
   { id: 'smooth', label: '磨皮', field: 'skin.neutralGray', extra: [{ field: 'skin.smooth', factor: 0.6 }] },
   { id: 'blemish', label: '祛瑕', field: 'blemish.acne' },
   { id: 'whiten', label: '美白', field: 'skin.whiten' },
+  { id: 'slimFace', label: '瘦脸', field: 'liquify.slimFace', needsFaces: true },
+  { id: 'bigEyes', label: '大眼', field: 'liquify.bigEyes', needsFaces: true },
   { id: 'darkCircles', label: '黑眼圈', field: 'blemish.darkCircles' },
   { id: 'nasolabial', label: '法令纹', field: 'blemish.nasolabial' },
   { id: 'eyeBright', label: '亮眼', field: 'eyesTeeth.eyeBright' },
   { id: 'teeth', label: '白牙', field: 'eyesTeeth.teethWhiten' },
-  { id: 'slimFace', label: '瘦脸', field: 'liquify.slimFace', needsFaces: true },
-  { id: 'bigEyes', label: '大眼', field: 'liquify.bigEyes', needsFaces: true },
 ];
 
 /** Field values at one-tap amount = 100. */

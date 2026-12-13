@@ -41,6 +41,7 @@ _FALSY = ("0", "false", "no", "off")
 
 _ALLOWED_GUEST_POST_PATHS = frozenset(
     {
+        "/api/enhance-clarity",
         "/api/analyze/portrait",
         "/api/analyze/portrait/jobs",
         "/api/matting",

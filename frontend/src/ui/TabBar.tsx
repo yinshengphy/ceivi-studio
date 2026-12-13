@@ -1,9 +1,9 @@
 import React from 'react';
 import {
   LayoutGrid,
-  Palette,
   SlidersHorizontal,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import type { EditorTab } from '../app/backNav';
 
@@ -15,9 +15,9 @@ export interface TabBarProps {
 }
 
 const TABS: Array<{ id: EditorTab; label: string; icon: React.ReactNode }> = [
-  { id: 'presets', label: '预设', icon: <Palette className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'beauty', label: '美颜', icon: <Sparkles className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
-  { id: 'adjust', label: '调整', icon: <SlidersHorizontal className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
+  { id: 'presets', label: '精修', icon: <Sparkles className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
+  { id: 'beauty', label: '美颜', icon: <Wand2 className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
+  { id: 'adjust', label: '调色', icon: <SlidersHorizontal className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
   { id: 'tools', label: '工具', icon: <LayoutGrid className="w-[20px] h-[20px]" strokeWidth={1.75} /> },
 ];
 

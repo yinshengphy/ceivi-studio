@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Ban, Check, RefreshCw, Sparkles } from 'lucide-react';
+import { Ban, Check, Loader2, RefreshCw, ScanSearch, Sparkles } from 'lucide-react';
 import { useEditorStore } from '../../store/useEditorStore';
 import type { PresetItem } from '../../types/recipe';
 import { BrandLogo, Slider } from '../../ui';
@@ -20,9 +20,11 @@ export const PresetsTab: React.FC = () => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
+  const clarityAvailable = useEditorStore((s) => Boolean(s.serverFeatures.clarityEnhance));
   const selectPreset = useEditorStore((s) => s.selectPreset);
   const setPresetIntensity = useEditorStore((s) => s.setPresetIntensity);
   const runAutoRetouch = useEditorStore((s) => s.runAutoRetouch);
+  const toggleClarityEnhance = useEditorStore((s) => s.toggleClarityEnhance);
   const fetchPresetRecommendations = useEditorStore((s) => s.fetchPresetRecommendations);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
@@ -114,6 +116,10 @@ export const PresetsTab: React.FC = () => {
     aiTaskLoading === 'autoColor' ||
     initialAutoRetouchRunning;
 
+  const clarityLoading = activePhoto?.clarityStatus === 'loading';
+  const clarityEnabled = Boolean(activePhoto?.clarityEnabled);
+  const clarityScale = activePhoto?.clarityScale ?? 1;
+
   const beautyActive = isBeautyActive(recipe);
   const beautyAmount = recipe.beautyAuto?.amount ?? 0;
   const hasFace = (activePhoto?.aiAssets.faces?.length ?? 0) > 0;
@@ -133,21 +139,42 @@ export const PresetsTab: React.FC = () => {
   }, [selectedId, aiRecommendedPresets]);
 
   const statusLine = useMemo(() => {
+    if (clarityLoading) {
+      return '正在进行 AI 超清画质增强…';
+    }
     if (initialAutoRetouchRunning) {
       return '正在自动分析画面与人像，即将完成一键精修…';
     }
+    const claritySuffix = clarityEnabled
+      ? clarityScale > 1
+        ? ` · 超清 ${clarityScale}×`
+        : ' · 已超清'
+      : '';
     const beautyLabel = beautyAmount > 0 ? `自然美颜 ${beautyAmount}%` : '人像美颜';
     if (activePreset && beautyActive) {
-      return `已启用：${activePreset.name} + ${beautyLabel}`;
+      return `已启用：${activePreset.name} + ${beautyLabel}${claritySuffix}`;
     }
     if (activePreset) {
-      return `已启用调色：${activePreset.name} · 美颜未开启`;
+      return `已启用调色：${activePreset.name} · 美颜未开启${claritySuffix}`;
     }
     if (beautyActive) {
-      return `调色预设已关闭 · 已保留${beautyLabel}`;
+      return `调色预设已关闭 · 已保留${beautyLabel}${claritySuffix}`;
+    }
+    if (clarityEnabled) {
+      return clarityScale > 1
+        ? `已启用 AI 超清 ${clarityScale}× · 可一键叠加调色与美颜`
+        : '已启用 AI 超清画质 · 可一键叠加调色与美颜';
     }
     return '一键应用最佳 AI 调色 + 自然美颜';
-  }, [initialAutoRetouchRunning, activePreset, beautyActive, beautyAmount]);
+  }, [
+    clarityLoading,
+    clarityEnabled,
+    clarityScale,
+    initialAutoRetouchRunning,
+    activePreset,
+    beautyActive,
+    beautyAmount,
+  ]);
 
   const showAiSkeletons =
     aiRecommendedPresets.length === 0 && (recStatus === 'loading' || recStatus === 'idle');
@@ -220,8 +247,8 @@ export const PresetsTab: React.FC = () => {
 
   return (
     <div data-testid="presets-tab" className="w-full pt-2 pb-2 flex flex-col gap-1.5">
-      {/* Zone 1: Prominent Hero Bar — AI diagnosis & live status on left, high-contrast AI 一键精修 CTA on right */}
-      <div className="mx-4 px-3.5 py-2 rounded-2xl bg-gradient-to-r from-[#171920] via-[#1B1D24] to-[#261C19] border border-[#FF8A65]/22 flex items-center justify-between gap-3">
+      {/* Zone 1: Unified AI Hub Hero Bar — diagnosis/status + AI 超清 toggle + AI 一键精修 CTA */}
+      <div className="mx-4 px-3.5 py-2 rounded-2xl bg-gradient-to-r from-[#171920] via-[#1B1D24] to-[#261C19] border border-[#FF8A65]/22 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
         <div className="min-w-0 flex-1 flex flex-col gap-0.5">
           <div
             data-testid="preset-scene-bar"
@@ -264,36 +291,71 @@ export const PresetsTab: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={autoLoading}
-          data-testid="preset-ai-tone-btn"
-          data-applied={isAutoRetouchApplied ? 'true' : 'false'}
-          aria-label={isAutoRetouchApplied ? '已一键精修' : 'AI 一键精修'}
-          onClick={() => void runAutoRetouch({ resetPreset: true })}
-          className={
-            isAutoRetouchApplied
-              ? 'shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-[#FF8A65]/16 border border-[#FF8A65]/45 text-[#FFD5C6] text-[13px] font-semibold hover:bg-[#FF8A65]/24 active:scale-[0.97] transition-all'
-              : 'shrink-0 inline-flex items-center gap-1.5 h-[40px] px-4 rounded-full bg-gradient-to-r from-[#FF7E5F] via-[#FF8A65] to-[#FFB393] text-[#0E0F12] text-[13px] font-bold tracking-wide shadow-[0_6px_20px_rgba(255,138,101,0.40)] ring-1 ring-white/30 hover:brightness-105 active:scale-[0.97] transition-all disabled:opacity-75'
-          }
-        >
-          {autoLoading ? (
-            <BrandLogo size={18} loading variant="mark" />
-          ) : isAutoRetouchApplied ? (
-            <Check className="w-4 h-4 text-[#FF8A65]" strokeWidth={2.5} />
-          ) : (
-            <Sparkles className="w-4 h-4 text-[#0E0F12]" strokeWidth={2.2} />
+        <div className="shrink-0 flex items-center justify-end gap-2">
+          {clarityAvailable && (
+            <button
+              type="button"
+              disabled={clarityLoading}
+              data-testid="preset-clarity-btn"
+              data-enabled={clarityEnabled ? 'true' : 'false'}
+              aria-label="AI 超清画质"
+              onClick={() => void toggleClarityEnhance()}
+              className={`shrink-0 inline-flex items-center gap-1.5 h-[36px] px-3 rounded-full text-[12px] font-medium border transition-all active:scale-[0.97] disabled:opacity-70 ${
+                clarityEnabled
+                  ? 'bg-[#FF8A65]/18 border-[#FF8A65]/55 text-[#FFD5C6]'
+                  : 'bg-white/[0.06] border-white/[0.12] text-[#D8DCE6] hover:bg-white/[0.11] hover:text-white'
+              }`}
+            >
+              {clarityLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF8A65]" />
+              ) : clarityEnabled ? (
+                <Check className="w-3.5 h-3.5 text-[#FF8A65]" strokeWidth={2.4} />
+              ) : (
+                <ScanSearch className="w-3.5 h-3.5 text-[#FF8A65]" strokeWidth={1.9} />
+              )}
+              <span>
+                {clarityLoading
+                  ? '超清中'
+                  : clarityEnabled
+                    ? clarityScale > 1
+                      ? `超清 ${clarityScale}×`
+                      : '已超清'
+                    : 'AI 超清'}
+              </span>
+            </button>
           )}
-          <span>
-            {initialAutoRetouchRunning
-              ? '自动精修中…'
-              : autoLoading
-                ? '精修中…'
-                : isAutoRetouchApplied
-                  ? '已一键精修'
-                  : 'AI 一键精修'}
-          </span>
-        </button>
+
+          <button
+            type="button"
+            disabled={autoLoading}
+            data-testid="preset-ai-tone-btn"
+            data-applied={isAutoRetouchApplied ? 'true' : 'false'}
+            aria-label={isAutoRetouchApplied ? '已一键精修' : 'AI 一键精修'}
+            onClick={() => void runAutoRetouch({ resetPreset: true })}
+            className={
+              isAutoRetouchApplied
+                ? 'shrink-0 inline-flex items-center gap-1.5 h-[36px] px-3.5 rounded-full bg-[#FF8A65]/16 border border-[#FF8A65]/45 text-[#FFD5C6] text-[12.5px] font-semibold hover:bg-[#FF8A65]/24 active:scale-[0.97] transition-all'
+                : 'shrink-0 inline-flex items-center gap-1.5 h-[36px] px-4 rounded-full bg-gradient-to-r from-[#FF7E5F] via-[#FF8A65] to-[#FFB393] text-[#0E0F12] text-[12.5px] font-bold tracking-wide shadow-[0_6px_20px_rgba(255,138,101,0.40)] ring-1 ring-white/30 hover:brightness-105 active:scale-[0.97] transition-all disabled:opacity-75'
+            }
+          >
+            {autoLoading ? (
+              <BrandLogo size={17} loading variant="mark" />
+            ) : isAutoRetouchApplied ? (
+              <Check className="w-3.5 h-3.5 text-[#FF8A65]" strokeWidth={2.5} />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-[#0E0F12]" strokeWidth={2.2} />
+            )}
+            <span>
+              {initialAutoRetouchRunning
+                ? '自动精修中…'
+                : autoLoading
+                  ? '精修中…'
+                  : isAutoRetouchApplied
+                    ? '已一键精修'
+                    : 'AI 一键精修'}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* Zone 2: Preset intensity slider (consistent placement above strip across all tabs) */}

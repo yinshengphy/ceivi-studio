@@ -145,3 +145,32 @@ def test_enhance_clarity_fastapi_endpoint_auto_skip_and_health(monkeypatch):
     assert body["inputWidth"] == 2400
     assert body["inputHeight"] == 1600
 
+
+def test_enhance_clarity_allowed_for_free_trial_guests(monkeypatch):
+    """Verify /free guest session can call POST /api/enhance-clarity under CEIVI_AUTH_MODE=account (no 401)."""
+    from fastapi.testclient import TestClient
+    from app.free_trial import _ALLOWED_GUEST_POST_PATHS
+    from app.main import app
+
+    assert "/api/enhance-clarity" in _ALLOWED_GUEST_POST_PATHS
+
+    monkeypatch.setenv("CEIVI_AUTH_MODE", "account")
+    monkeypatch.setenv("CEIVI_FREE_TRIAL_ENABLED", "1")
+    monkeypatch.setenv("CEIVI_SESSION_SECRET", "test-secret-key-for-clarity-free-trial-123456")
+
+    client = TestClient(app)
+    s_resp = client.post("/api/free/session")
+    assert s_resp.status_code == 200
+
+    buf = io.BytesIO()
+    Image.fromarray(_make_sharp_highres_rgb(2400, 1600)).save(buf, format="JPEG", quality=90)
+    buf.seek(0)
+    resp = client.post(
+        "/api/enhance-clarity",
+        files={"image": ("guest_sharp.jpg", buf, "image/jpeg")},
+        data={"mode": "auto", "face_blend": "0.80"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["applied"] is False
+
+

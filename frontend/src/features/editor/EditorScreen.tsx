@@ -1,5 +1,5 @@
 import React, { useMemo, useRef } from 'react';
-import { ChevronLeft, History, Loader2, Redo2, Sparkles, Undo2 } from 'lucide-react';
+import { Check, ChevronLeft, History, Redo2, Undo2 } from 'lucide-react';
 import type { EditorTab, ToolsSubTab } from '../../app/backNav';
 import { isIdentityCurve } from '../../engine/curveMath';
 import { platform } from '../../platform';
@@ -17,7 +17,7 @@ import { BeautyTab } from '../beauty/BeautyTab';
 import type { EraseOverlayHandle } from '../erase/EraseStageOverlay';
 import { ExportSheet } from '../export/ExportSheet';
 import { PresetsTab } from '../presets/PresetsTab';
-import { ToolsTab } from '../tools/ToolsTab';
+import { TOOL_LAUNCHERS, ToolsTab } from '../tools/ToolsTab';
 import { CanvasStage } from './CanvasStage';
 import { HistoryPanel } from './HistoryPanel';
 
@@ -42,6 +42,7 @@ const MANUAL_COLOR_KEYS: PresetNumericColorKey[] = [
 
 export const EditorScreen: React.FC = () => {
   const activeTab = useEditorStore((s) => s.activeTab);
+  const toolsSubTab = useEditorStore((s) => s.toolsSubTab);
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
   const canUndo = useEditorStore((s) => s.history.past.length > 0);
@@ -49,10 +50,9 @@ export const EditorScreen: React.FC = () => {
   const historyCount = useEditorStore((s) => s.history.past.length + 1 + s.history.future.length);
   const historyPanelOpen = useEditorStore((s) => s.historyPanelOpen);
   const historyCompareActive = useEditorStore((s) => s.historyCompareIndex !== null);
-  const clarityAvailable = useEditorStore((s) => s.serverFeatures.clarityEnhance);
   const setActiveTab = useEditorStore((s) => s.setActiveTab);
+  const setToolsSubTab = useEditorStore((s) => s.setToolsSubTab);
   const toggleHistoryPanel = useEditorStore((s) => s.toggleHistoryPanel);
-  const toggleClarityEnhance = useEditorStore((s) => s.toggleClarityEnhance);
   const undo = useEditorStore((s) => s.undo);
   const redo = useEditorStore((s) => s.redo);
   const goHome = useEditorStore((s) => s.goHome);
@@ -98,7 +98,12 @@ export const EditorScreen: React.FC = () => {
 
     return {
       tabActiveDots: {
-        presets: Boolean(recipe.preset.id || recipe.color.aiLutDataUrl || recipe.color.lutId),
+        presets: Boolean(
+          recipe.preset.id ||
+            recipe.color.aiLutDataUrl ||
+            recipe.color.lutId ||
+            activePhoto?.clarityEnabled
+        ),
         beauty: isBeautyActive(recipe),
         adjust: hasColorEdits,
         tools: hasBgEdits || hasCropEdits || hasEraseEdits,
@@ -109,7 +114,12 @@ export const EditorScreen: React.FC = () => {
         erase: hasEraseEdits,
       },
     };
-  }, [recipe]);
+  }, [recipe, activePhoto?.clarityEnabled]);
+
+  const focusedSubTool =
+    activeTab === 'tools' && toolsSubTab
+      ? TOOL_LAUNCHERS.find((t) => t.id === toolsSubTab) ?? null
+      : null;
 
   const handleTriggerInpaint = async () => {
     const exported = await eraseOverlayRef.current?.exportSourceMask();
@@ -125,7 +135,7 @@ export const EditorScreen: React.FC = () => {
       data-testid="editor-screen"
       className="h-[100dvh] w-full bg-[#0E0F12] text-[#F4F5F7] flex flex-col overflow-hidden"
     >
-      {/* Top Bar (safe-area aware) */}
+      {/* Pure session-level Top Bar (safe-area aware) */}
       <header className="w-full shrink-0 pt-[env(safe-area-inset-top)] bg-[#0E0F12] border-b border-white/[0.04]">
         <div className="mx-auto w-full max-w-[1160px] h-[52px] px-3 flex items-center justify-between">
           <button
@@ -191,35 +201,6 @@ export const EditorScreen: React.FC = () => {
               <span>历史</span>
               <span className="text-[11px] opacity-80 tabular-nums">{historyCount}</span>
             </button>
-            {clarityAvailable && (
-              <button
-                type="button"
-                aria-label="AI 超清画质"
-                data-testid="editor-clarity-btn"
-                disabled={activePhoto?.clarityStatus === 'loading'}
-                onClick={() => void toggleClarityEnhance()}
-                className={`h-[34px] px-2.5 rounded-full flex items-center gap-1 text-[12px] font-medium transition-colors border disabled:opacity-70 ${
-                  activePhoto?.clarityEnabled
-                    ? 'bg-[#FF8A65]/18 border-[#FF8A65]/45 text-[#FFD5C6]'
-                    : 'bg-white/[0.05] border-white/[0.08] text-[#D2D6E0] hover:bg-white/10'
-                }`}
-              >
-                {activePhoto?.clarityStatus === 'loading' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF8A65]" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-[#FF8A65]" strokeWidth={1.9} />
-                )}
-                <span>
-                  {activePhoto?.clarityStatus === 'loading'
-                    ? '超清中'
-                    : activePhoto?.clarityEnabled
-                      ? (activePhoto.clarityScale ?? 1) > 1
-                        ? `超清 ${activePhoto.clarityScale}×`
-                        : '已超清'
-                      : 'AI 超清'}
-                </span>
-              </button>
-            )}
           </div>
 
           <button
@@ -258,8 +239,52 @@ export const EditorScreen: React.FC = () => {
         </div>
       </section>
 
-      {/* Bottom 4-Tab Bar with live active-module dots */}
-      <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
+      {/* Bottom Bar: 4-Tab Nav OR focused single-row Sub-Tool Footer (zero nesting) */}
+      {focusedSubTool ? (
+        <nav
+          aria-label={`${focusedSubTool.label}操作栏`}
+          data-testid="subtool-footer"
+          className="w-full border-t border-white/[0.06] bg-[#0E0F12] pb-[env(safe-area-inset-bottom)]"
+        >
+          <div className="mx-auto max-w-[720px] min-h-[54px] px-4 flex items-center justify-between">
+            <button
+              type="button"
+              data-testid="subtool-back-btn"
+              onClick={() => {
+                platform.haptic('selection');
+                setToolsSubTab(null);
+              }}
+              className="h-[36px] pl-1.5 pr-3 rounded-full bg-white/[0.05] border border-white/[0.08] text-[#D2D6E0] text-[13px] font-medium flex items-center gap-0.5 hover:bg-white/10 active:scale-[0.97] transition-all"
+            >
+              <ChevronLeft className="w-4 h-4" strokeWidth={2} />
+              <span>工具</span>
+            </button>
+
+            <div
+              data-testid="subtool-title"
+              className="flex items-center gap-1.5 text-[14px] font-semibold text-[#F4F5F7]"
+            >
+              <span className="text-[#FF8A65]">{focusedSubTool.icon}</span>
+              <span>{focusedSubTool.label}</span>
+            </div>
+
+            <button
+              type="button"
+              data-testid="subtool-done-btn"
+              onClick={() => {
+                platform.haptic('light');
+                setToolsSubTab(null);
+              }}
+              className="h-[36px] px-3.5 rounded-full bg-[#FF8A65]/18 border border-[#FF8A65]/45 text-[#FFD5C6] text-[13px] font-semibold flex items-center gap-1 hover:bg-[#FF8A65]/26 active:scale-[0.97] transition-all"
+            >
+              <Check className="w-4 h-4 text-[#FF8A65]" strokeWidth={2.4} />
+              <span>完成</span>
+            </button>
+          </div>
+        </nav>
+      ) : (
+        <TabBar activeTab={activeTab} onSelect={setActiveTab} activeDots={tabActiveDots} />
+      )}
 
       {/* Bottom Sheets */}
       <ProAdjustSheet />

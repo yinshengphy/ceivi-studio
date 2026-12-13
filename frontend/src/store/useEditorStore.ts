@@ -166,7 +166,7 @@ interface EditorStoreState {
   // Navigation & sheets
   route: AppRoute;
   activeTab: EditorTab;
-  toolsSubTab: ToolsSubTab;
+  toolsSubTab: ToolsSubTab | null;
   sheets: SheetId[];
   photoActionTargetId: string | null;
 
@@ -219,7 +219,7 @@ interface EditorStoreState {
   openSheet: (sheet: SheetId, photoTargetId?: string | null) => void;
   closeSheet: (sheet?: SheetId) => void;
   setActiveTab: (tab: EditorTab) => void;
-  setToolsSubTab: (sub: ToolsSubTab) => void;
+  setToolsSubTab: (sub: ToolsSubTab | null) => void;
   goHome: () => void;
   goProjectsHome: () => void;
   openSettings: () => void;
@@ -332,6 +332,7 @@ let portraitAbort: AbortController | null = null;
 let mattingAbort: AbortController | null = null;
 let presetRecAbort: AbortController | null = null;
 let clarityAbort: AbortController | null = null;
+let healthCheckPromise: Promise<boolean> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 let effectFeedbackSeq = 0;
@@ -391,7 +392,12 @@ function revokeUrlSafe(url: string | null | undefined): void {
   }
 }
 
-function syncBackIntercept(state: { route: AppRoute; sheets: SheetId[]; activeTab: EditorTab }): void {
+function syncBackIntercept(state: {
+  route: AppRoute;
+  sheets: SheetId[];
+  activeTab: EditorTab;
+  toolsSubTab?: ToolsSubTab | null;
+}): void {
   platform.setBackInterceptEnabled(!isAtRoot(state));
 }
 
@@ -703,7 +709,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
   return {
     route: 'home',
     activeTab: DEFAULT_TAB,
-    toolsSubTab: 'background',
+    toolsSubTab: null,
     sheets: [],
     photoActionTargetId: null,
 
@@ -749,7 +755,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     openSheet(sheet, photoTargetId = null) {
       set((s) => {
         const sheets = s.sheets.includes(sheet) ? s.sheets : [...s.sheets, sheet];
-        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
+        syncBackIntercept({
+          route: s.route,
+          sheets,
+          activeTab: s.activeTab,
+          toolsSubTab: s.toolsSubTab,
+        });
         return { sheets, photoActionTargetId: photoTargetId ?? s.photoActionTargetId };
       });
     },
@@ -758,7 +769,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set((s) => {
         if (s.sheets.length === 0) return s;
         const sheets = sheet ? s.sheets.filter((id) => id !== sheet) : s.sheets.slice(0, -1);
-        syncBackIntercept({ route: s.route, sheets, activeTab: s.activeTab });
+        syncBackIntercept({
+          route: s.route,
+          sheets,
+          activeTab: s.activeTab,
+          toolsSubTab: s.toolsSubTab,
+        });
         const keepTarget =
           sheets.includes('photoActions') ||
           sheets.includes('projectActions') ||
@@ -772,28 +788,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     setActiveTab(tab) {
       const prev = get().activeTab;
-      if (prev === tab) return;
+      if (prev === tab && get().toolsSubTab === null) return;
       platform.haptic('selection');
-      const sub = get().toolsSubTab;
       set((s) => {
-        syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab });
+        syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab, toolsSubTab: null });
         return {
           activeTab: tab,
-          // Reset zoom/pan when entering crop so handles align cleanly
-          ...(tab === 'tools' && sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+          // Always open 工具 at its clean 3-card launcher (zero wasted matting) and exit sub-tools when switching tabs
+          toolsSubTab: null,
         };
       });
-      if (tab === 'tools' && sub === 'background') {
-        void get().ensureMatting(false);
-      }
     },
 
     setToolsSubTab(sub) {
       const prev = get().toolsSubTab;
       if (prev !== sub) {
-        set({
-          toolsSubTab: sub,
-          ...(sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+        set((s) => {
+          syncBackIntercept({
+            route: s.route,
+            sheets: s.sheets,
+            activeTab: s.activeTab,
+            toolsSubTab: sub,
+          });
+          return {
+            toolsSubTab: sub,
+            ...(sub === 'crop' ? { zoom: 1, pan: { x: 0, y: 0 } } : {}),
+          };
         });
       }
       if (sub === 'background' && get().activeTab === 'tools') {
@@ -805,9 +825,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       portraitAbort?.abort();
       mattingAbort?.abort();
       presetRecAbort?.abort();
+      clarityAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
       presetRecAbort = null;
+      clarityAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -835,15 +857,23 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
+        revokeUrlSafe(cur.clarityProxyUrl);
+        revokeUrlSafe(cur.clarityOriginalProxyUrl);
       }
       activeOriginalBlob = null;
       activeProxyBlob = null;
+      activeClarityBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
       const targetProjectId = cur?.serverProjectId ?? null;
       const nextRoute: AppRoute = targetProjectId ? 'project' : 'home';
       set((s) => {
-        const next = { route: nextRoute, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        const next = {
+          route: nextRoute,
+          sheets: [] as SheetId[],
+          activeTab: DEFAULT_TAB,
+          toolsSubTab: null,
+        };
         syncBackIntercept(next);
         return {
           ...next,
@@ -877,9 +907,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       portraitAbort?.abort();
       mattingAbort?.abort();
       presetRecAbort?.abort();
+      clarityAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
       presetRecAbort = null;
+      clarityAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -891,13 +923,21 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         }
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
+        revokeUrlSafe(cur.clarityProxyUrl);
+        revokeUrlSafe(cur.clarityOriginalProxyUrl);
       }
       activeOriginalBlob = null;
       activeProxyBlob = null;
+      activeClarityBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
       set(() => {
-        const next = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        const next = {
+          route: 'home' as const,
+          sheets: [] as SheetId[],
+          activeTab: DEFAULT_TAB,
+          toolsSubTab: null,
+        };
         syncBackIntercept(next);
         return {
           ...next,
@@ -925,7 +965,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         void accountClient.updateTask(cur.serverTaskId, { recipe: get().history.present }).catch(() => {});
       }
       set(() => {
-        const next = { route: 'settings' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+        const next = {
+          route: 'settings' as const,
+          sheets: [] as SheetId[],
+          activeTab: DEFAULT_TAB,
+          toolsSubTab: null,
+        };
         syncBackIntercept(next);
         return {
           ...next,
@@ -936,9 +981,18 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     handleBack() {
       const s = get();
-      const action = resolveBack({ route: s.route, sheets: s.sheets, activeTab: s.activeTab });
+      const action = resolveBack({
+        route: s.route,
+        sheets: s.sheets,
+        activeTab: s.activeTab,
+        toolsSubTab: s.toolsSubTab,
+      });
       if (action === 'closeSheet') {
         get().closeSheet();
+        return true;
+      }
+      if (action === 'exitSubTool') {
+        get().setToolsSubTab(null);
         return true;
       }
       if (action === 'exitTool') {
@@ -960,9 +1014,11 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       portraitAbort?.abort();
       mattingAbort?.abort();
       presetRecAbort?.abort();
+      clarityAbort?.abort();
       portraitAbort = null;
       mattingAbort = null;
       presetRecAbort = null;
+      clarityAbort = null;
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
         saveTimer = null;
@@ -971,12 +1027,20 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       if (cur) {
         revokeUrlSafe(cur.proxyUrl);
         revokeUrlSafe(cur.thumbUrl);
+        revokeUrlSafe(cur.clarityProxyUrl);
+        revokeUrlSafe(cur.clarityOriginalProxyUrl);
       }
       activeOriginalBlob = null;
       activeProxyBlob = null;
+      activeClarityBlob = null;
       activeAnalysisBlobCache = null;
       sharedPresetThumbRenderer.cancel();
-      const nav = { route: 'home' as const, sheets: [] as SheetId[], activeTab: DEFAULT_TAB };
+      const nav = {
+        route: 'home' as const,
+        sheets: [] as SheetId[],
+        activeTab: DEFAULT_TAB,
+        toolsSubTab: null,
+      };
       syncBackIntercept(nav);
       set({
         ...nav,
@@ -1295,7 +1359,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
-            toolsSubTab: 'background' as const,
+            toolsSubTab: null,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1322,6 +1386,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
         // Kick off PASS 0 auto clarity (only on low-res/soft <2200px server tasks) & recommendations
         void (async () => {
+          if (healthCheckPromise) {
+            await healthCheckPromise;
+          }
+          if (get().activePhoto?.id !== detail.id) return;
           if (
             get().serverFeatures.clarityEnhance &&
             Math.max(session.width, session.height) < 2200
@@ -1547,7 +1615,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             comparingOriginal: false,
             zoom: 1,
             pan: { x: 0, y: 0 },
-            toolsSubTab: 'background' as const,
+            toolsSubTab: null,
             eraseMode: 'paint',
             eraseHasStrokes: false,
             aiTaskLoading: null,
@@ -1575,6 +1643,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
         // Run PASS 0 auto clarity enhancement first on low-res/soft photos (<2200px), then portrait + preset analysis
         void (async () => {
+          if (healthCheckPromise) {
+            await healthCheckPromise;
+          }
+          if (get().activePhoto?.id !== id) return;
           if (
             get().serverFeatures.clarityEnhance &&
             Math.max(imported.width, imported.height) < 2200
@@ -1674,8 +1746,8 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           comparingOriginal: false,
           zoom: 1,
           pan: { x: 0, y: 0 },
-          toolsSubTab: 'background' as const,
-            eraseMode: 'paint',
+          toolsSubTab: null,
+          eraseMode: 'paint',
           eraseHasStrokes: false,
           aiTaskLoading: null,
         };
@@ -1700,6 +1772,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
       // Kick off PASS 0 auto clarity (only for low-res/soft <2200px photos), then portrait & preset recommendations
       void (async () => {
+        if (healthCheckPromise) {
+          await healthCheckPromise;
+        }
+        if (get().activePhoto?.id !== id) return;
         if (
           get().serverFeatures.clarityEnhance &&
           Math.max(record.width, record.height) < 2200
@@ -2950,25 +3026,35 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // -----------------------------------------------------------------------
 
     async checkBackendHealth() {
+      if (healthCheckPromise) return healthCheckPromise;
       set({ backendStatus: 'checking' });
-      try {
-        const res = await aiClient.checkHealth();
-        set({
-          backendStatus: 'online',
-          backendInfo: res,
-          serverFeatures: {
-            clarityEnhance: Boolean(res.features?.clarityEnhance),
-          },
-        });
-        return true;
-      } catch {
-        set({
-          backendStatus: 'offline',
-          backendInfo: null,
-          serverFeatures: { clarityEnhance: false },
-        });
-        return false;
-      }
+      const run = (async () => {
+        try {
+          const res = await aiClient.checkHealth();
+          set({
+            backendStatus: 'online',
+            backendInfo: res,
+            serverFeatures: {
+              clarityEnhance: Boolean(res.features?.clarityEnhance),
+            },
+          });
+          return true;
+        } catch {
+          set({
+            backendStatus: 'offline',
+            backendInfo: null,
+            serverFeatures: { clarityEnhance: false },
+          });
+          return false;
+        }
+      })();
+      healthCheckPromise = run;
+      void run.finally(() => {
+        if (healthCheckPromise === run) {
+          healthCheckPromise = null;
+        }
+      });
+      return run;
     },
 
     // -----------------------------------------------------------------------

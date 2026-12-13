@@ -22,13 +22,16 @@ export interface BackState {
   /** Sheet stack, top is last. */
   sheets: SheetId[];
   activeTab: EditorTab;
+  /** Focused sub-tool inside `tools` tab (null = tool launcher). */
+  toolsSubTab?: ToolsSubTab | null;
 }
 
-export type BackAction = 'closeSheet' | 'exitTool' | 'goHome' | 'exit';
+export type BackAction = 'closeSheet' | 'exitSubTool' | 'exitTool' | 'goHome' | 'exit';
 
 export function resolveBack(s: BackState): BackAction {
   if (s.sheets.length > 0) return 'closeSheet';
   if (s.route === 'editor') {
+    if (s.activeTab === 'tools' && s.toolsSubTab) return 'exitSubTool';
     return s.activeTab !== DEFAULT_TAB ? 'exitTool' : 'goHome';
   }
   if (s.route === 'project' || s.route === 'settings') {

@@ -12,7 +12,7 @@ import { ToolsTab } from '../ToolsTab';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
+describe('Redesigned 4-tab layout & zero-nesting ToolsTab (裁剪 / 消除 / 背景)', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -23,7 +23,7 @@ describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
     useEditorStore.setState({
       route: 'editor',
       activeTab: 'tools',
-      toolsSubTab: 'background',
+      toolsSubTab: null,
       history: createHistory(createDefaultRecipe(), '原图'),
       aiTaskLoading: null,
       activePhoto: {
@@ -40,7 +40,7 @@ describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
         updatedAt: 1000,
         stats: null,
         aiAssets: { status: 'ready', faces: [], pose: null, masks: {} },
-        mattingStatus: 'ready',
+        mattingStatus: 'idle',
       },
     });
   });
@@ -52,7 +52,7 @@ describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
     container.remove();
   });
 
-  it('renders exactly 4 bottom tabs (预设 / 美颜 / 调整 / 工具) with active dot support', () => {
+  it('renders exactly 4 bottom tabs (精修 / 美颜 / 调色 / 工具) with active dot support', () => {
     const onSelect = vi.fn();
     act(() => {
       root.render(
@@ -65,14 +65,14 @@ describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
     });
 
     const tabs = Array.from(container.querySelectorAll('[role="tab"]'));
-    expect(tabs.map((el) => el.textContent)).toEqual(['预设', '美颜', '调整', '工具']);
+    expect(tabs.map((el) => el.textContent)).toEqual(['精修', '美颜', '调色', '工具']);
     expect(container.querySelector('[data-testid="tab-dot-tools"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="tab-background"]')).toBeNull();
     expect(container.querySelector('[data-testid="tab-crop"]')).toBeNull();
     expect(container.querySelector('[data-testid="tab-erase"]')).toBeNull();
   });
 
-  it('switches seamlessly between 背景, 裁剪, and 消除 inside ToolsTab and renders per-tool dots', () => {
+  it('opens on zero-nesting 3-card launcher and enters 裁剪 / 消除 / 背景 strictly on demand', () => {
     const onInpaint = vi.fn().mockResolvedValue(undefined);
     act(() => {
       root.render(
@@ -83,18 +83,29 @@ describe('Unified 4-tab layout & ToolsTab (背景 / 裁剪 / 消除)', () => {
       );
     });
 
-    expect(container.querySelector('[data-testid="background-tab"]')).not.toBeNull();
+    // Launcher mode: shows 3 cards with active dots, NO sub-tool mounted yet
+    expect(container.querySelector('[data-testid="tools-launcher"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="background-tab"]')).toBeNull();
+    expect(container.querySelector('[data-testid="crop-tab"]')).toBeNull();
+    expect(container.querySelector('[data-testid="erase-tab"]')).toBeNull();
     expect(container.querySelector('[data-testid="tools-sub-dot-background"]')).toBeNull();
     expect(container.querySelector('[data-testid="tools-sub-dot-crop"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="tools-sub-dot-erase"]')).not.toBeNull();
 
+    // Tap 裁剪 -> mounts ONLY CropTab (launcher disappears, zero double-tab nesting)
     const cropBtn = container.querySelector('[data-testid="tools-sub-crop"]') as HTMLButtonElement;
     act(() => {
       cropBtn.click();
     });
     expect(useEditorStore.getState().toolsSubTab).toBe('crop');
     expect(container.querySelector('[data-testid="crop-tab"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="tools-launcher"]')).toBeNull();
 
+    // Return to launcher -> tap 消除
+    act(() => {
+      useEditorStore.getState().setToolsSubTab(null);
+    });
+    expect(container.querySelector('[data-testid="tools-launcher"]')).not.toBeNull();
     const eraseBtn = container.querySelector('[data-testid="tools-sub-erase"]') as HTMLButtonElement;
     act(() => {
       eraseBtn.click();

@@ -144,7 +144,9 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "fixed_shape": True,
         "preload": False,
         "disabled_optimizers": ("ConstantFolding",),
+        "cudnn_conv_use_max_workspace": False,
         "estimated_vram_mb": 950,
+        "arena_limit_mb": 2400,
         "filename": "ceivi_erasediff_unet.int8.onnx",
         "default_filename": "ceivi_erasediff_unet.int8.onnx",
         "sha256": "4b20ff5e6d694b615b9f02f826ec97a771392ff87b94031f9c0696be3b24c0c8",
@@ -158,7 +160,9 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "engine_name": "ceivi_erasediff_vae_fp16",
         "fixed_shape": True,
         "preload": False,
+        "cudnn_conv_use_max_workspace": False,
         "estimated_vram_mb": 230,
+        "arena_limit_mb": 1200,
         "filename": "ceivi_erasediff_vae.fp16.onnx",
         "default_filename": "ceivi_erasediff_vae.fp16.onnx",
         "sha256": "efc38cb5bc670c80c0ed8955ebb179ca9c28967d2ed48b6dff5d90334f48e4bf",
@@ -364,10 +368,13 @@ class ProModelManager:
             is_cuda=use_cuda,
         )
         if use_cuda:
+            spec_arena = spec.get("arena_limit_mb")
+            model_limit = int(spec_arena) if spec_arena is not None else (est_vram + 512)
             providers = get_ort_providers_and_options(
                 self.device_info,
-                model_vram_limit_mb=est_vram + 512,
+                model_vram_limit_mb=model_limit,
                 fixed_shape=bool(spec.get("fixed_shape", True)),
+                cudnn_conv_use_max_workspace=spec.get("cudnn_conv_use_max_workspace"),
             )
         else:
             providers = ["CPUExecutionProvider"]

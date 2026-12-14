@@ -216,9 +216,6 @@ def _run_erasediff_roi(
     seed: int = 42,
 ) -> np.ndarray:
     """Run pure-ORT Ceivi-EraseDiff (Weight-Only INT8 UNet + Unified FP16 VAE) on a single ROI."""
-    sess_unet = pro_model_manager.require_session("erasediff_unet")
-    sess_vae = pro_model_manager.require_session("erasediff_vae")
-
     rh, rw = roi_rgb.shape[:2]
     side = max(rh, rw)
     pt = (side - rh) // 2
@@ -244,6 +241,7 @@ def _run_erasediff_roi(
     zero_im = np.zeros((1, 3, 512, 512), dtype=np.float32)
 
     try:
+        sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
             masked_lat = sess_vae.run(
                 None,
@@ -261,6 +259,7 @@ def _run_erasediff_roi(
             rng.standard_normal(size=(1, 4, 64, 64), dtype=np.float32) * sched.init_noise_sigma
         ).astype(np.float32)
 
+        sess_unet = pro_model_manager.require_session("erasediff_unet")
         with pro_model_manager.lock_for("erasediff_unet"):
             for idx, t in enumerate(timesteps):
                 lat_in = np.concatenate([lat, m_64, masked_lat], axis=1).astype(np.float32, copy=False)
@@ -273,6 +272,10 @@ def _run_erasediff_roi(
                 )[0]
                 lat = sched.step(eps, idx, lat, rng)
 
+        if not pro_model_manager.is_resident_all_cuda():
+            pro_model_manager.unload_session("erasediff_unet")
+
+        sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
             dec = sess_vae.run(
                 None,
@@ -321,7 +324,7 @@ def run_seamless_inpaint(
     if not resident_all:
         pro_model_manager.prepare_cuda_headroom(
             keep=("erasediff_unet", "erasediff_vae"),
-            min_free_vram_mb=1600,
+            min_free_vram_mb=2400,
         )
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):

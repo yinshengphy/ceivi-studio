@@ -168,9 +168,6 @@ RUN set -eu; \
       done; \
       test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; return 1; }; \
     }; \
-    fetch_v31 "ceivi_clutterseg_m.fp16.onnx" \
-      "f54c577028b57ff81cdb15e787614c17b625612c0a9e4572ba763b63023eecd4" \
-      "/app/backend/pro_weights/ceivi_clutterseg_m.fp16.onnx" & p1=$!; \
     fetch_v31 "facesculpt_promax_256.fp16.onnx.part00" \
       "4616fc40a591955f246340eef46ef1e024e19707e4780d89c85f3a81bb0a1eb7" \
       "/tmp/fsculpt.part00" & p2=$!; \
@@ -183,61 +180,68 @@ RUN set -eu; \
     fetch_v31 "bodysculpt_promax_512.fp16.onnx.part01" \
       "6cd14ddf0d22b4816f607c8c363fb66b7972b90099a62d6c8a59b6bbc5b5d016" \
       "/tmp/bsculpt.part01" & p5=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
+    wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
     cat /tmp/fsculpt.part00 /tmp/fsculpt.part01 > /app/backend/pro_weights/facesculpt_promax_256.fp16.onnx; \
     rm -f /tmp/fsculpt.part00 /tmp/fsculpt.part01; \
     echo "e3476cad9d07966d49870b55a52a04280edaeb10b134ae370ecedb6e46c8a212  /app/backend/pro_weights/facesculpt_promax_256.fp16.onnx" | sha256sum -c -; \
     cat /tmp/bsculpt.part00 /tmp/bsculpt.part01 > /app/backend/pro_weights/bodysculpt_promax_512.fp16.onnx; \
     rm -f /tmp/bsculpt.part00 /tmp/bsculpt.part01; \
     echo "308767ad817b2f7eb09a9b56673a8174ff55d0c64ca0abafdb9ab012ee20164c  /app/backend/pro_weights/bodysculpt_promax_512.fp16.onnx" | sha256sum -c -; \
-    fetch_v31 "ceivi_erasediff_vae.fp16.onnx.part00" \
-      "cadbf578ccf75f407f825f7ff329afe4432d66aa9846892fae4f4242606b5dcf" \
-      "/tmp/edvae.part00" & p1=$!; \
-    fetch_v31 "ceivi_erasediff_vae.fp16.onnx.part01" \
-      "99cf013d65572e3bacfab106f505a39a60b74fa2a1a52258ea481c3910608f5e" \
-      "/tmp/edvae.part01" & p2=$!; \
-    fetch_v31 "ceivi_erasediff_vae.fp16.onnx.part02" \
-      "d0ba870b1264131cf15bcdcdcfbe7e86c913817eccd1c348cec2e1729d9f290c" \
-      "/tmp/edvae.part02" & p3=$!; \
-    fetch_v31 "ceivi_erasediff_vae.fp16.onnx.part03" \
-      "e11ac2ff8333d9b58b008a2c1eecd9b847ce24adbeac2e0108bb24a53c01ec37" \
-      "/tmp/edvae.part03" & p4=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; \
-    cat /tmp/edvae.part00 /tmp/edvae.part01 /tmp/edvae.part02 /tmp/edvae.part03 > /app/backend/pro_weights/ceivi_erasediff_vae.fp16.onnx; \
-    rm -f /tmp/edvae.part*; \
-    echo "efc38cb5bc670c80c0ed8955ebb179ca9c28967d2ed48b6dff5d90334f48e4bf  /app/backend/pro_weights/ceivi_erasediff_vae.fp16.onnx" | sha256sum -c -; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part00" "771c6f80077867bb03a34397ba8452b5a507331e1033b604b89f5c9c7589539e" "/tmp/edunet.part00" & p1=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part01" "5271359540e38f212a49adfb05c7768776247c251f9d7a6266ce132569ef8d2f" "/tmp/edunet.part01" & p2=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part02" "7e92fc1468b9215d31cb55a930f3e96e8a69278c16b2c1cbf3b16f6c17ae7ff7" "/tmp/edunet.part02" & p3=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part03" "581bca66b4e5c1e3f35e9c2c7a304c2ec6bb5883cde9534b03911e8cddb0be2d" "/tmp/edunet.part03" & p4=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part04" "370dad09320ec840086e0839096bfebbf9d8cbc53a3e592d50c7a32477aeeafb" "/tmp/edunet.part04" & p5=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part05" "31fc7474c8c48eb52bb1690023f9bff8a6e09c7e38b85625ff096037ecc74598" "/tmp/edunet.part05" & p1=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part06" "77251ea1dfe0c000c5cb984df7e7f111bdbef6dce7933e7b369a5b481478e3d5" "/tmp/edunet.part06" & p2=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part07" "976f0d40b93e1b1b7a79293ffb226cd7b791bafc90e10bd991443c8219380737" "/tmp/edunet.part07" & p3=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part08" "3f677dc08365febb362394a45d90e56a4cda2621c554ce5428705db5cf84cf92" "/tmp/edunet.part08" & p4=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part09" "f7e1b9d711bb35cf905e2938ac8162053b44df67e887d807c6389f352d686857" "/tmp/edunet.part09" & p5=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part10" "65c74adfa372eaf962db154b7103e5db5de8a56c22e7dff11c877b87b206fd24" "/tmp/edunet.part10" & p1=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part11" "64ac3821d12c3acaf263095b094577001b16ac6f8cbac3cadac1fb0dacfb3dc3" "/tmp/edunet.part11" & p2=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part12" "4d155abf204f832cac69819de82c8c85fb2c3ff668d5baf98d9e0aad9264935f" "/tmp/edunet.part12" & p3=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part13" "727bebc4da188d08a790b61d36d5aa108d9847d2a21ee25222a8438679f43ebf" "/tmp/edunet.part13" & p4=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part14" "048361978e4619f5600d422c9643ea9e1b38b00db0ae150b1e462ddbec61dd4b" "/tmp/edunet.part14" & p5=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; wait "$p5"; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part15" "d123aaa58a34bd1ae17dc9b1270b204410a9f23e15f182f2c213c3617da10658" "/tmp/edunet.part15" & p1=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part16" "e420eddee84428463dc3f11e72071206bff524b78e8bb68ee52f128730036e8e" "/tmp/edunet.part16" & p2=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part17" "a3e2e640d38429c2e8a50c20c84bd2a675997b5b2e8d32f36f413432dfab4e8c" "/tmp/edunet.part17" & p3=$!; \
-    fetch_v31 "ceivi_erasediff_unet.int8.onnx.part18" "abe43e3e577887c444d753fa533dff762d3113ed72e0c0edd3d7f6aeaf5ce946" "/tmp/edunet.part18" & p4=$!; \
-    wait "$p1"; wait "$p2"; wait "$p3"; wait "$p4"; \
-    cat /tmp/edunet.part00 /tmp/edunet.part01 /tmp/edunet.part02 /tmp/edunet.part03 /tmp/edunet.part04 \
-        /tmp/edunet.part05 /tmp/edunet.part06 /tmp/edunet.part07 /tmp/edunet.part08 /tmp/edunet.part09 \
-        /tmp/edunet.part10 /tmp/edunet.part11 /tmp/edunet.part12 /tmp/edunet.part13 /tmp/edunet.part14 \
-        /tmp/edunet.part15 /tmp/edunet.part16 /tmp/edunet.part17 /tmp/edunet.part18 \
-      > /app/backend/pro_weights/ceivi_erasediff_unet.int8.onnx; \
-    rm -f /tmp/edunet.part*; \
-    echo "4b20ff5e6d694b615b9f02f826ec97a771392ff87b94031f9c0696be3b24c0c8  /app/backend/pro_weights/ceivi_erasediff_unet.int8.onnx" | sha256sum -c -; \
     chown 10001:10001 /app/backend/pro_weights/*.onnx; \
     chmod 644 /app/backend/pro_weights/*.onnx
+ARG CEIVI_V33_WEIGHTS_REF=f1c6c42
+RUN set -eu; \
+    install -d -o 10001 -g 10001 /app/backend/pro_weights; \
+    rm -rf /tmp/v33_parts && mkdir -p /tmp/v33_parts; \
+    fetch_v33() { \
+      part="$1"; sha="$2"; out="$3"; ok=0; \
+      for base in \
+        "https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
+        "https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
+        "https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
+        "https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_V33_WEIGHTS_REF}"; do \
+        if curl -fsSL --retry 2 --connect-timeout 10 --speed-limit 8192 --speed-time 30 --max-time 600 \
+             -o "${out}.tmp" "${base}/${part}" \
+           && echo "${sha}  ${out}.tmp" | sha256sum -c - >/dev/null; then \
+          mv "${out}.tmp" "${out}"; ok=1; break; \
+        fi; \
+        rm -f "${out}.tmp"; \
+      done; \
+      test "${ok}" = "1" || { echo "Failed to fetch verified ${part}" >&2; return 1; }; \
+    }; \
+    fetch_v33 "SHA256SUMS.txt" \
+      "655d968df790dacfa9ef9926d446cd417f6b4887fc90ebca9597982098589519" \
+      "/tmp/v33_parts/SHA256SUMS.txt"; \
+    pids=""; count=0; \
+    while read -r sha fname; do \
+      [ -n "${sha}" ] || continue; \
+      fetch_v33 "${fname}" "${sha}" "/tmp/v33_parts/${fname}" & \
+      pids="${pids} $!"; count=$((count + 1)); \
+      if [ "${count}" -ge 5 ]; then \
+        for p in ${pids}; do wait "${p}"; done; \
+        pids=""; count=0; \
+      fi; \
+    done < /tmp/v33_parts/SHA256SUMS.txt; \
+    for p in ${pids}; do wait "${p}"; done; \
+    cat /tmp/v33_parts/yolo11x_seg_800.fp16.onnx.part* > /app/backend/pro_weights/yolo11x_seg_800.fp16.onnx; \
+    cat /tmp/v33_parts/sam21_small_encoder.fp16.onnx.part* > /app/backend/pro_weights/sam21_small_encoder.fp16.onnx; \
+    mv /tmp/v33_parts/sam21_small_decoder.fp16.onnx /app/backend/pro_weights/sam21_small_decoder.fp16.onnx; \
+    cat /tmp/v33_parts/objectclear_cond.fp16.onnx.part* > /app/backend/pro_weights/objectclear_cond.fp16.onnx; \
+    cat /tmp/v33_parts/objectclear_vae.fp16.onnx.part* > /app/backend/pro_weights/objectclear_vae.fp16.onnx; \
+    mv /tmp/v33_parts/objectclear_unet.int8.onnx /app/backend/pro_weights/objectclear_unet.int8.onnx; \
+    cat /tmp/v33_parts/objectclear_unet.int8.onnx.data.part* > /app/backend/pro_weights/objectclear_unet.int8.onnx.data; \
+    rm -rf /tmp/v33_parts; \
+    printf '%s\n' \
+      "e6ac60b68fb921a4301c93a9624456b85bc86d5b663be04b42b1f7c830efb90f  /app/backend/pro_weights/yolo11x_seg_800.fp16.onnx" \
+      "c3de2530ef0fe3e49954818406507751fae650bbbc37310d26198efa588eead1  /app/backend/pro_weights/sam21_small_encoder.fp16.onnx" \
+      "81efc1386488d126910a2fa27413e43b5b0bd929d27938ae88da3d4f154a607a  /app/backend/pro_weights/sam21_small_decoder.fp16.onnx" \
+      "a078073ab85ca9259d3187568d874f79d653ade6a0d25491dd97b0677e3cff57  /app/backend/pro_weights/objectclear_cond.fp16.onnx" \
+      "17bfaf616e657ba824273b3136edd82adc08cb0c575a1a3e9e105c27a82548ee  /app/backend/pro_weights/objectclear_vae.fp16.onnx" \
+      "677a007b64a5beea436f43707d614cd59bc6be9ae1ea6232e9fe46c6df56a119  /app/backend/pro_weights/objectclear_unet.int8.onnx" \
+      "862804d1b6270c15b144388312fe7766b376784dc0c0535d1b2302e0f897c532  /app/backend/pro_weights/objectclear_unet.int8.onnx.data" \
+      | sha256sum -c -; \
+    chown 10001:10001 /app/backend/pro_weights/*; \
+    chmod 644 /app/backend/pro_weights/*
 RUN rm -rf /app/backend/app /app/backend/core /app/backend/migrations
 COPY --chown=10001:10001 backend/app /app/backend/app
 COPY --chown=10001:10001 backend/core /app/backend/core

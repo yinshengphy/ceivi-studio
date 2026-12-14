@@ -1,15 +1,17 @@
-"""Automatic Passerby & Clutter Instance Segmentation — Ceivi-ClutterSeg M (v3.2.0).
+"""Automatic Passerby & Clutter Instance Segmentation — Official YOLO11x-seg + SAM 2.1 Small (v3.3.0).
 
-Pure ONNX Runtime inference for `ceivi_clutterseg_m.fp16.onnx` (42.9 MiB, 640px letterbox)
+Pure ONNX Runtime inference for:
+  - `yolo11x_seg_800.fp16.onnx` (118.8 MiB, 800px letterbox FP16)
+  - `sam21_small_encoder.fp16.onnx` (66.0 MiB, 1024px FP16) + `sam21_small_decoder.fp16.onnx` (15.8 MiB)
 upgraded with:
   1. Focus-plane sharpness (`lap90`) + optional MediaPipe face-ownership gating so blurred
      background passersby standing behind the protagonist are NEVER misclassified as companions.
   2. Universal held/attached prop protection (mask/bbox overlap + focus-plane agreement + expanded
-     handheld prop classes including `book`, `cell_phone`, `cup`, `bottle`).
-  3. Targeted background-quadrant tiling + two-tier blurred-passerby recall (`conf >= 0.17`)
+     handheld prop classes including `book`, `cell_phone`, `cup`, `bottle`, overhead `umbrella`).
+  3. Targeted background-quadrant tiling + two-tier blurred-passerby recall (`conf >= 0.18`)
      for distant/occluded crowds.
-  4. Anti-protagonist mask subtraction (`passerby_mask & ~protagonist_core`) + bokeh-edge coverage
-     (`mask_thr = 0.40`) + high-precision masks (512px) for crisp pixel overlays & clean EraseDiff.
+  4. Anti-protagonist mask subtraction (`passerby_mask & ~protagonist_core`) + SAM 2.1 pixel-exact
+     silhouettes (512px) for crisp pixel overlays & clean ObjectClear removal.
 """
 
 from __future__ import annotations
@@ -329,7 +331,8 @@ def classify_protagonist_and_clutter(
             # 2. Classic nearby prop classes (umbrella above head, bag at side, pet near feet)
             if is_prop_cls:
                 dist = _box_dist_norm(ob, pb, w, h)
-                if dist < 0.025:
+                max_dist = 0.06 if obj["cls"] == 25 else 0.025
+                if dist < max_dist:
                     if has_sharpness and primary_lap90 >= 22.0 and "lap90" in obj:
                         # Reject severely blurred background handbags belonging to passersby
                         if obj_lap90 >= primary_lap90 * 0.35:
@@ -413,7 +416,7 @@ def _extract_norm_polygon(mask_u8: np.ndarray) -> List[List[float]]:
 
 def _infer_yolo_seg_crop(
     sess: Any,
-    in_name: str,
+    in_meta: Any,
     crop_rgb: np.ndarray,
     *,
     offset_x: int,
@@ -426,15 +429,20 @@ def _infer_yolo_seg_crop(
     iou_thr: float,
     mask_thr: float = 0.42,
 ) -> List[Dict[str, Any]]:
-    """Run YOLO11m-seg on a crop (or full image) and map boxes + pixel masks into full-image coords."""
+    """Run YOLO11-seg (800px FP16 or 640px) on a crop/full image and map boxes + masks to full coords."""
     ch, cw = crop_rgb.shape[:2]
-    inp, r, pad_x, pad_y = _letterbox_640(crop_rgb, 640)
-    x = np.ascontiguousarray((inp.astype(np.float32) / 255.0).transpose(2, 0, 1)[None])
+    in_name = in_meta.name
+    in_shape = getattr(in_meta, "shape", ())
+    imgsz = int(in_shape[2]) if len(in_shape) >= 3 and isinstance(in_shape[2], int) and in_shape[2] > 0 else 800
+    x_dtype = np.float16 if "float16" in str(getattr(in_meta, "type", "")) else np.float32
+
+    inp, r, pad_x, pad_y = _letterbox_640(crop_rgb, imgsz)
+    x = np.ascontiguousarray((inp.astype(np.float32) / 255.0).transpose(2, 0, 1)[None].astype(x_dtype))
 
     with pro_model_manager.lock_for("clutterseg_pro"):
         out0, out1 = sess.run(None, {in_name: x})
 
-    preds = out0[0].T  # [8400, 116]
+    preds = out0[0].astype(np.float32).T
     boxes_xywh = preds[:, :4]
     cls_scores = preds[:, 4:84]
     mask_coeffs = preds[:, 84:116]
@@ -458,16 +466,16 @@ def _infer_yolo_seg_crop(
     boxes_local = np.stack([x1, y1, x2, y2], axis=1)
 
     keep = _nms_boxes(boxes_local, confs, iou_thr=iou_thr)
-    protos = out1[0]  # [32, 160, 160]
+    protos = out1[0].astype(np.float32)  # [32, imgsz/4, imgsz/4]
     mh, mw = protos.shape[1:]
     protos_flat = protos.reshape(32, -1)
 
-    px1 = max(0, int(round(pad_x / 4.0)))
-    py1 = max(0, int(round(pad_y / 4.0)))
-    px2 = min(mw, int(round((640 - pad_x) / 4.0)))
-    py2 = min(mh, int(round((640 - pad_y) / 4.0)))
+    proto_stride = float(imgsz) / float(max(1, mw))
+    px1 = max(0, int(round(pad_x / proto_stride)))
+    py1 = max(0, int(round(pad_y / proto_stride)))
+    px2 = min(mw, int(round((imgsz - pad_x) / proto_stride)))
+    py2 = min(mh, int(round((imgsz - pad_y) / proto_stride)))
 
-    # Target sub-region inside out_mh x out_mw mask canvas
     dst_x1 = max(0, int(round(offset_x / float(full_w) * out_mw)))
     dst_y1 = max(0, int(round(offset_y / float(full_h) * out_mh)))
     dst_x2 = min(out_mw, int(round((offset_x + cw) / float(full_w) * out_mw)))
@@ -517,6 +525,81 @@ def _infer_yolo_seg_crop(
     return dets
 
 
+def _refine_masks_with_sam21(
+    rgb: np.ndarray,
+    dets: List[Dict[str, Any]],
+    out_mw: int,
+    out_mh: int,
+) -> bool:
+    """Refine YOLO11x-seg box detections into crisp pixel-accurate masks via official SAM 2.1 Small (1024px)."""
+    if not dets or not pro_model_manager.is_sam21_active():
+        return False
+
+    h, w = rgb.shape[:2]
+    serialize = pro_model_manager.serialize_heavy_erase_cuda()
+    sess_se = None
+    sess_sd = None
+    try:
+        # Phase 1: SAM 2.1 Small Image Encoder (1024x1024 ImageNet-normalized, runs ONCE per photo)
+        im1024 = cv2.resize(rgb, (1024, 1024), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        im1024 = np.ascontiguousarray(((im1024 - mean) / std).transpose(2, 0, 1)[None], dtype=np.float32)
+
+        sess_se = pro_model_manager.require_session("sam21_encoder")
+        with pro_model_manager.lock_for("sam21_encoder"):
+            hr0, hr1, emb = sess_se.run(None, {"image": im1024})
+
+        if serialize:
+            sess_se = None
+            pro_model_manager.unload_session("sam21_encoder")
+
+        # Phase 2: SAM 2.1 Small Prompt + Mask Decoder (one lightweight box prompt per detection)
+        sess_sd = pro_model_manager.require_session("sam21_decoder")
+        sx, sy = 1024.0 / float(w), 1024.0 / float(h)
+        lbl = np.array([[2, 3]], dtype=np.int64)
+        with pro_model_manager.lock_for("sam21_decoder"):
+            for d in dets:
+                b = d["box"]
+                pts = np.array([[[b[0] * sx, b[1] * sy], [b[2] * sx, b[3] * sy]]], dtype=np.float32)
+                masks_lo, ious = sess_sd.run(
+                    None,
+                    {
+                        "image_embed": emb,
+                        "high_res_feats_0": hr0,
+                        "high_res_feats_1": hr1,
+                        "point_coords": pts,
+                        "point_labels": lbl,
+                    },
+                )
+                bi = int(np.argmax(ious[0]))
+                best_iou = float(ious[0, bi])
+                m_out = cv2.resize(
+                    masks_lo[0, bi].astype(np.float32),
+                    (out_mw, out_mh),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+                m_u8 = (m_out > 0.0).astype(np.uint8) * 255
+                if np.count_nonzero(m_u8) >= 16:
+                    d["_mask_u8"] = m_u8
+                    d["area_ratio"] = float(np.count_nonzero(m_u8)) / float(out_mw * out_mh)
+                    d["samIou"] = round(best_iou, 3)
+
+        if serialize:
+            sess_sd = None
+            pro_model_manager.unload_session("sam21_decoder")
+        return True
+    except Exception as exc:
+        logger.warning("SAM 2.1 mask refinement failed, keeping YOLO11x-seg masks: %s", exc)
+        return False
+    finally:
+        sess_se = None
+        sess_sd = None
+        if serialize:
+            pro_model_manager.unload_session("sam21_encoder")
+            pro_model_manager.unload_session("sam21_decoder")
+
+
 def _merge_tiled_detections(
     base_dets: List[Dict[str, Any]],
     tile_dets: List[Dict[str, Any]],
@@ -543,7 +626,6 @@ def _merge_tiled_detections(
             iou = inter / (t_area + b_area - inter + 1e-6)
             ioa_t = inter / t_area
             if iou >= iou_thr or ioa_t >= 0.72:
-                # If tile mask is sharper/larger for the same passerby, enrich base mask via union
                 if td["conf"] >= bd["conf"] * 0.85 and bd.get("_mask_u8") is not None and td.get("_mask_u8") is not None:
                     bd["_mask_u8"] = np.maximum(bd["_mask_u8"], td["_mask_u8"])
                 dup = True
@@ -562,21 +644,27 @@ def run_clutterseg_detect(
     face_boxes_norm: Optional[List[List[float]]] = None,
     enable_bg_tiling: bool = True,
 ) -> Dict[str, Any]:
-    """Run Ceivi-ClutterSeg M (v3.2.0) with focus-plane gating, universal prop protection & bg tiling."""
+    """Run Official YOLO11x-seg (800px) + SAM 2.1 Small (1024px) with focus-plane gating & prop protection."""
+    serialize = pro_model_manager.serialize_heavy_erase_cuda()
+    if serialize:
+        pro_model_manager.prepare_cuda_headroom(
+            keep=("clutterseg_pro",),
+            min_free_vram_mb=1600,
+            force=True,
+        )
     sess = pro_model_manager.require_session("clutterseg_pro")
     h, w = rgb.shape[:2]
     scale_m = min(1.0, float(mask_max_edge) / max(h, w))
     out_mw = max(32, int(round(w * scale_m)))
     out_mh = max(32, int(round(h * scale_m)))
 
-    # Two-tier confidence: internally allow blurred background person recall down to 0.17
-    low_passerby_conf = min(conf_thr, 0.17)
-    resident_all = pro_model_manager.is_resident_all_cuda()
+    # Two-tier confidence: internally allow blurred background person recall down to 0.18
+    low_passerby_conf = min(conf_thr, 0.18)
     try:
-        in_name = sess.get_inputs()[0].name
+        in_meta = sess.get_inputs()[0]
         raw_dets = _infer_yolo_seg_crop(
             sess,
-            in_name,
+            in_meta,
             rgb,
             offset_x=0,
             offset_y=0,
@@ -589,7 +677,7 @@ def run_clutterseg_detect(
             mask_thr=0.40,
         )
 
-        # Optional targeted lower-half background tiling (left & right lower regions) to boost small/occluded crowd recall
+        # Optional targeted lower-half background tiling for small/occluded crowds
         if enable_bg_tiling and max(h, w) >= 560:
             ty0 = int(h * 0.35)
             th_crop = h - ty0
@@ -604,7 +692,7 @@ def run_clutterseg_detect(
                     crop = rgb[ty1:ty2, tx1:tx2]
                     td = _infer_yolo_seg_crop(
                         sess,
-                        in_name,
+                        in_meta,
                         crop,
                         offset_x=tx1,
                         offset_y=ty1,
@@ -616,7 +704,6 @@ def run_clutterseg_detect(
                         iou_thr=iou_thr,
                         mask_thr=0.40,
                     )
-                    # Only keep small/medium background people/clutter from tiles (ignore partial protagonist crops!)
                     for item in td:
                         if item["box_area_ratio"] <= 0.16:
                             extra_dets.append(item)
@@ -628,17 +715,22 @@ def run_clutterseg_detect(
         raise StrictModelUnavailableError("clutterseg_pro", f"ONNX inference failed: {exc}") from exc
     finally:
         sess = None
-        if not resident_all:
+        if serialize:
             pro_model_manager.unload_session("clutterseg_pro")
 
+    engine_name = "yolo11x_seg"
     if not raw_dets:
         return {
             "width": w,
             "height": h,
-            "engine": "ceivi_clutterseg_m",
+            "engine": engine_name,
             "candidates": [],
             "summary": {"total": 0, "removable": 0, "protected": 0, "passersby": 0, "clutter": 0},
         }
+
+    # Refine all kept detections with official Meta SAM 2.1 Hiera-Small (1024px) for pixel-exact silhouettes
+    if _refine_masks_with_sam21(rgb, raw_dets, out_mw, out_mh):
+        engine_name = "yolo11x_seg+sam21_small"
 
     # Measure focus sharpness at native resolution so blurred passersby separate cleanly from sharp subjects
     lap_map = _compute_laplacian_map(rgb)
@@ -647,7 +739,7 @@ def run_clutterseg_detect(
         d["lap90"] = round(lap90, 2)
         d["lapMean"] = round(lap_mean, 2)
 
-    # Filter out low-confidence non-person detections below `conf_thr`, while keeping blurred background passersby >= 0.17
+    # Filter out low-confidence non-person detections below `conf_thr`, while keeping blurred background passersby >= 0.18
     prelim_persons = [d for d in raw_dets if d["cls"] == 0 and d["conf"] >= conf_thr]
     max_person_lap = max((d["lap90"] for d in prelim_persons), default=0.0)
     filtered_dets: List[Dict[str, Any]] = []
@@ -655,7 +747,6 @@ def run_clutterseg_detect(
         if d["conf"] >= conf_thr:
             filtered_dets.append(d)
         elif d["cls"] == 0 and d["conf"] >= low_passerby_conf:
-            # Allow lower confidence ONLY for clearly out-of-focus background passersby (e.g. occluded crowds)
             if max_person_lap >= 22.0 and d["lap90"] < max_person_lap * 0.65 and d["box_area_ratio"] < 0.15:
                 filtered_dets.append(d)
 
@@ -663,7 +754,7 @@ def run_clutterseg_detect(
         return {
             "width": w,
             "height": h,
-            "engine": "ceivi_clutterseg_m",
+            "engine": engine_name,
             "candidates": [],
             "summary": {"total": 0, "removable": 0, "protected": 0, "passersby": 0, "clutter": 0},
         }
@@ -682,18 +773,16 @@ def run_clutterseg_detect(
             protected_union = np.maximum(protected_union, d["_mask_u8"])
     has_protected = np.count_nonzero(protected_union) > 0
     if has_protected:
-        # 2px safety dilation around sharp protected subjects keeps protagonist silhouette pristine
         prot_guard = cv2.dilate(protected_union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     else:
         prot_guard = protected_union
 
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     candidates: List[Dict[str, Any]] = []
-    for idx, d in enumerate(classified):
+    for d in classified:
         b = d["box"]
         inst_u8 = d["_mask_u8"].copy()
         if d["recommendedRemove"]:
-            # Clean internal pinholes in passerby/clutter mask & prevent overlapping protected protagonist!
             inst_u8 = cv2.morphologyEx(inst_u8, cv2.MORPH_CLOSE, close_k)
             cnts, _ = cv2.findContours(inst_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if cnts:
@@ -732,7 +821,7 @@ def run_clutterseg_detect(
     return {
         "width": w,
         "height": h,
-        "engine": "ceivi_clutterseg_m",
+        "engine": engine_name,
         "candidates": candidates,
         "summary": {
             "total": len(candidates),

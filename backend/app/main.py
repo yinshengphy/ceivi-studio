@@ -794,7 +794,7 @@ def erase_detect_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         det_hash = sha256_bytes(
-            f"clutterseg_m_v2:{conf_clamped:.2f}:".encode("ascii"),
+            f"clutterseg_oss_v33:{conf_clamped:.2f}:".encode("ascii"),
             img_bytes,
         )
         ns = f"{_cache_ns_prefix(request)}clutter_{det_hash}"
@@ -832,7 +832,7 @@ def erase_detect_endpoint(
 
 
 # ---------------------------------------------------------------------------
-# 4. POST /api/inpaint  (Ceivi-EraseDiff 6-Step Pure-ONNX INT8, source-res square crop)
+# 4. POST /api/inpaint  (Official ObjectClear Pure-ONNX INT8, source-res ROI crop)
 # ---------------------------------------------------------------------------
 @app.post("/api/inpaint")
 def inpaint_endpoint(
@@ -855,9 +855,9 @@ def inpaint_endpoint(
         if task_row is None:
             raise HTTPException(status_code=404, detail="任务不存在")
     eff_steps = (
-        max(2, min(8, int(steps)))
+        max(6, min(25, int(steps)))
         if steps is not None
-        else max(2, min(8, ceivi_env_int("ERASEDIFF_STEPS", 6)))
+        else max(6, min(25, ceivi_env_int("OBJECTCLEAR_STEPS", 15)))
     )
     with admission_controller.byte_reservation() as res:
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
@@ -885,7 +885,7 @@ def inpaint_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         combo_hash = sha256_bytes(
-            f"inpaint_v5_erasediff_int8_s{eff_steps}:".encode("ascii"),
+            f"inpaint_v6_objectclear_int8_s{eff_steps}:".encode("ascii"),
             img_bytes,
             b"::mask::",
             mask_bytes,
@@ -933,7 +933,7 @@ def inpaint_endpoint(
             payload = {
                 "photoHash": combo_hash,
                 "resultUrl": res_url,
-                "engine": "ceivi_erasediff_int8",
+                "engine": "objectclear_int8",
                 "steps": eff_steps,
                 "width": ww,
                 "height": wh,

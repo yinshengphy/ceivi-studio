@@ -126,54 +126,113 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
     "clutterseg_pro": {
         "env_flag": "PRO_CLUTTERSEG",
-        "license": "Self-Trained / Fine-Tuned Research (Ceivi-ClutterSeg M 640px FP16)",
+        "license": "AGPL-3.0 / Official Ultralytics (YOLO11x-seg 800px FP16 ONNX)",
         "engine": "onnxruntime",
-        "engine_name": "ceivi_clutterseg_m",
+        "engine_name": "yolo11x_seg",
         "fixed_shape": True,
         "preload": False,
+        "heavy_erase": True,
         "enable_cpu_mem_arena": False,
-        "estimated_vram_mb": 140,
-        "filename": "ceivi_clutterseg_m.fp16.onnx",
-        "default_filename": "ceivi_clutterseg_m.fp16.onnx",
-        "sha256": "f54c577028b57ff81cdb15e787614c17b625612c0a9e4572ba763b63023eecd4",
-        "input_size": 640,
-        "description": "Ceivi-ClutterSeg M (640px instance segmentation for automatic passerby & clutter detection with protagonist/prop protection, FP16, 42.9 MiB)",
+        "estimated_vram_mb": 420,
+        "arena_limit_mb": 1600,
+        "filename": "yolo11x_seg_800.fp16.onnx",
+        "default_filename": "yolo11x_seg_800.fp16.onnx",
+        "sha256": "e6ac60b68fb921a4301c93a9624456b85bc86d5b663be04b42b1f7c830efb90f",
+        "input_size": 800,
+        "description": "Official YOLO11x-seg (800px high-recall passerby & clutter detection with focus-plane & prop protection, FP16, 118.8 MiB)",
+    },
+    "sam21_encoder": {
+        "env_flag": "PRO_CLUTTERSEG",
+        "license": "Apache-2.0 (Meta SAM 2.1 Hiera-Small Image Encoder 1024px FP16 ONNX)",
+        "engine": "onnxruntime",
+        "engine_name": "sam21_small_encoder",
+        "fixed_shape": True,
+        "preload": False,
+        "heavy_erase": True,
+        "enable_cpu_mem_arena": False,
+        "estimated_vram_mb": 450,
+        "arena_limit_mb": 1800,
+        "filename": "sam21_small_encoder.fp16.onnx",
+        "default_filename": "sam21_small_encoder.fp16.onnx",
+        "sha256": "c3de2530ef0fe3e49954818406507751fae650bbbc37310d26198efa588eead1",
+        "input_size": 1024,
+        "description": "Official Meta SAM 2.1 Hiera-Small Image Encoder (1024px FP16, 66.0 MiB)",
+    },
+    "sam21_decoder": {
+        "env_flag": "PRO_CLUTTERSEG",
+        "license": "Apache-2.0 (Meta SAM 2.1 Hiera-Small Prompt + Mask Decoder ONNX)",
+        "engine": "onnxruntime",
+        "engine_name": "sam21_small_decoder",
+        "fixed_shape": False,
+        "preload": False,
+        "heavy_erase": True,
+        "enable_cpu_mem_arena": False,
+        "estimated_vram_mb": 180,
+        "arena_limit_mb": 1200,
+        "filename": "sam21_small_decoder.fp16.onnx",
+        "default_filename": "sam21_small_decoder.fp16.onnx",
+        "sha256": "81efc1386488d126910a2fa27413e43b5b0bd929d27938ae88da3d4f154a607a",
+        "input_size": 1024,
+        "description": "Official Meta SAM 2.1 Hiera-Small Box-Prompt Mask Decoder (15.8 MiB)",
+    },
+    "erasediff_cond": {
+        "env_flag": "PRO_ERASEDIFF",
+        "license": "Research / Apache-2.0 (Official ICCV 2025 ObjectClear CLIPImageEncoder + Postfuse + Baked Text Embeds FP16 ONNX)",
+        "engine": "onnxruntime",
+        "engine_name": "objectclear_cond_fp16",
+        "fixed_shape": True,
+        "preload": False,
+        "heavy_erase": True,
+        "cudnn_conv_use_max_workspace": False,
+        "enable_cpu_mem_arena": False,
+        "estimated_vram_mb": 720,
+        "arena_limit_mb": 1800,
+        "filename": "objectclear_cond.fp16.onnx",
+        "default_filename": "objectclear_cond.fp16.onnx",
+        "sha256": "a078073ab85ca9259d3187568d874f79d653ade6a0d25491dd97b0677e3cff57",
+        "input_size": 224,
+        "description": "Official ObjectClear Conditioning Encoder (CLIPImageEncoder + Postfuse + baked removal prompt, ZERO text encoders, FP16, 608.0 MiB)",
     },
     "erasediff_unet": {
         "env_flag": "PRO_ERASEDIFF",
-        "license": "Self-Trained Research (Ceivi-EraseDiff SD1.5-Inpaint + Rank-32 Object-Removal LoRA + 4-Step LCM, Per-Channel Weight-Only INT8)",
+        "license": "Research / Apache-2.0 (Official ICCV 2025 ObjectClear SDXL 9-ch UNet, Per-Channel Weight-Only INT8 ONNX)",
         "engine": "onnxruntime",
-        "engine_name": "ceivi_erasediff_int8",
-        "fixed_shape": True,
+        "engine_name": "objectclear_unet_int8",
+        "fixed_shape": False,
         "preload": False,
+        "heavy_erase": True,
         "disabled_optimizers": ("ConstantFolding",),
-        "cudnn_conv_use_max_workspace": False,
-        "enable_cpu_mem_arena": False,
-        "estimated_vram_mb": 950,
-        "arena_limit_mb": 2600,
-        "filename": "ceivi_erasediff_unet.int8.onnx",
-        "default_filename": "ceivi_erasediff_unet.int8.onnx",
-        "sha256": "4b20ff5e6d694b615b9f02f826ec97a771392ff87b94031f9c0696be3b24c0c8",
-        "input_size": 64,
-        "description": "Ceivi-EraseDiff 4-Step UNet (baked removal prompt, ZERO CLIP, opset-19 Weight-Only INT8, 822 MiB / ~940 MiB VRAM)",
-    },
-    "erasediff_vae": {
-        "env_flag": "PRO_ERASEDIFF",
-        "license": "Self-Trained / Distilled Research (Ceivi-EraseDiff Unified Enc+Dec FP16 VAE)",
-        "engine": "onnxruntime",
-        "engine_name": "ceivi_erasediff_vae_fp16",
-        "fixed_shape": True,
-        "preload": False,
         "cudnn_conv_use_max_workspace": False,
         "cudnn_conv_algo_search": "HEURISTIC",
         "enable_cpu_mem_arena": False,
-        "estimated_vram_mb": 230,
-        "arena_limit_mb": 2600,
-        "filename": "ceivi_erasediff_vae.fp16.onnx",
-        "default_filename": "ceivi_erasediff_vae.fp16.onnx",
-        "sha256": "efc38cb5bc670c80c0ed8955ebb179ca9c28967d2ed48b6dff5d90334f48e4bf",
+        "estimated_vram_mb": 3572,
+        "arena_limit_mb": 3800,
+        "filename": "objectclear_unet.int8.onnx",
+        "default_filename": "objectclear_unet.int8.onnx",
+        "sha256": "677a007b64a5beea436f43707d614cd59bc6be9ae1ea6232e9fe46c6df56a119",
+        "external_data_filename": "objectclear_unet.int8.onnx.data",
+        "external_data_sha256": "862804d1b6270c15b144388312fe7766b376784dc0c0535d1b2302e0f897c532",
+        "input_size": 64,
+        "description": "Official ObjectClear SDXL UNet (Per-Channel Weight-Only INT8, opset-19, dynamic H/W, 2.45 GiB / 3.49 GiB peak VRAM)",
+    },
+    "erasediff_vae": {
+        "env_flag": "PRO_ERASEDIFF",
+        "license": "Research / Apache-2.0 (Official ICCV 2025 ObjectClear Unified Enc+Dec FP16 VAE ONNX)",
+        "engine": "onnxruntime",
+        "engine_name": "objectclear_vae_fp16",
+        "fixed_shape": False,
+        "preload": False,
+        "heavy_erase": True,
+        "cudnn_conv_use_max_workspace": False,
+        "cudnn_conv_algo_search": "HEURISTIC",
+        "enable_cpu_mem_arena": False,
+        "estimated_vram_mb": 1460,
+        "arena_limit_mb": 2400,
+        "filename": "objectclear_vae.fp16.onnx",
+        "default_filename": "objectclear_vae.fp16.onnx",
+        "sha256": "17bfaf616e657ba824273b3136edd82adc08cb0c575a1a3e9e105c27a82548ee",
         "input_size": 512,
-        "description": "Ceivi-EraseDiff Unified Single-File FP16 VAE (Encoder+Decoder via ONNX If branch, 160 MiB / ~218 MiB VRAM)",
+        "description": "Official ObjectClear Unified Single-File FP16 VAE (Enc+Dec via ONNX If, dynamic H/W, 159.8 MiB)",
     },
     "clarity_sr_pro": {
         "env_flag": "PRO_CLARITY",
@@ -312,6 +371,13 @@ class ProModelManager:
     def verify_weight(self, name: str, path: Path) -> bool:
         if not path.exists() or path.stat().st_size <= 10_000:
             return False
+        spec = ALL_PRO_MODEL_SPECS.get(name) or {}
+        ext_name = spec.get("external_data_filename")
+        ext_path = (path.parent / str(ext_name)) if ext_name else None
+        if ext_path is not None and (not ext_path.exists() or ext_path.stat().st_size <= 10_000):
+            self._errors[name] = f"Missing external data file for Pro model {name}: {ext_name}"
+            logger.error(self._errors[name])
+            return False
         if not self.verify_sha256_enabled():
             return True
         expected = self.expected_sha256(name, path)
@@ -321,18 +387,38 @@ class ProModelManager:
             return False
         st = path.stat()
         sig = f"{path.resolve()}:{st.st_size}:{st.st_mtime_ns}:{expected}"
-        if self._verified_sha256.get(str(path.resolve())) == sig:
-            return True
-        actual = compute_file_sha256(path)
-        if actual != expected:
-            msg = (
-                f"SHA-256 mismatch for Pro model {name} ({path.name}): "
-                f"expected {expected[:16]}..., got {actual[:16]}..."
-            )
-            self._errors[name] = msg
-            logger.error(msg)
-            return False
-        self._verified_sha256[str(path.resolve())] = sig
+        if self._verified_sha256.get(str(path.resolve())) != sig:
+            actual = compute_file_sha256(path)
+            if actual != expected:
+                msg = (
+                    f"SHA-256 mismatch for Pro model {name} ({path.name}): "
+                    f"expected {expected[:16]}..., got {actual[:16]}..."
+                )
+                self._errors[name] = msg
+                logger.error(msg)
+                return False
+            self._verified_sha256[str(path.resolve())] = sig
+
+        if ext_path is not None:
+            expected_ext = str(spec.get("external_data_sha256") or "").strip().lower()
+            if not expected_ext:
+                self._errors[name] = f"Unpinned external data SHA-256 for Pro model {name}: {ext_name}"
+                logger.error(self._errors[name])
+                return False
+            est = ext_path.stat()
+            esig = f"{ext_path.resolve()}:{est.st_size}:{est.st_mtime_ns}:{expected_ext}"
+            if self._verified_sha256.get(str(ext_path.resolve())) != esig:
+                actual_ext = compute_file_sha256(ext_path)
+                if actual_ext != expected_ext:
+                    msg = (
+                        f"SHA-256 mismatch for Pro model {name} external data ({ext_path.name}): "
+                        f"expected {expected_ext[:16]}..., got {actual_ext[:16]}..."
+                    )
+                    self._errors[name] = msg
+                    logger.error(msg)
+                    return False
+                self._verified_sha256[str(ext_path.resolve())] = esig
+
         self._errors.pop(name, None)
         return True
 
@@ -497,14 +583,30 @@ class ProModelManager:
     def _resident_all_cuda(self) -> bool:
         return self.is_resident_all_cuda()
 
+    def serialize_heavy_erase_cuda(self) -> bool:
+        """True when ObjectClear/SAM2.1 must run in serialized phase-unload mode.
+
+        ObjectClear SDXL UNet INT8 peaks at ~3.49 GiB VRAM, so GPUs with < 10 GB VRAM (e.g.
+        RTX 2060 6GB) MUST always serialize Cond -> VAE Enc -> UNet -> VAE Dec and evict
+        resident portrait models first to stay safely under 4.0 GiB total VRAM.
+        """
+        if self.device_info.device != "cuda":
+            return True
+        if self.device_info.vram_total_mb > 0 and self.device_info.vram_total_mb < 10000:
+            return True
+        return not self.is_resident_all_cuda()
+
     def prepare_cuda_headroom(
         self,
         *,
         keep: Sequence[str] = (),
         min_free_vram_mb: int = 1600,
+        force: bool = False,
     ) -> List[str]:
-        """Evict heavy non-essential CUDA sessions when free VRAM is tight on shared-GPU pods."""
-        if self.device_info.device != "cuda" or self.is_resident_all_cuda():
+        """Evict heavy non-essential CUDA sessions when free VRAM is tight."""
+        if self.device_info.device != "cuda":
+            return []
+        if not force and self.is_resident_all_cuda():
             return []
         excluded = set(keep)
         evicted: List[str] = []
@@ -514,12 +616,15 @@ class ProModelManager:
             return []
         # Evict heaviest optional/retouch models first until free VRAM reaches target headroom
         priority = (
-            "clarity_face_pro",
-            "clarity_sr_pro",
-            "clutterseg_pro",
-            "retouchnet_pro",
             "erasediff_unet",
             "erasediff_vae",
+            "erasediff_cond",
+            "sam21_encoder",
+            "sam21_decoder",
+            "clutterseg_pro",
+            "clarity_face_pro",
+            "clarity_sr_pro",
+            "retouchnet_pro",
             "bodysculpt_pro",
             "facesculpt_pro",
             "parsematte_pro",
@@ -545,13 +650,16 @@ class ProModelManager:
         return evicted
 
     def warmup_active_models(self) -> List[str]:
-        """Preload & warm up core Pro-Max + active extended ONNX models safely within VRAM/RAM budgets."""
+        """Preload & warm up core Pro-Max + light extended ONNX models safely within VRAM/RAM budgets."""
         warmed: List[str] = []
         resident_all = self.is_resident_all_cuda()
+        serialize_erase = self.serialize_heavy_erase_cuda()
 
         candidate_names: List[str] = list(REQUIRED_PRO_MODELS)
         for name, spec in OPTIONAL_PRO_MODEL_SPECS.items():
             if spec.get("engine") != "onnxruntime":
+                continue
+            if spec.get("heavy_erase", False) and serialize_erase:
                 continue
             if spec.get("preload", False) or resident_all:
                 candidate_names.append(name)
@@ -586,12 +694,20 @@ class ProModelManager:
         return self.is_active("clarity_sr_pro") or self.is_active("clarity_face_pro")
 
     def is_erasediff_active(self) -> bool:
-        """True when both EraseDiff INT8 UNet and Unified FP16 VAE are verified & active."""
-        return self.is_active("erasediff_unet") and self.is_active("erasediff_vae")
+        """True when Official ObjectClear Cond FP16, Unified VAE FP16, and INT8 UNet are verified & active."""
+        return (
+            self.is_active("erasediff_cond")
+            and self.is_active("erasediff_unet")
+            and self.is_active("erasediff_vae")
+        )
 
     def is_clutterseg_active(self) -> bool:
-        """True when Ceivi-ClutterSeg M is verified & active."""
+        """True when Official YOLO11x-seg (800px) is verified & active."""
         return self.is_active("clutterseg_pro")
+
+    def is_sam21_active(self) -> bool:
+        """True when Official Meta SAM 2.1 Small encoder + decoder are verified & active."""
+        return self.is_active("sam21_encoder") and self.is_active("sam21_decoder")
 
     def is_sculptflow_active(self) -> bool:
         """True when FaceSculpt-Pro or BodySculpt-Pro is verified & active."""
@@ -653,6 +769,11 @@ class ProModelManager:
             sculpt_parts.append(OPTIONAL_PRO_MODEL_SPECS["bodysculpt_pro"]["engine_name"])
         sculpt_eng = "+".join(sculpt_parts) if sculpt_parts else "disabled"
 
+        if self.is_clutterseg_active():
+            clutter_eng = "yolo11x_seg+sam21_small" if self.is_sam21_active() else "yolo11x_seg"
+        else:
+            clutter_eng = "disabled"
+
         return {
             "clarity": clarity_eng,
             "color": PRO_MODEL_SPECS["colornet_pro"]["engine_name"],
@@ -660,13 +781,9 @@ class ProModelManager:
             "matting": "modnet",
             "retouch": PRO_MODEL_SPECS["retouchnet_pro"]["engine_name"],
             "sculpt": sculpt_eng,
-            "clutter": (
-                OPTIONAL_PRO_MODEL_SPECS["clutterseg_pro"]["engine_name"]
-                if self.is_clutterseg_active()
-                else "disabled"
-            ),
+            "clutter": clutter_eng,
             "inpaint": (
-                "ceivi_erasediff_int8+vae_fp16"
+                "objectclear_int8+vae_fp16+cond_fp16"
                 if self.is_erasediff_active()
                 else "disabled"
             ),
@@ -709,18 +826,24 @@ class ProModelManager:
         return report
 
     def extended_status_report(self) -> Dict[str, Dict[str, Any]]:
-        """Status telemetry for extended self-trained & clarity Pro models (SculptFlow, ClutterSeg, EraseDiff, Clarity)."""
+        """Status telemetry for extended Pro & official OSS erase models (SculptFlow, YOLO11x+SAM2.1, ObjectClear, Clarity)."""
         report: Dict[str, Dict[str, Any]] = {}
         for name, spec in OPTIONAL_PRO_MODEL_SPECS.items():
             key = self._session_key(name)
             path = self.resolve_weight_path(name)
             present = path is not None
             ready = self.is_active(name)
+            total_bytes = path.stat().st_size if path is not None else 0
+            ext_name = spec.get("external_data_filename")
+            if path is not None and ext_name:
+                ext_path = path.parent / str(ext_name)
+                if ext_path.exists():
+                    total_bytes += ext_path.stat().st_size
             report[name] = {
                 "active": ready,
                 "weightPresent": present,
                 "weightFile": spec["filename"],
-                "weightSizeMb": round(path.stat().st_size / (1024 * 1024), 2) if path is not None else 0.0,
+                "weightSizeMb": round(total_bytes / (1024 * 1024), 2),
                 "sha256Pinned": bool(spec.get("sha256")),
                 "loaded": key in self._sessions,
                 "provider": self._providers.get(key, "unloaded"),

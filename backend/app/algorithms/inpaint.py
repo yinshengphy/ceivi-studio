@@ -1,14 +1,21 @@
-"""Strict Pure-ONNX Generative Object Removal / Inpainting — Ceivi-EraseDiff (v3.1.0).
+"""Strict Pure-ONNX Generative Object Removal / Inpainting — Official ObjectClear (v3.3.0).
 
-Replaces legacy MI-GAN & LaMa with self-trained `Ceivi-EraseDiff`:
-  - `ceivi_erasediff_unet.int8.onnx` (822 MiB, Per-Channel Weight-Only INT8, baked removal prompt, ZERO CLIP)
-  - `ceivi_erasediff_vae.fp16.onnx`  (160 MiB, Unified single-file Enc+Dec FP16 VAE via ONNX `If`)
-  - Pure NumPy 4-step LCM Scheduler (ZERO PyTorch / diffusers runtime dependencies!)
+Replaces legacy SD1.5-LCM / MI-GAN / LaMa with official ICCV 2025 `ObjectClear` (SDXL-based,
+ZERO LCM, ZERO PyTorch/diffusers runtime dependency) exported losslessly to pure ONNX:
+  - `objectclear_cond.fp16.onnx` (608 MiB, CLIPImageEncoder + PostfuseModule + baked removal prompt, ZERO text encoders)
+  - `objectclear_vae.fp16.onnx`  (160 MiB, Unified single-file Enc+Dec FP16 VAE via ONNX `If`, dynamic H/W)
+  - `objectclear_unet.int8.onnx` + `.data` (2.45 GiB, Per-Channel Weight-Only INT8, opset-19, dynamic H/W)
+  - `PureNumpyEulerScheduler` (bit-exact `EulerDiscreteScheduler`, CFG=2.5, `i==0` latent blending)
 
-P0 Production Guarantees (empirically verified on 20MP Canon portraits):
+RTX 2060 6GB (`6144 MiB`) VRAM Budget Guarantee:
+  - Strictly serialized per-phase loading (`cond` -> unload -> `vae_enc` -> unload -> `unet_int8`
+    [peak +3.49 GiB] -> unload -> `vae_dec` -> unload) with local refcount drop before every
+    `unload_session()` and `prepare_cuda_headroom(min_free_vram_mb=3800, force=True)` on `< 10 GB` GPUs.
+
+P0 Production Guarantees (20MP Canon portraits):
   1. Per-cluster connected-component splitting (`cluster_mask_components`) so spatially separate
      passersby/clutter never collapse into a giant low-res merged bounding box.
-  2. Aspect-preserving square reflect-padded crop at source resolution around each cluster.
+  2. Aspect-preserving square/proportional ROI crop at native source resolution around each cluster.
   3. Single-pass lossless effective-alpha compositing (`alpha < 1/255 -> 0.0`), guaranteeing
      strictly 0 changed pixels outside the effective alpha support.
 """
@@ -28,14 +35,17 @@ from core.pro_models import pro_model_manager
 
 logger = logging.getLogger("ceivi.inpaint")
 
+DEFAULT_OBJECTCLEAR_STEPS = 15
+DEFAULT_OBJECTCLEAR_GUIDANCE = 2.5
 
-class PureNumpyLCMScheduler:
-    """Bit-exact pure-NumPy implementation of HuggingFace `LCMScheduler` for 4-step/6-step inference.
 
-    Matches `ceivi_erasediff_scheduler.json`:
+class PureNumpyEulerScheduler:
+    """Bit-exact pure-NumPy implementation of ObjectClear's `EulerDiscreteScheduler`.
+
+    Matches `jixin0101/ObjectClear` scheduler config:
       - num_train_timesteps = 1000
       - beta_start = 0.00085, beta_end = 0.012, beta_schedule = "scaled_linear"
-      - original_inference_steps = 50, timestep_scaling = 10.0, sigma_data = 0.5
+      - steps_offset = 1, timestep_spacing = "leading", prediction_type = "epsilon"
     """
 
     def __init__(
@@ -43,16 +53,10 @@ class PureNumpyLCMScheduler:
         num_train_timesteps: int = 1000,
         beta_start: float = 0.00085,
         beta_end: float = 0.012,
-        original_inference_steps: int = 50,
-        timestep_scaling: float = 10.0,
-        sigma_data: float = 0.5,
+        steps_offset: int = 1,
     ) -> None:
         self.num_train_timesteps = int(num_train_timesteps)
-        self.original_inference_steps = int(original_inference_steps)
-        self.timestep_scaling = float(timestep_scaling)
-        self.sigma_data = float(sigma_data)
-        self.init_noise_sigma = 1.0
-
+        self.steps_offset = int(steps_offset)
         betas = np.linspace(
             math.sqrt(beta_start),
             math.sqrt(beta_end),
@@ -61,55 +65,39 @@ class PureNumpyLCMScheduler:
         ) ** 2
         alphas = 1.0 - betas
         self.alphas_cumprod = np.cumprod(alphas, axis=0)
-        self.final_alpha_cumprod = 1.0
-        self.timesteps: np.ndarray = np.array([], dtype=np.int64)
+        self.sigmas_all = np.sqrt((1.0 - self.alphas_cumprod) / self.alphas_cumprod)
+        self.init_noise_sigma = float(np.max(self.sigmas_all))
+        self.timesteps: np.ndarray = np.array([], dtype=np.float32)
+        self.sigmas: np.ndarray = np.array([], dtype=np.float64)
 
-    def set_timesteps(self, num_inference_steps: int = 4) -> np.ndarray:
-        steps = max(1, min(int(num_inference_steps), self.original_inference_steps))
-        c = self.num_train_timesteps // self.original_inference_steps
-        lcm_origin = (np.arange(1, self.original_inference_steps + 1, dtype=np.int64) * c) - 1
-        lcm_origin = lcm_origin[::-1]
-        skipping_step = max(1, len(lcm_origin) // steps)
-        idx = np.arange(0, len(lcm_origin), skipping_step, dtype=np.int64)[:steps]
-        self.timesteps = lcm_origin[idx].copy()
+    def set_timesteps(self, num_inference_steps: int = DEFAULT_OBJECTCLEAR_STEPS) -> np.ndarray:
+        steps = max(2, min(int(num_inference_steps), 50))
+        step_ratio = self.num_train_timesteps // steps
+        ts = (np.arange(0, steps) * step_ratio).round()[::-1].copy().astype(np.float64)
+        ts += self.steps_offset
+        sigmas = np.interp(ts, np.arange(0, len(self.sigmas_all)), self.sigmas_all)
+        self.sigmas = np.concatenate([sigmas, [0.0]])
+        self.timesteps = ts.astype(np.float32)
+        self.init_noise_sigma = float(self.sigmas[0])
         return self.timesteps
 
-    def _get_scalings_for_boundary_condition(self, timestep: int) -> Tuple[float, float]:
-        scaled_t = float(timestep) * self.timestep_scaling
-        s2 = self.sigma_data * self.sigma_data
-        t2 = scaled_t * scaled_t
-        c_skip = s2 / (t2 + s2)
-        c_out = scaled_t / math.sqrt(t2 + s2)
-        return c_skip, c_out
+    def scale_model_input(self, sample: np.ndarray, step_idx: int) -> np.ndarray:
+        sigma = float(self.sigmas[step_idx])
+        return (sample / math.sqrt(sigma * sigma + 1.0)).astype(np.float32)
 
-    def step(
-        self,
-        model_output: np.ndarray,
-        step_index: int,
-        sample: np.ndarray,
-        rng: np.random.Generator,
-    ) -> np.ndarray:
-        t = int(self.timesteps[step_index])
-        is_final = step_index >= (len(self.timesteps) - 1)
-        prev_t = -1 if is_final else int(self.timesteps[step_index + 1])
+    def add_noise(self, orig_latents: np.ndarray, noise: np.ndarray, step_idx: int) -> np.ndarray:
+        sigma = float(self.sigmas[step_idx])
+        return (orig_latents + noise * sigma).astype(np.float32)
 
-        alpha_prod_t = float(self.alphas_cumprod[t])
-        alpha_prod_t_prev = float(self.alphas_cumprod[prev_t]) if prev_t >= 0 else self.final_alpha_cumprod
-        beta_prod_t = 1.0 - alpha_prod_t
-        beta_prod_t_prev = 1.0 - alpha_prod_t_prev
-
-        c_skip, c_out = self._get_scalings_for_boundary_condition(t)
-
+    def step(self, model_output: np.ndarray, step_idx: int, sample: np.ndarray) -> np.ndarray:
+        sigma = float(self.sigmas[step_idx])
+        sigma_next = float(self.sigmas[step_idx + 1])
         sample_f = sample.astype(np.float64, copy=False)
         eps_f = model_output.astype(np.float64, copy=False)
-        pred_x0 = (sample_f - math.sqrt(beta_prod_t) * eps_f) / math.sqrt(max(alpha_prod_t, 1e-12))
-        denoised = c_out * pred_x0 + c_skip * sample_f
-
-        if not is_final:
-            noise = rng.standard_normal(size=sample.shape, dtype=np.float32).astype(np.float64)
-            prev_sample = math.sqrt(alpha_prod_t_prev) * denoised + math.sqrt(beta_prod_t_prev) * noise
-        else:
-            prev_sample = denoised
+        pred_original = sample_f - sigma * eps_f
+        derivative = (sample_f - pred_original) / max(sigma, 1e-12)
+        dt = sigma_next - sigma
+        prev_sample = sample_f + derivative * dt
         return prev_sample.astype(np.float32)
 
 
@@ -224,7 +212,6 @@ def build_effective_alpha(roi_hole_u8: np.ndarray, feather_r: int) -> np.ndarray
         alpha = np.clip(cv2.GaussianBlur(hole_f, (k, k), 0), 0.0, 1.0)
     else:
         alpha = hole_f
-    # Ensure interior of painted mask stays 1.0 while outer edge feathers smoothly to strict 0.0
     alpha = np.where(alpha >= (1.0 / 255.0), alpha, 0.0).astype(np.float32)
     return alpha
 
@@ -246,90 +233,170 @@ def _estimate_cluster_is_bokeh(rgb: np.ndarray, comp_mask: np.ndarray) -> bool:
     return cluster_sharp < img_sharp * 0.55
 
 
+def _prepare_objectclear_canvas(
+    roi_rgb: np.ndarray,
+    roi_hole_u8: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, int, int, int, int, int, int]:
+    """Prepare aspect-preserving ROI canvas capped at 512x768 (proven <= 3.49 GiB VRAM on RTX 2060)."""
+    rh, rw = roi_rgb.shape[:2]
+    pt = pb = pl = pr = 0
+    # Minimally reflect-pad only if aspect ratio exceeds 1.5:1 (guarantees zero squash & <= 512x768)
+    if rw > int(round(rh * 1.5)):
+        target_h = int(math.ceil(rw / 1.5))
+        pt = (target_h - rh) // 2
+        pb = target_h - rh - pt
+    elif rh > int(round(rw * 1.5)):
+        target_w = int(math.ceil(rh / 1.5))
+        pl = (target_w - rw) // 2
+        pr = target_w - rw - pl
+
+    if pt or pb or pl or pr:
+        pad_rgb = cv2.copyMakeBorder(roi_rgb, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
+        pad_m = cv2.copyMakeBorder(roi_hole_u8, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
+    else:
+        pad_rgb = roi_rgb
+        pad_m = roi_hole_u8
+
+    ph, pw = pad_rgb.shape[:2]
+    if ph <= pw:
+        nh = 512
+        nw = max(512, min(768, int(round(pw * (512.0 / ph) / 64.0)) * 64))
+    else:
+        nw = 512
+        nh = max(512, min(768, int(round(ph * (512.0 / pw) / 64.0)) * 64))
+
+    return pad_rgb, pad_m, nh, nw, pt, pl, ph, pw
+
+
 def _run_erasediff_roi(
     roi_rgb: np.ndarray,
     roi_hole_u8: np.ndarray,
     *,
-    steps: int = 6,
+    steps: int = DEFAULT_OBJECTCLEAR_STEPS,
+    guidance_scale: float = DEFAULT_OBJECTCLEAR_GUIDANCE,
     seed: int = 42,
 ) -> np.ndarray:
-    """Run pure-ORT Ceivi-EraseDiff (Weight-Only INT8 UNet + Unified FP16 VAE) on a single ROI."""
+    """Run pure-ORT Official ObjectClear (Cond FP16 + VAE FP16 + UNet INT8-WO) on a single ROI."""
     rh, rw = roi_rgb.shape[:2]
-    side = max(rh, rw)
-    pt = (side - rh) // 2
-    pl = (side - rw) // 2
-    pb = side - rh - pt
-    pr = side - rw - pl
+    pad_rgb, pad_m, nh, nw, pt, pl, ph, pw = _prepare_objectclear_canvas(roi_rgb, roi_hole_u8)
+    lh, lw = nh // 8, nw // 8
 
-    if pt or pb or pl or pr:
-        sq_rgb = cv2.copyMakeBorder(roi_rgb, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
-        # CRITICAL FIX: reflect mask identically to RGB so edge-touching passersby stay masked in padding!
-        sq_m = cv2.copyMakeBorder(roi_hole_u8, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
-    else:
-        sq_rgb = roi_rgb
-        sq_m = roi_hole_u8
+    im_rs = cv2.resize(pad_rgb, (nw, nh), interpolation=cv2.INTER_CUBIC)
+    mk_rs = (cv2.resize(pad_m, (nw, nh), interpolation=cv2.INTER_AREA) > 32).astype(np.float32)
 
-    im_m11 = (
-        cv2.resize(sq_rgb, (512, 512), interpolation=cv2.INTER_AREA).astype(np.float32) / 127.5 - 1.0
-    ).transpose(2, 0, 1)[None]
-    # Area-aware conservative downsampling prevents dark border leaks between m_512 and latent m_64
-    m_512_2d = (cv2.resize(sq_m, (512, 512), interpolation=cv2.INTER_AREA) > 32).astype(np.float32)
-    m_512 = m_512_2d[None, None]
-    masked_m11 = np.ascontiguousarray(im_m11 * (1.0 - m_512), dtype=np.float32)
-    m_64 = (cv2.resize(m_512_2d, (64, 64), interpolation=cv2.INTER_AREA) > 0.05).astype(np.float32)[
+    # CRITICAL ObjectClear semantics: VAE encodes UNMASKED full init_image;
+    # Cond encodes obj_only = init_image * (mask > 0.5) resized to 224x224!
+    init_m11 = np.ascontiguousarray(
+        (im_rs.astype(np.float32) / 127.5 - 1.0).transpose(2, 0, 1)[None],
+        dtype=np.float32,
+    )
+    obj_only = init_m11 * (mk_rs[None, None] > 0.5)
+    obj_224 = np.ascontiguousarray(
+        np.stack(
+            [cv2.resize(obj_only[0, c], (224, 224), interpolation=cv2.INTER_AREA) for c in range(3)],
+            axis=0,
+        )[None].astype(np.float32)
+    )
+    mask_lat = (cv2.resize(mk_rs, (lw, lh), interpolation=cv2.INTER_AREA) > 0.05).astype(np.float32)[
         None, None
     ]
 
-    zero_lat = np.zeros((1, 4, 64, 64), dtype=np.float32)
-    zero_im = np.zeros((1, 3, 512, 512), dtype=np.float32)
+    zero_lat = np.zeros((1, 4, lh, lw), dtype=np.float32)
+    zero_im = np.zeros((1, 3, nh, nw), dtype=np.float32)
 
-    resident_all = pro_model_manager.is_resident_all_cuda()
+    serialize = pro_model_manager.serialize_heavy_erase_cuda()
+    sess_cond = None
     sess_vae = None
     sess_unet = None
     try:
+        # Phase 1a: ObjectClear Cond (CLIPImageEncoder + PostfuseModule + baked removal prompt)
+        sess_cond = pro_model_manager.require_session("erasediff_cond")
+        with pro_model_manager.lock_for("erasediff_cond"):
+            pos_ehs, neg_ehs, pos_pool, neg_pool = sess_cond.run(None, {"obj_only_224": obj_224})
+
+        if serialize:
+            # Drop local Python ref BEFORE unload_session() so ORT frees VRAM/RAM immediately!
+            sess_cond = None
+            pro_model_manager.unload_session("erasediff_cond")
+
+        # Phase 1b: Unified VAE Encode (unmasked init_image)
         sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
-            masked_lat = sess_vae.run(
+            image_latents = sess_vae.run(
                 None,
                 {
                     "is_encode": np.array(True, dtype=np.bool_),
-                    "image": masked_m11,
+                    "image": init_m11,
                     "latent": zero_lat,
                 },
             )[0].astype(np.float32)
 
-        if not resident_all:
-            # Drop the local Python reference BEFORE unload_session() so C++ ORT releases VRAM/RAM immediately.
+        if serialize:
             sess_vae = None
             pro_model_manager.unload_session("erasediff_vae")
-            pro_model_manager.prepare_cuda_headroom(keep=("erasediff_unet",), min_free_vram_mb=2400)
+            pro_model_manager.prepare_cuda_headroom(
+                keep=("erasediff_unet",),
+                min_free_vram_mb=3800,
+                force=True,
+            )
 
-        sched = PureNumpyLCMScheduler()
+        # Phase 2: ObjectClear SDXL UNet Per-Channel Weight-Only INT8 (batch=1 sequential CFG=2.5)
+        sched = PureNumpyEulerScheduler()
         timesteps = sched.set_timesteps(steps)
         rng = np.random.default_rng(int(seed))
-        lat = (
-            rng.standard_normal(size=(1, 4, 64, 64), dtype=np.float32) * sched.init_noise_sigma
-        ).astype(np.float32)
+        noise = rng.standard_normal(size=(1, 4, lh, lw), dtype=np.float32)
+        latents = (noise * sched.init_noise_sigma).astype(np.float32)
+
+        pos_tid = np.array([[float(nh), float(nw), 0.0, 0.0, float(nh), float(nw)]], dtype=np.float32)
+        neg_tid = pos_tid.copy()
+        cfg = float(guidance_scale)
 
         sess_unet = pro_model_manager.require_session("erasediff_unet")
         with pro_model_manager.lock_for("erasediff_unet"):
             for idx, t in enumerate(timesteps):
-                lat_in = np.concatenate([lat, m_64, masked_lat], axis=1).astype(np.float32, copy=False)
-                eps = sess_unet.run(
+                t_arr = np.array([float(t)], dtype=np.float32)
+                lat_scaled = sched.scale_model_input(latents, idx)
+                lat_in = np.concatenate([lat_scaled, mask_lat, image_latents], axis=1).astype(
+                    np.float32, copy=False
+                )
+                eps_uncond = sess_unet.run(
                     None,
                     {
                         "sample": lat_in,
-                        "timestep": np.array([int(t)], dtype=np.int64),
+                        "timestep": t_arr,
+                        "encoder_hidden_states": neg_ehs,
+                        "text_embeds": neg_pool,
+                        "time_ids": neg_tid,
                     },
                 )[0]
-                lat = sched.step(eps, idx, lat, rng)
+                eps_text = sess_unet.run(
+                    None,
+                    {
+                        "sample": lat_in,
+                        "timestep": t_arr,
+                        "encoder_hidden_states": pos_ehs,
+                        "text_embeds": pos_pool,
+                        "time_ids": pos_tid,
+                    },
+                )[0]
+                eps = eps_uncond + cfg * (eps_text - eps_uncond)
+                latents = sched.step(eps, idx, latents)
 
-        if not resident_all:
-            # Drop local UNet reference BEFORE unload_session() so ~2 GiB VRAM is actually freed before headroom check!
+                # Official ObjectClear i==0 latent preservation blending
+                if idx == 0 and len(timesteps) > 1:
+                    init_proper = sched.add_noise(image_latents, noise, idx + 1)
+                    latents = (1.0 - mask_lat) * init_proper + mask_lat * latents
+
+        if serialize:
             sess_unet = None
             pro_model_manager.unload_session("erasediff_unet")
-            pro_model_manager.prepare_cuda_headroom(keep=("erasediff_vae",), min_free_vram_mb=2400)
+            pro_model_manager.prepare_cuda_headroom(
+                keep=("erasediff_vae",),
+                min_free_vram_mb=2200,
+                force=True,
+            )
 
+        # Phase 3: Unified VAE Decode
         sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
             dec = sess_vae.run(
@@ -337,17 +404,17 @@ def _run_erasediff_roi(
                 {
                     "is_encode": np.array(False, dtype=np.bool_),
                     "image": zero_im,
-                    "latent": lat.astype(np.float32, copy=False),
+                    "latent": np.ascontiguousarray(latents, dtype=np.float32),
                 },
             )[0]
 
-        if not resident_all:
+        if serialize:
             sess_vae = None
             pro_model_manager.unload_session("erasediff_vae")
 
-        pred_512 = np.clip((dec[0].transpose(1, 2, 0) + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
-        pred_sq = cv2.resize(pred_512, (side, side), interpolation=cv2.INTER_CUBIC)
-        return pred_sq[pt : pt + rh, pl : pl + rw]
+        pred_rs = np.clip((dec[0].transpose(1, 2, 0) + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
+        pred_pad = cv2.resize(pred_rs, (pw, ph), interpolation=cv2.INTER_CUBIC)
+        return pred_pad[pt : pt + rh, pl : pl + rw]
     except StrictModelUnavailableError:
         raise
     except Exception as exc:
@@ -356,11 +423,21 @@ def _run_erasediff_roi(
         free_mb = cuda_free_memory_mib()
         raise StrictModelUnavailableError(
             "erasediff",
-            f"ONNX inference failed (free_vram_mb={free_mb}, resident_all={resident_all}): {exc}",
+            f"ObjectClear ONNX inference failed (free_vram_mb={free_mb}, serialize={serialize}): {exc}",
         ) from exc
     finally:
+        sess_cond = None
         sess_vae = None
         sess_unet = None
+
+
+def resolve_objectclear_steps(steps: Optional[int] = None) -> int:
+    if steps is not None:
+        return max(6, min(25, int(steps)))
+    raw = ceivi_env_int("OBJECTCLEAR_STEPS", 0)
+    if raw <= 0:
+        raw = ceivi_env_int("ERASEDIFF_STEPS", DEFAULT_OBJECTCLEAR_STEPS)
+    return max(6, min(25, int(raw)))
 
 
 def run_seamless_inpaint(
@@ -370,11 +447,11 @@ def run_seamless_inpaint(
     steps: Optional[int] = None,
     seed: int = 42,
 ) -> np.ndarray:
-    """Remove painted/selected regions using pure-ORT Ceivi-EraseDiff with per-cluster square cropping.
+    """Remove painted/selected regions using pure-ORT Official ObjectClear with per-cluster ROI cropping.
 
     Guarantees:
-      - Zero legacy MI-GAN / LaMa / OpenCV fallback.
-      - Spatially separated objects are cropped & removed independently in true square ROIs.
+      - Zero legacy SD1.5-LCM / MI-GAN / LaMa / OpenCV fallback.
+      - Spatially separated objects are cropped & removed independently at native resolution.
       - Crowd internal gaps and blurry bokeh halos are cleanly closed before diffusion.
       - Strictly 0 changed pixels outside the single-pass effective alpha support.
     """
@@ -383,17 +460,18 @@ def run_seamless_inpaint(
     if np.count_nonzero(mask_bin) == 0:
         return rgb.copy()
 
-    eff_steps = int(steps) if steps is not None else max(2, min(8, ceivi_env_int("ERASEDIFF_STEPS", 6)))
+    eff_steps = resolve_objectclear_steps(steps)
     clusters = cluster_mask_components(mask_bin, merge_gap_ratio=0.20, min_area=12)
     if not clusters:
         return rgb.copy()
 
     out = rgb.copy()
-    resident_all = pro_model_manager.is_resident_all_cuda()
-    if not resident_all:
+    serialize = pro_model_manager.serialize_heavy_erase_cuda()
+    if serialize:
         pro_model_manager.prepare_cuda_headroom(
-            keep=("erasediff_unet", "erasediff_vae"),
-            min_free_vram_mb=2600,
+            keep=("erasediff_cond",),
+            min_free_vram_mb=2400,
+            force=True,
         )
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
@@ -439,7 +517,8 @@ def run_seamless_inpaint(
             roi_out = np.where(alpha > 0.0, blended, roi_rgb)
             out[ry1:ry2, rx1:rx2] = roi_out
     finally:
-        if not resident_all:
+        if serialize:
+            pro_model_manager.unload_session("erasediff_cond")
             pro_model_manager.unload_session("erasediff_unet")
             pro_model_manager.unload_session("erasediff_vae")
 

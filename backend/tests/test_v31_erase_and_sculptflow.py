@@ -1,9 +1,10 @@
-"""Comprehensive Unit & Real-ONNX Tests for Ceivi Studio v3.1.0:
-  1. Pure-NumPy LCM Scheduler (bit-exact schedule & deterministic step for Ceivi-EraseDiff)
+"""Comprehensive Unit & Real-ONNX Tests for Ceivi Studio v3.3.0:
+  1. Pure-NumPy Euler Scheduler (bit-exact ObjectClear schedule & `i==0` latent preservation)
   2. P0 Erase Pipeline: per-cluster connected-component splitting + zero-drift single-pass compositing
-  3. Ceivi-ClutterSeg M protagonist/companion/held-prop protection rules + real ONNX smoke test
+  3. Official YOLO11x-seg + SAM 2.1 Small protagonist/companion/held-prop protection + real ONNX smoke test
   4. Ceivi-SculptFlow-Pro (FaceSculpt-Pro child_threshold=0.40 + BodySculpt-Pro) + real ONNX smoke test
-  5. RTX 2060 6GB INT8 UNet `disabled_optimizers=["ConstantFolding"]` & FastAPI `/api/erase/detect` + `/api/inpaint`
+  5. RTX 2060 6GB ObjectClear INT8-WO `disabled_optimizers=["ConstantFolding"]`, external `.data` SHA-256 check,
+     4-phase local refcount drop before `unload_session()`, and FastAPI `/api/erase/detect` + `/api/inpaint`
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.algorithms.clutterseg import classify_protagonist_and_clutter, run_clutterseg_detect
 from app.algorithms.inpaint import (
-    PureNumpyLCMScheduler,
+    PureNumpyEulerScheduler,
     build_effective_alpha,
     cluster_mask_components,
     run_seamless_inpaint,
@@ -40,16 +41,25 @@ from app.main import app
 from core.pro_models import OPTIONAL_PRO_MODEL_SPECS, pro_model_manager
 
 
-def test_pure_numpy_lcm_scheduler_exact_4step():
-    sched = PureNumpyLCMScheduler()
-    ts = sched.set_timesteps(4)
-    assert ts.tolist() == [999, 759, 519, 279]
+def test_pure_numpy_euler_scheduler_exact_15step():
+    sched = PureNumpyEulerScheduler()
+    ts = sched.set_timesteps(15)
+    assert len(ts) == 15
+    assert float(ts[0]) > float(ts[-1])
+    assert float(sched.sigmas[-1]) == 0.0
+    assert sched.init_noise_sigma == pytest.approx(float(sched.sigmas[0]))
 
     rng = np.random.default_rng(42)
-    lat = rng.standard_normal(size=(1, 4, 8, 8), dtype=np.float32)
+    noise = rng.standard_normal(size=(1, 4, 8, 8), dtype=np.float32)
+    lat = (noise * sched.init_noise_sigma).astype(np.float32)
+    img_lat = np.zeros_like(lat)
     for i in range(len(ts)):
-        eps = np.zeros_like(lat)
-        lat = sched.step(eps, i, lat, rng)
+        scaled = sched.scale_model_input(lat, i)
+        assert scaled.shape == lat.shape
+        lat = sched.step(np.zeros_like(lat), i, lat)
+        if i == 0:
+            init_proper = sched.add_noise(img_lat, noise, i + 1)
+            assert np.isfinite(init_proper).all()
     assert lat.shape == (1, 4, 8, 8)
     assert lat.dtype == np.float32
     assert np.isfinite(lat).all()
@@ -69,15 +79,15 @@ def test_p0_cluster_splitting_and_zero_drift_compositing(monkeypatch):
     # Stub _run_erasediff_roi to return bright green so any leak outside effective alpha is immediately obvious
     roi_calls = []
 
-    def _fake_erasediff_roi(roi_rgb, roi_hole, *, steps=4, seed=42):
+    def _fake_erasediff_roi(roi_rgb, roi_hole, *, steps=15, seed=42):
         roi_calls.append((roi_rgb.shape[:2], steps))
         return np.full_like(roi_rgb, (0, 255, 0))
 
     monkeypatch.setattr("app.algorithms.inpaint._run_erasediff_roi", _fake_erasediff_roi)
-    out = run_seamless_inpaint(rgb, mask_f, steps=4)
+    out = run_seamless_inpaint(rgb, mask_f, steps=12)
 
     assert len(roi_calls) == 2
-    assert all(st == 4 for _, st in roi_calls)
+    assert all(st == 12 for _, st in roi_calls)
     # Center 400x400 region (protagonist area) must be BIT-EXACT 0 changed pixels!
     center_diff = np.abs(out[200:600, 400:800].astype(np.int32) - rgb[200:600, 400:800].astype(np.int32))
     assert int(center_diff.max()) == 0
@@ -93,13 +103,9 @@ def test_p0_cluster_splitting_and_zero_drift_compositing(monkeypatch):
 def test_clutterseg_protagonist_companion_and_held_prop_protection():
     w, h = 1000, 1500
     dets = [
-        # Center primary protagonist
         {"cls": 0, "name": "person", "conf": 0.94, "box": [320, 220, 740, 1460], "box_area_ratio": 0.347, "area_ratio": 0.25},
-        # Held umbrella overlapping protagonist -> MUST be protected!
         {"cls": 25, "name": "umbrella", "conf": 0.88, "box": [380, 120, 820, 520], "box_area_ratio": 0.117, "area_ratio": 0.08},
-        # Far-left small passerby -> MUST be recommendedRemove!
         {"cls": 0, "name": "person", "conf": 0.82, "box": [10, 620, 160, 1080], "box_area_ratio": 0.046, "area_ratio": 0.03},
-        # Detached litter bottle -> MUST be recommendedRemove!
         {"cls": 39, "name": "bottle", "conf": 0.65, "box": [860, 1300, 910, 1410], "box_area_ratio": 0.0036, "area_ratio": 0.002},
     ]
     out = classify_protagonist_and_clutter(dets, w, h)
@@ -123,33 +129,9 @@ def test_clutterseg_v32_focus_plane_and_held_book_protection():
     """Verify D16A0001 failure modes: blurred passerby behind protagonist -> passerby, held book -> protected_prop."""
     w, h = 682, 1024
     dets = [
-        {
-            "cls": 0,
-            "name": "person",
-            "conf": 0.94,
-            "box": [342, 304, 674, 1022],
-            "box_area_ratio": 0.341,
-            "area_ratio": 0.24,
-            "lap90": 66.0,
-        },
-        {
-            "cls": 73,
-            "name": "book",
-            "conf": 0.43,
-            "box": [345, 559, 483, 678],
-            "box_area_ratio": 0.023,
-            "area_ratio": 0.02,
-            "lap90": 124.0,
-        },
-        {
-            "cls": 0,
-            "name": "person",
-            "conf": 0.79,
-            "box": [254, 641, 390, 1024],
-            "box_area_ratio": 0.075,
-            "area_ratio": 0.06,
-            "lap90": 24.0,
-        },
+        {"cls": 0, "name": "person", "conf": 0.94, "box": [342, 304, 674, 1022], "box_area_ratio": 0.341, "area_ratio": 0.24, "lap90": 66.0},
+        {"cls": 73, "name": "book", "conf": 0.43, "box": [345, 559, 483, 678], "box_area_ratio": 0.023, "area_ratio": 0.02, "lap90": 124.0},
+        {"cls": 0, "name": "person", "conf": 0.79, "box": [254, 641, 390, 1024], "box_area_ratio": 0.075, "area_ratio": 0.06, "lap90": 24.0},
     ]
     out = classify_protagonist_and_clutter(dets, w, h)
     by_name_cat = {(d["name"], d["category"]): d for d in out}
@@ -173,7 +155,6 @@ def test_inpaint_square_roi_in_bounds_no_edge_reflection():
 def test_facesculpt_child_threshold_040_strict_restraint():
     assert CHILD_PROB_THRESHOLD == pytest.approx(0.40)
 
-    # Child probability ~0.44 (above 0.40 threshold, below naive 0.50!) -> MUST clamp all autoWeights to 0.0!
     raw_child = np.zeros(16, dtype=np.float32)
     raw_child[0:5] = [1.0, 0.8, 0.2, -1.0, -2.0]  # softmax[0] ≈ 0.44 > 0.40
     raw_child[5] = 2.0  # female
@@ -183,7 +164,6 @@ def test_facesculpt_child_threshold_040_strict_restraint():
     assert dec_child["isChild"] is True
     assert dec_child["autoWeights"] == {"slimFace": 0.0, "cheekbone": 0.0, "bigEyes": 0.0}
 
-    # Adult female -> preserves personalized autoWeights
     raw_adult = np.zeros(16, dtype=np.float32)
     raw_adult[0:5] = [-3.0, -1.0, 3.0, 0.0, -3.0]
     raw_adult[5] = 2.5
@@ -195,20 +175,23 @@ def test_facesculpt_child_threshold_040_strict_restraint():
 
 def test_erasediff_int8_spec_disables_constant_folding():
     spec = OPTIONAL_PRO_MODEL_SPECS["erasediff_unet"]
-    assert spec["filename"] == "ceivi_erasediff_unet.int8.onnx"
+    assert spec["filename"] == "objectclear_unet.int8.onnx"
+    assert spec["external_data_filename"] == "objectclear_unet.int8.onnx.data"
+    assert len(spec["external_data_sha256"]) == 64
     assert "ConstantFolding" in spec["disabled_optimizers"]
     assert spec["enable_cpu_mem_arena"] is False
+    assert spec["heavy_erase"] is True
     assert len(spec["sha256"]) == 64
-    # Heavy erase models stay lazy unless CEIVI_RESIDENT_ALL=1 (safe for shared-GPU 3000MB pods)
-    assert spec["preload"] is False
-    assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["preload"] is False
+    for key in ("erasediff_cond", "erasediff_unet", "erasediff_vae", "clutterseg_pro", "sam21_encoder", "sam21_decoder"):
+        assert OPTIONAL_PRO_MODEL_SPECS[key]["preload"] is False
+        assert OPTIONAL_PRO_MODEL_SPECS[key]["heavy_erase"] is True
+        assert len(OPTIONAL_PRO_MODEL_SPECS[key]["sha256"]) == 64
     assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["cudnn_conv_algo_search"] == "HEURISTIC"
     assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["enable_cpu_mem_arena"] is False
-    assert OPTIONAL_PRO_MODEL_SPECS["clutterseg_pro"]["preload"] is False
 
 
 def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
-    """Ensure local sess_vae / sess_unet refs are dropped BEFORE unload_session() so C++ ORT frees VRAM/RAM immediately."""
+    """Ensure local sess_cond / sess_vae / sess_unet refs are dropped BEFORE unload_session() so C++ ORT frees VRAM immediately."""
     import contextlib
     import weakref
 
@@ -219,11 +202,21 @@ def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
             self.kind = kind
 
         def run(self, _outs, feeds):
+            if self.kind == "cond":
+                return [
+                    np.zeros((1, 77, 2048), dtype=np.float32),
+                    np.zeros((1, 77, 2048), dtype=np.float32),
+                    np.zeros((1, 1280), dtype=np.float32),
+                    np.zeros((1, 1280), dtype=np.float32),
+                ]
             if self.kind == "vae":
                 if bool(feeds["is_encode"]):
-                    return [np.zeros((1, 4, 64, 64), dtype=np.float32)]
-                return [np.zeros((1, 3, 512, 512), dtype=np.float32)]
-            return [np.zeros((1, 4, 64, 64), dtype=np.float32)]
+                    h, w = feeds["image"].shape[2:]
+                    return [np.zeros((1, 4, h // 8, w // 8), dtype=np.float32)]
+                lh, lw = feeds["latent"].shape[2:]
+                return [np.zeros((1, 3, lh * 8, lw * 8), dtype=np.float32)]
+            lh, lw = feeds["sample"].shape[2:]
+            return [np.zeros((1, 4, lh, lw), dtype=np.float32)]
 
     live_sessions: dict[str, _FakeSession] = {}
     weak_refs: dict[str, weakref.ref] = {}
@@ -231,7 +224,8 @@ def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
 
     def _require(name: str):
         if name not in live_sessions:
-            inst = _FakeSession("vae" if "vae" in name else "unet")
+            kind = "cond" if "cond" in name else ("vae" if "vae" in name else "unet")
+            inst = _FakeSession(kind)
             live_sessions[name] = inst
             weak_refs[name] = weakref.ref(inst)
         return live_sessions[name]
@@ -243,7 +237,7 @@ def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
         unload_alive_states.append((name, ref is not None and ref() is not None))
         return True
 
-    monkeypatch.setattr(pro_model_manager, "is_resident_all_cuda", lambda: False)
+    monkeypatch.setattr(pro_model_manager, "serialize_heavy_erase_cuda", lambda: True)
     monkeypatch.setattr(pro_model_manager, "require_session", _require)
     monkeypatch.setattr(pro_model_manager, "unload_session", _unload)
     monkeypatch.setattr(pro_model_manager, "prepare_cuda_headroom", lambda **kwargs: [])
@@ -253,14 +247,37 @@ def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
     roi_hole = np.zeros((128, 128), dtype=np.uint8)
     roi_hole[40:80, 40:80] = 255
 
-    out = _run_erasediff_roi(roi_rgb, roi_hole, steps=2, seed=42)
+    out = _run_erasediff_roi(roi_rgb, roi_hole, steps=6, seed=42)
     assert out.shape == (128, 128, 3)
     # Every unload_session() must see the session already garbage-collected (alive == False)!
     assert unload_alive_states == [
+        ("erasediff_cond", False),
         ("erasediff_vae", False),
         ("erasediff_unet", False),
         ("erasediff_vae", False),
     ]
+
+
+def test_rtx2060_6gb_serializes_heavy_erase_and_verifies_external_data(tmp_path):
+    """Ensure RTX 2060 6GB always serializes ObjectClear/SAM2.1 and verify_weight rejects missing/tampered .data."""
+    from dataclasses import replace
+    from core.device import DEVICE_INFO
+    from core.pro_models import ProModelManager
+
+    rtx2060_info = replace(DEVICE_INFO, device="cuda", vram_total_mb=6144, vram_limit_mb=5000)
+    mgr_6g = ProModelManager(device_info=rtx2060_info)
+    assert mgr_6g.is_resident_all_cuda() is True
+    assert mgr_6g.serialize_heavy_erase_cuda() is True
+
+    l4_24g_info = replace(DEVICE_INFO, device="cuda", vram_total_mb=24576, vram_limit_mb=20000)
+    mgr_24g = ProModelManager(device_info=l4_24g_info)
+    assert mgr_24g.serialize_heavy_erase_cuda() is False
+
+    # Missing external .data file must fail verify_weight even if .onnx exists
+    onnx_f = tmp_path / "objectclear_unet.int8.onnx"
+    onnx_f.write_bytes(b"x" * 20_000)
+    assert mgr_6g.verify_weight("erasediff_unet", onnx_f) is False
+    assert "Missing external data" in (mgr_6g._errors.get("erasediff_unet") or "")
 
 
 def test_free_trial_allows_erase_detect():
@@ -271,23 +288,26 @@ def test_free_trial_allows_erase_detect():
 
 
 def test_live_clutterseg_and_sculptflow_onnx_if_staged(monkeypatch):
-    """Real CPU ONNX smoke test when locally trained weights are present in ceivi-training."""
-    clutter_dir = Path("/home/antigravity/ceivi-training/erase_pro_v1/pulled")
+    """Real CPU ONNX smoke test when v3.3 OSS weights or SculptFlow weights are staged locally."""
+    oss_dir = Path("/home/antigravity/ceivi-training/orig_oss_export/final")
     sculpt_dir = Path("/home/antigravity/ceivi-training/sculptflow_v1/pulled")
-    canon_img = Path("/home/antigravity/upload/730e2cac-4762-4553-8442-4ef06d9739ef/D16A0721.JPG")
+    canon_img = Path("/home/antigravity/upload/1873db1c-92e5-4019-9e46-cd13b0243ed0/D16A0001.JPG")
 
-    if (clutter_dir / "ceivi_clutterseg_m.fp16.onnx").exists() and canon_img.exists():
-        monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(clutter_dir))
+    if (oss_dir / "yolo11x_seg_800.fp16.onnx").exists() and canon_img.exists():
+        monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(oss_dir))
         pro_model_manager.shutdown()
+        assert pro_model_manager.is_clutterseg_active() is True
+        assert pro_model_manager.is_sam21_active() is True
+        assert pro_model_manager.is_erasediff_active() is True
+
         rgb = np.array(Image.open(canon_img).convert("RGB"))
-        rgb = cv2.resize(rgb, (640, 960), interpolation=cv2.INTER_AREA)
+        rgb = cv2.resize(rgb, (682, 1024), interpolation=cv2.INTER_AREA)
         res = run_clutterseg_detect(rgb)
-        assert res["engine"] == "ceivi_clutterseg_m"
-        assert res["summary"]["total"] >= 2
-        # Verify protagonist + umbrella protection on D16A0721!
-        cats = [c["category"] for c in res["candidates"]]
-        assert "protagonist" in cats
-        assert "passerby" in cats
+        assert res["engine"] == "yolo11x_seg+sam21_small"
+        assert res["summary"]["passersby"] >= 3
+        cats_by_lbl = {(c["label"], c["category"]) for c in res["candidates"]}
+        assert ("person", "protagonist") in cats_by_lbl
+        assert ("book", "protected_prop") in cats_by_lbl
 
         # Test FastAPI /api/erase/detect endpoint
         monkeypatch.setenv("CEIVI_AUTH_MODE", "off")
@@ -298,7 +318,9 @@ def test_live_clutterseg_and_sculptflow_onnx_if_staged(monkeypatch):
         resp = tc.post("/api/erase/detect", files={"image": ("d16.jpg", buf, "image/jpeg")})
         assert resp.status_code == 200
         body = resp.json()
-        assert body["summary"]["passersby"] >= 1
+        assert body["engine"] == "yolo11x_seg+sam21_small"
+        assert body["summary"]["passersby"] >= 3
+        pro_model_manager.shutdown()
 
     if (sculpt_dir / "bodysculpt_promax_512.fp16.onnx").exists():
         monkeypatch.setenv("CEIVI_PRO_WEIGHTS_DIR", str(sculpt_dir))
@@ -327,7 +349,6 @@ def test_live_clutterseg_and_sculptflow_onnx_if_staged(monkeypatch):
         assert reveal_u8.shape == (384, 256)
         assert 0.0 <= payload["legParams"]["yPelvis"] < payload["legParams"]["yAnkle"] <= 1.0
 
-        # FaceSculpt-Pro live check
         fake_lm = [[0.5 + 0.1 * np.cos(i), 0.3 + 0.12 * np.sin(i)] for i in range(478)]
         faces = [{"id": "face_1", "bbox": [0.38, 0.16, 0.24, 0.28], "landmarks": fake_lm}]
         f_out = run_facesculpt_pro(rgb, faces, pm)

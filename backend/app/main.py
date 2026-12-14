@@ -42,7 +42,11 @@ from app.algorithms.portrait import (
     detect_faces,
 )
 from app.algorithms.retouchnet_pro import run_retouchnet_pro
-from app.algorithms.sculptflow import run_bodysculpt_pro, run_facesculpt_pro
+from app.algorithms.sculptflow import (
+    compute_recommended_beauty,
+    run_bodysculpt_pro,
+    run_facesculpt_pro,
+)
 from app.auth import AuthResult, auth_guard
 from app.cache_store import cache_store, sha256_bytes
 from app.config import (
@@ -434,7 +438,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
 
 def _portrait_hash(raw_bytes: bytes) -> str:
     sf_tag = "_sf1" if pro_model_manager.is_sculptflow_active() else ""
-    prefix = f"analyze_v9_strict_parse_promax_retouchnet_commercial{sf_tag}"
+    prefix = f"analyze_v10_strict_parse_promax_retouchnet_commercial{sf_tag}"
     return sha256_bytes(f"{prefix}:".encode("utf-8"), raw_bytes)
 
 
@@ -502,9 +506,23 @@ def _run_portrait_analysis_pipeline(
     if pro_model_manager.is_sculptflow_active():
         _step("sculptflow", "正在分析脸型与身形…", 85)
         sculpt_faces = run_facesculpt_pro(work_rgb, faces, pm_refined)
-        body_out = run_bodysculpt_pro(work_rgb, pm_refined, faces)
+        body_out = run_bodysculpt_pro(work_rgb, pm_refined, faces, face_attrs=sculpt_faces)
         if body_out is not None:
             sculpt_body, sculpt_reveal_u8 = body_out
+
+    recommended_beauty: Optional[Dict[str, int]] = None
+    if faces:
+        try:
+            recommended_beauty = compute_recommended_beauty(
+                work_rgb,
+                masks_f,
+                neutral_gray,
+                blemish_rgb,
+                wrinkle_rgb,
+                sculpt_faces=sculpt_faces,
+            )
+        except Exception as exc:
+            logger.warning("compute_recommended_beauty skipped: %s", exc)
 
     _step("saving", "即将完成人像分析…", 95)
     mask_urls: Dict[str, str] = {}
@@ -554,6 +572,8 @@ def _run_portrait_analysis_pipeline(
             "body": sculpt_body,
             "bgRevealMaskUrl": bg_reveal_url,
         }
+    if recommended_beauty is not None:
+        payload["recommendedBeauty"] = recommended_beauty
     if task_target is None:
         cache_store.set_json(ns, payload)
     return payload
@@ -587,6 +607,8 @@ def _analyze_persisted_task(
     }
     if payload.get("sculptFlow"):
         ai_assets["sculptFlow"] = payload["sculptFlow"]
+    if payload.get("recommendedBeauty"):
+        ai_assets["recommendedBeauty"] = payload["recommendedBeauty"]
     return ai_assets, False
 
 
@@ -859,7 +881,7 @@ def inpaint_endpoint(
     eff_steps = (
         max(6, min(25, int(steps)))
         if steps is not None
-        else max(6, min(25, ceivi_env_int("OBJECTCLEAR_STEPS", 15)))
+        else max(6, min(25, ceivi_env_int("OBJECTCLEAR_STEPS", 10)))
     )
     with admission_controller.byte_reservation() as res:
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
@@ -892,7 +914,7 @@ def inpaint_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         combo_hash = sha256_bytes(
-            f"inpaint_v7_objectclear_int8_s{eff_steps}:".encode("ascii"),
+            f"inpaint_v8_objectclear_int8_s{eff_steps}:".encode("ascii"),
             img_bytes,
             b"::mask::",
             mask_bytes,

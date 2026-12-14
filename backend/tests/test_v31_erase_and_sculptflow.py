@@ -258,6 +258,194 @@ def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
     ]
 
 
+def test_erasediff_batched_loads_each_stage_once_across_clusters(monkeypatch):
+    """Multi-cluster 4K inpaint must run phase-batched ObjectClear loading cond & 2.45GB UNet strictly ONCE."""
+    import contextlib
+    import weakref
+
+    class _FakeSession:
+        def __init__(self, kind: str):
+            self.kind = kind
+
+        def run(self, _outs, feeds):
+            if self.kind == "cond":
+                return [
+                    np.zeros((1, 77, 2048), dtype=np.float32),
+                    np.zeros((1, 77, 2048), dtype=np.float32),
+                    np.zeros((1, 1280), dtype=np.float32),
+                    np.zeros((1, 1280), dtype=np.float32),
+                ]
+            if self.kind == "vae":
+                if bool(feeds["is_encode"]):
+                    h, w = feeds["image"].shape[2:]
+                    return [np.zeros((1, 4, h // 8, w // 8), dtype=np.float32)]
+                lh, lw = feeds["latent"].shape[2:]
+                return [np.zeros((1, 3, lh * 8, lw * 8), dtype=np.float32)]
+            lh, lw = feeds["sample"].shape[2:]
+            return [np.zeros((1, 4, lh, lw), dtype=np.float32)]
+
+    live_sessions: dict[str, _FakeSession] = {}
+    weak_refs: dict[str, weakref.ref] = {}
+    load_counts: dict[str, int] = {}
+    unload_alive_states: list[tuple[str, bool]] = []
+
+    def _require(name: str):
+        if name not in live_sessions:
+            kind = "cond" if "cond" in name else ("vae" if "vae" in name else "unet")
+            inst = _FakeSession(kind)
+            live_sessions[name] = inst
+            weak_refs[name] = weakref.ref(inst)
+            load_counts[name] = load_counts.get(name, 0) + 1
+        return live_sessions[name]
+
+    def _unload(name: str):
+        inst = live_sessions.pop(name, None)
+        del inst
+        ref = weak_refs.get(name)
+        unload_alive_states.append((name, ref is not None and ref() is not None))
+        return True
+
+    monkeypatch.setattr(pro_model_manager, "serialize_heavy_erase_cuda", lambda: True)
+    monkeypatch.setattr(pro_model_manager, "require_session", _require)
+    monkeypatch.setattr(pro_model_manager, "unload_session", _unload)
+    monkeypatch.setattr(pro_model_manager, "prepare_cuda_headroom", lambda **kwargs: [])
+    monkeypatch.setattr(pro_model_manager, "lock_for", lambda name: contextlib.nullcontext())
+
+    h, w = 800, 1200
+    rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+    mask_f = np.zeros((h, w), dtype=np.float32)
+    mask_f[300:440, 40:130] = 1.0
+    mask_f[290:430, 1020:1130] = 1.0
+
+    out = run_seamless_inpaint(rgb, mask_f, steps=6)
+    assert out.shape == (h, w, 3)
+    assert load_counts["erasediff_cond"] == 1
+    assert load_counts["erasediff_unet"] == 1
+    # VAE loads once for encode phase and once for decode phase (2 total instead of 4!)
+    assert load_counts["erasediff_vae"] == 2
+    assert all(alive is False for _, alive in unload_alive_states)
+    # Untouched center remains bit-exact
+    assert int(np.abs(out[200:600, 400:800].astype(np.int32) - 120).max()) == 0
+
+
+def test_body_safety_gating_child_elder_male_and_visibility():
+    from app.algorithms.sculptflow import apply_body_safety_gating
+
+    raw = {"slimArms": 0.45, "slimWaist": 0.50, "swanNeck": 0.40, "longLegs": 0.45}
+    vis_full = {"arms": 0.90, "waist": 0.90, "neck": 0.90, "legs": 0.90}
+    leg_full = {"yPelvis": 0.50, "yAnkle": 0.90}
+
+    # 1. Child & elder strict protection
+    w_child, legs_child, prot_child = apply_body_safety_gating(
+        raw, vis_full, leg_full, face_attrs=[{"isChild": True, "childProb": 0.72, "elderProb": 0.01, "femaleProb": 0.8}]
+    )
+    assert prot_child is True
+    assert legs_child == 0.0
+    assert w_child == {"slimArms": 0.0, "slimWaist": 0.0, "swanNeck": 0.0, "longLegs": 0.0}
+
+    w_elder, legs_elder, prot_elder = apply_body_safety_gating(
+        raw, vis_full, leg_full, face_attrs=[{"isChild": False, "childProb": 0.0, "elderProb": 0.62, "femaleProb": 0.9}]
+    )
+    assert prot_elder is True
+    assert legs_elder == 0.0
+    assert w_elder == {"slimArms": 0.0, "slimWaist": 0.0, "swanNeck": 0.0, "longLegs": 0.0}
+
+    # 2. Adult male restraint
+    w_male, legs_male, prot_male = apply_body_safety_gating(
+        raw, vis_full, leg_full, face_attrs=[{"isChild": False, "childProb": 0.01, "elderProb": 0.02, "femaleProb": 0.08}]
+    )
+    assert prot_male is False
+    assert w_male["slimArms"] == 0.0
+    assert w_male["swanNeck"] == 0.0
+    assert 0.0 < w_male["slimWaist"] <= 0.12
+    assert 0.0 < legs_male <= 0.14
+
+    # 3. Adult female half-body visibility gating (legs not visible -> strictly 0!)
+    vis_half = {"arms": 0.85, "waist": 0.80, "neck": 0.75, "legs": 0.12}
+    w_half, legs_half, prot_half = apply_body_safety_gating(
+        raw, vis_half, leg_full, face_attrs=[{"isChild": False, "childProb": 0.01, "elderProb": 0.01, "femaleProb": 0.96}]
+    )
+    assert prot_half is False
+    assert legs_half == 0.0
+    assert w_half["longLegs"] == 0.0
+    assert 0.20 <= w_half["slimArms"] <= 0.36
+    assert 0.25 <= w_half["slimWaist"] <= 0.38
+    assert 0.15 <= w_half["swanNeck"] <= 0.30
+
+
+def test_compute_recommended_beauty_per_portrait_personalization():
+    from app.algorithms.sculptflow import compute_recommended_beauty
+
+    h, w = 128, 128
+    face_skin = np.zeros((h, w), dtype=np.float32)
+    face_skin[20:108, 28:100] = 1.0
+    eyes = np.zeros((h, w), dtype=np.float32)
+    eyes[40:50, 38:54] = 1.0
+    eyes[40:50, 74:90] = 1.0
+    undereye = np.zeros((h, w), dtype=np.float32)
+    undereye[50:58, 38:54] = 1.0
+    undereye[50:58, 74:90] = 1.0
+    nasolabial = np.zeros((h, w), dtype=np.float32)
+    nasolabial[65:85, 45:52] = 1.0
+    nasolabial[65:85, 76:83] = 1.0
+
+    # Portrait A: fair, clean, closed-mouth child
+    rgb_a = np.full((h, w, 3), (228, 210, 200), dtype=np.uint8)
+    ng_a = np.full((h, w, 3), 128, dtype=np.uint8)
+    masks_a = {
+        "faceSkin": face_skin,
+        "eyes": eyes,
+        "undereye": undereye,
+        "nasolabial": nasolabial,
+        "teeth": np.zeros((h, w), dtype=np.float32),
+    }
+    rec_a = compute_recommended_beauty(
+        rgb_a,
+        masks_a,
+        ng_a,
+        rgb_a.copy(),
+        rgb_a.copy(),
+        sculpt_faces=[{"isChild": True, "childProb": 0.78, "elderProb": 0.0, "femaleProb": 0.6}],
+    )
+    assert rec_a["eyesTeeth.teethWhiten"] == 0
+    assert rec_a["blemish.darkCircles"] == 0
+    assert rec_a["blemish.nasolabial"] == 0
+    assert rec_a["liquify.autoSlim"] == 0
+    assert rec_a["skin.whiten"] <= 18
+    assert rec_a["skin.neutralGray"] <= 25
+
+    # Portrait B: backlit darker adult female with pronounced blemishes, dark circles & warm visible teeth
+    rgb_b = np.full((h, w, 3), (125, 105, 92), dtype=np.uint8)
+    teeth = np.zeros((h, w), dtype=np.float32)
+    teeth[80:92, 54:74] = 1.0
+    rgb_b[80:92, 54:74] = (205, 190, 145)  # visibly warm/yellow teeth
+    ng_b = np.full((h, w, 3), 140, dtype=np.uint8)  # strong uneven tone residual
+    blemish_b = np.clip(rgb_b.astype(np.int32) + 15, 0, 255).astype(np.uint8)
+    wrinkle_b = np.clip(rgb_b.astype(np.int32) + 12, 0, 255).astype(np.uint8)
+    masks_b = {
+        "faceSkin": face_skin,
+        "eyes": eyes,
+        "undereye": undereye,
+        "nasolabial": nasolabial,
+        "teeth": teeth,
+    }
+    rec_b = compute_recommended_beauty(
+        rgb_b,
+        masks_b,
+        ng_b,
+        blemish_b,
+        wrinkle_b,
+        sculpt_faces=[{"isChild": False, "childProb": 0.01, "elderProb": 0.01, "femaleProb": 0.98}],
+    )
+    assert rec_b["skin.whiten"] > rec_a["skin.whiten"] + 25
+    assert rec_b["blemish.acne"] > rec_a["blemish.acne"] + 40
+    assert rec_b["skin.neutralGray"] > rec_a["skin.neutralGray"] + 40
+    assert rec_b["blemish.darkCircles"] >= 50
+    assert rec_b["blemish.nasolabial"] >= 45
+    assert rec_b["eyesTeeth.teethWhiten"] >= 40
+    assert rec_b["liquify.autoSlim"] == 100
+
+
 def test_rtx2060_6gb_serializes_heavy_erase_and_verifies_external_data(tmp_path):
     """Ensure RTX 2060 6GB always serializes ObjectClear/SAM2.1 and verify_weight rejects missing/tampered .data."""
     from dataclasses import replace

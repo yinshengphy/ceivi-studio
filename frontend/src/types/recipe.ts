@@ -223,6 +223,8 @@ export interface BodySettings {
   smallHead: number; // 0 ~ 100 小头
   swanNeck: number; // 0 ~ 100 天鹅颈
   bgProtect: boolean; // AI 液化背景防畸变保护 (default true)
+  /** Body sub-tools manually adjusted by the user (overrides 智能美体 auto linkage). */
+  autoTouched?: string[];
 }
 
 export interface ClothingSettings {
@@ -584,6 +586,8 @@ export interface SculptFlowBodyItem {
     swanNeck: number;
     longLegs: number;
   };
+  /** True when the primary subject is a child or elder (auto body sculpting strictly gated to 0). */
+  subjectProtected?: boolean;
 }
 
 export interface SculptFlowAssets {
@@ -663,6 +667,8 @@ export interface PortraitAnalyzeResponse {
   };
   cleanBgPlate: string;
   sculptFlow?: SculptFlowAssets | null;
+  /** Per-portrait recommended beauty values (at 自然美颜 = 100 scale) derived from neural masks & residuals. */
+  recommendedBeauty?: Record<string, number> | null;
   timingMs: number;
 }
 
@@ -856,6 +862,7 @@ export interface PhotoAiAssets {
   photoHash?: string;
   faces: DetectedFace[];
   sculptFlow?: SculptFlowAssets | null;
+  recommendedBeauty?: Record<string, number> | null;
   pose: BodyPose | null;
   poses?: BodyPose[];
   masks: Record<string, string>;

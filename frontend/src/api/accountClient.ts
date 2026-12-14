@@ -158,12 +158,21 @@ function normalizeTaskDetail(t: TaskDetail): TaskDetail {
       if (resolved) masks[k] = resolved;
     }
   }
+  const sculptFlow = ai.sculptFlow
+    ? {
+        ...ai.sculptFlow,
+        bgRevealMaskUrl: ai.sculptFlow.bgRevealMaskUrl
+          ? resolveAssetUrl(ai.sculptFlow.bgRevealMaskUrl)
+          : null,
+      }
+    : ai.sculptFlow;
   return {
     ...base,
     recipe: t.recipe || {},
     aiAssets: {
       ...ai,
       masks,
+      sculptFlow,
       neutralGrayDelta: resolveAssetUrl(ai.neutralGrayDelta),
       blemishDelta: resolveAssetUrl(ai.blemishDelta),
       wrinkleDelta: resolveAssetUrl(ai.wrinkleDelta),

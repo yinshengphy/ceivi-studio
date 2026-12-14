@@ -247,12 +247,22 @@ def create_ort_session_options(
     enable_mem_pattern: bool | None = None,
     enable_mem_reuse: bool | None = None,
     enable_cpu_mem_arena: bool | None = None,
+    graph_optimization_level: str | None = None,
 ):
     """Build tuned ONNX Runtime SessionOptions with thread and arena limits."""
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    lvl_map = {
+        "disable": ort.GraphOptimizationLevel.ORT_DISABLE_ALL,
+        "basic": ort.GraphOptimizationLevel.ORT_ENABLE_BASIC,
+        "extended": ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED,
+        "all": ort.GraphOptimizationLevel.ORT_ENABLE_ALL,
+    }
+    opts.graph_optimization_level = lvl_map.get(
+        (graph_optimization_level or "all").strip().lower(),
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL,
+    )
     opts.intra_op_num_threads = max(1, int(intra_threads))
     opts.inter_op_num_threads = max(1, int(inter_threads))
     if enable_mem_pattern is not None:

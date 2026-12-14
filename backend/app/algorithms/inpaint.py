@@ -35,7 +35,7 @@ from core.pro_models import pro_model_manager
 
 logger = logging.getLogger("ceivi.inpaint")
 
-DEFAULT_OBJECTCLEAR_STEPS = 15
+DEFAULT_OBJECTCLEAR_STEPS = 10
 DEFAULT_OBJECTCLEAR_GUIDANCE = 2.5
 
 
@@ -496,6 +496,211 @@ def _run_erasediff_roi(
         sess_unet = None
 
 
+_DEFAULT_RUN_ERASEDIFF_ROI = _run_erasediff_roi
+
+
+def _run_erasediff_rois_batched(
+    roi_jobs: List[Tuple[np.ndarray, np.ndarray, int]],
+    *,
+    steps: int = DEFAULT_OBJECTCLEAR_STEPS,
+    guidance_scale: float = DEFAULT_OBJECTCLEAR_GUIDANCE,
+) -> List[np.ndarray]:
+    """Run phase-batched Official ObjectClear across multiple clusters so the 2.45 GiB UNet, Cond,
+    and VAE each load into RTX 2060 VRAM strictly ONCE per request instead of N times."""
+    if not roi_jobs:
+        return []
+    if len(roi_jobs) == 1:
+        r_rgb, r_hole, r_seed = roi_jobs[0]
+        return [_run_erasediff_roi(r_rgb, r_hole, steps=steps, guidance_scale=guidance_scale, seed=r_seed)]
+
+    prepped: List[Dict[str, object]] = []
+    for roi_rgb, roi_hole_u8, seed in roi_jobs:
+        rh, rw = roi_rgb.shape[:2]
+        pad_rgb, pad_m, nh, nw, pt, pl, ph, pw = _prepare_objectclear_canvas(roi_rgb, roi_hole_u8)
+        lh, lw = nh // 8, nw // 8
+        im_rs = cv2.resize(pad_rgb, (nw, nh), interpolation=cv2.INTER_CUBIC)
+        mk_rs = (cv2.resize(pad_m, (nw, nh), interpolation=cv2.INTER_AREA) > 32).astype(np.float32)
+        init_m11 = np.ascontiguousarray(
+            (im_rs.astype(np.float32) / 127.5 - 1.0).transpose(2, 0, 1)[None],
+            dtype=np.float32,
+        )
+        obj_only = init_m11 * (mk_rs[None, None] > 0.5)
+        obj_224 = np.ascontiguousarray(
+            np.stack(
+                [cv2.resize(obj_only[0, c], (224, 224), interpolation=cv2.INTER_AREA) for c in range(3)],
+                axis=0,
+            )[None].astype(np.float32)
+        )
+        mask_lat = (cv2.resize(mk_rs, (lw, lh), interpolation=cv2.INTER_AREA) > 0.05).astype(np.float32)[
+            None, None
+        ]
+        prepped.append(
+            {
+                "rh": rh,
+                "rw": rw,
+                "nh": nh,
+                "nw": nw,
+                "pt": pt,
+                "pl": pl,
+                "ph": ph,
+                "pw": pw,
+                "lh": lh,
+                "lw": lw,
+                "seed": seed,
+                "init_m11": init_m11,
+                "obj_224": obj_224,
+                "mask_lat": mask_lat,
+            }
+        )
+
+    serialize = pro_model_manager.serialize_heavy_erase_cuda()
+    sess_cond = None
+    sess_vae = None
+    sess_unet = None
+    try:
+        # Phase 1a: Load ObjectClear Cond ONCE for all clusters
+        sess_cond = pro_model_manager.require_session("erasediff_cond")
+        conds: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        with pro_model_manager.lock_for("erasediff_cond"):
+            for item in prepped:
+                pos_ehs, neg_ehs, pos_pool, neg_pool = sess_cond.run(
+                    None, {"obj_only_224": item["obj_224"]}
+                )
+                conds.append((pos_ehs, neg_ehs, pos_pool, neg_pool))
+        if serialize:
+            sess_cond = None
+            pro_model_manager.unload_session("erasediff_cond")
+
+        # Phase 1b: Load Unified VAE ONCE and encode all cluster ROIs
+        sess_vae = pro_model_manager.require_session("erasediff_vae")
+        enc_latents: List[np.ndarray] = []
+        with pro_model_manager.lock_for("erasediff_vae"):
+            for item in prepped:
+                zero_lat = np.zeros((1, 4, int(item["lh"]), int(item["lw"])), dtype=np.float32)
+                img_lat = sess_vae.run(
+                    None,
+                    {
+                        "is_encode": np.array(True, dtype=np.bool_),
+                        "image": item["init_m11"],
+                        "latent": zero_lat,
+                    },
+                )[0].astype(np.float32)
+                enc_latents.append(img_lat)
+        if serialize:
+            sess_vae = None
+            pro_model_manager.unload_session("erasediff_vae")
+            pro_model_manager.prepare_cuda_headroom(
+                keep=("erasediff_unet",),
+                min_free_vram_mb=3800,
+                force=True,
+            )
+
+        # Phase 2: Load 2.45 GiB INT8 UNet STRICTLY ONCE and diffuse all clusters back-to-back!
+        cfg = float(guidance_scale)
+        sess_unet = pro_model_manager.require_session("erasediff_unet")
+        out_latents: List[np.ndarray] = []
+        with pro_model_manager.lock_for("erasediff_unet"):
+            for item, (pos_ehs, neg_ehs, pos_pool, neg_pool), image_latents in zip(
+                prepped, conds, enc_latents
+            ):
+                nh, nw, lh, lw = int(item["nh"]), int(item["nw"]), int(item["lh"]), int(item["lw"])
+                mask_lat = item["mask_lat"]
+                sched = PureNumpyEulerScheduler()
+                timesteps = sched.set_timesteps(steps)
+                rng = np.random.default_rng(int(item["seed"]))
+                noise = rng.standard_normal(size=(1, 4, lh, lw), dtype=np.float32)
+                latents = (noise * sched.init_noise_sigma).astype(np.float32)
+                pos_tid = np.array(
+                    [[float(nh), float(nw), 0.0, 0.0, float(nh), float(nw)]], dtype=np.float32
+                )
+                neg_tid = pos_tid.copy()
+
+                for idx, t in enumerate(timesteps):
+                    t_arr = np.array([float(t)], dtype=np.float32)
+                    lat_scaled = sched.scale_model_input(latents, idx)
+                    lat_in = np.concatenate([lat_scaled, mask_lat, image_latents], axis=1).astype(
+                        np.float32, copy=False
+                    )
+                    eps_uncond = sess_unet.run(
+                        None,
+                        {
+                            "sample": lat_in,
+                            "timestep": t_arr,
+                            "encoder_hidden_states": neg_ehs,
+                            "text_embeds": neg_pool,
+                            "time_ids": neg_tid,
+                        },
+                    )[0]
+                    eps_text = sess_unet.run(
+                        None,
+                        {
+                            "sample": lat_in,
+                            "timestep": t_arr,
+                            "encoder_hidden_states": pos_ehs,
+                            "text_embeds": pos_pool,
+                            "time_ids": pos_tid,
+                        },
+                    )[0]
+                    eps = eps_uncond + cfg * (eps_text - eps_uncond)
+                    latents = sched.step(eps, idx, latents)
+                    if idx == 0 and len(timesteps) > 1:
+                        init_proper = sched.add_noise(image_latents, noise, idx + 1)
+                        latents = (1.0 - mask_lat) * init_proper + mask_lat * latents
+
+                out_latents.append(latents)
+
+        if serialize:
+            sess_unet = None
+            pro_model_manager.unload_session("erasediff_unet")
+            pro_model_manager.prepare_cuda_headroom(
+                keep=("erasediff_vae",),
+                min_free_vram_mb=2200,
+                force=True,
+            )
+
+        # Phase 3: Load Unified VAE ONCE and decode all clusters
+        sess_vae = pro_model_manager.require_session("erasediff_vae")
+        preds: List[np.ndarray] = []
+        with pro_model_manager.lock_for("erasediff_vae"):
+            for item, latents in zip(prepped, out_latents):
+                nh, nw = int(item["nh"]), int(item["nw"])
+                zero_im = np.zeros((1, 3, nh, nw), dtype=np.float32)
+                dec = sess_vae.run(
+                    None,
+                    {
+                        "is_encode": np.array(False, dtype=np.bool_),
+                        "image": zero_im,
+                        "latent": np.ascontiguousarray(latents, dtype=np.float32),
+                    },
+                )[0]
+                pred_rs = np.clip((dec[0].transpose(1, 2, 0) + 1.0) * 127.5, 0.0, 255.0).astype(
+                    np.uint8
+                )
+                pred_pad = cv2.resize(
+                    pred_rs, (int(item["pw"]), int(item["ph"])), interpolation=cv2.INTER_CUBIC
+                )
+                pt, pl, rh, rw = int(item["pt"]), int(item["pl"]), int(item["rh"]), int(item["rw"])
+                preds.append(pred_pad[pt : pt + rh, pl : pl + rw])
+        if serialize:
+            sess_vae = None
+            pro_model_manager.unload_session("erasediff_vae")
+        return preds
+    except StrictModelUnavailableError:
+        raise
+    except Exception as exc:
+        from core.device import cuda_free_memory_mib
+
+        free_mb = cuda_free_memory_mib()
+        raise StrictModelUnavailableError(
+            "erasediff",
+            f"ObjectClear batched ONNX inference failed (free_vram_mb={free_mb}, serialize={serialize}): {exc}",
+        ) from exc
+    finally:
+        sess_cond = None
+        sess_vae = None
+        sess_unet = None
+
+
 def resolve_objectclear_steps(steps: Optional[int] = None) -> int:
     if steps is not None:
         return max(6, min(25, int(steps)))
@@ -554,6 +759,7 @@ def run_seamless_inpaint(
             force=True,
         )
     try:
+        prepared_clusters: List[Dict[str, object]] = []
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
             span = max(x2 - x1, y2 - y1, 48)
             span_1024 = float(span) / res_scale
@@ -582,31 +788,57 @@ def run_seamless_inpaint(
                 int(ys.max()),
                 min_pad=int(round(96 * res_scale)),
             )
-            roi_rgb = out[ry1:ry2, rx1:rx2]
-            roi_hole = hole_bin[ry1:ry2, rx1:rx2]
-
-            pred = _run_erasediff_roi(roi_rgb, roi_hole, steps=eff_steps, seed=seed + cluster_idx)
-
-            rh, rw = roi_rgb.shape[:2]
-            feather_r = max(
-                int(round(5 * res_scale)),
-                min(int(round(15 * res_scale)), int(round(max(rh, rw) * 0.022))),
+            prepared_clusters.append(
+                {
+                    "rx1": rx1,
+                    "ry1": ry1,
+                    "rx2": rx2,
+                    "ry2": ry2,
+                    "roi_rgb": out[ry1:ry2, rx1:rx2],
+                    "roi_hole": hole_bin[ry1:ry2, rx1:rx2],
+                    "seed": seed + cluster_idx,
+                }
             )
-            alpha_2d = build_effective_alpha(roi_hole, feather_r)
-            if prot_keep_full is not None:
-                alpha_2d = alpha_2d * prot_keep_full[ry1:ry2, rx1:rx2]
-                alpha_2d = np.where(alpha_2d >= (1.0 / 255.0), alpha_2d, 0.0).astype(np.float32)
 
-            alpha = alpha_2d[:, :, None]
-            # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
-            blended = np.clip(
-                np.round(roi_rgb.astype(np.float32) * (1.0 - alpha) + pred.astype(np.float32) * alpha),
-                0.0,
-                255.0,
-            ).astype(np.uint8)
-            roi_out = np.where(alpha > 0.0, blended, roi_rgb)
-            out[ry1:ry2, rx1:rx2] = roi_out
-            eff_alpha_full[ry1:ry2, rx1:rx2] = np.maximum(eff_alpha_full[ry1:ry2, rx1:rx2], alpha_2d)
+        if prepared_clusters:
+            # Phase-batch multi-cluster runs so the 2.45 GiB UNet loads STRICTLY ONCE!
+            if len(prepared_clusters) > 1 and _run_erasediff_roi is _DEFAULT_RUN_ERASEDIFF_ROI:
+                preds = _run_erasediff_rois_batched(
+                    [(c["roi_rgb"], c["roi_hole"], int(c["seed"])) for c in prepared_clusters],
+                    steps=eff_steps,
+                )
+            else:
+                preds = [
+                    _run_erasediff_roi(
+                        c["roi_rgb"], c["roi_hole"], steps=eff_steps, seed=int(c["seed"])
+                    )
+                    for c in prepared_clusters
+                ]
+
+            for c, pred in zip(prepared_clusters, preds):
+                rx1, ry1, rx2, ry2 = int(c["rx1"]), int(c["ry1"]), int(c["rx2"]), int(c["ry2"])
+                roi_rgb = out[ry1:ry2, rx1:rx2]
+                roi_hole = c["roi_hole"]
+                rh, rw = roi_rgb.shape[:2]
+                feather_r = max(
+                    int(round(5 * res_scale)),
+                    min(int(round(15 * res_scale)), int(round(max(rh, rw) * 0.022))),
+                )
+                alpha_2d = build_effective_alpha(roi_hole, feather_r)
+                if prot_keep_full is not None:
+                    alpha_2d = alpha_2d * prot_keep_full[ry1:ry2, rx1:rx2]
+                    alpha_2d = np.where(alpha_2d >= (1.0 / 255.0), alpha_2d, 0.0).astype(np.float32)
+
+                alpha = alpha_2d[:, :, None]
+                # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
+                blended = np.clip(
+                    np.round(roi_rgb.astype(np.float32) * (1.0 - alpha) + pred.astype(np.float32) * alpha),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+                roi_out = np.where(alpha > 0.0, blended, roi_rgb)
+                out[ry1:ry2, rx1:rx2] = roi_out
+                eff_alpha_full[ry1:ry2, rx1:rx2] = np.maximum(eff_alpha_full[ry1:ry2, rx1:rx2], alpha_2d)
     finally:
         if serialize:
             pro_model_manager.unload_session("erasediff_cond")

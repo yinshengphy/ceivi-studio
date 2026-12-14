@@ -359,6 +359,7 @@ export function analysisToAssets(res: AnalyzeResult): Partial<PhotoAiAssets> {
     wrinkleDelta: resolveAssetUrl(res.deltas?.wrinkleDelta),
     cleanBgPlate: resolveAssetUrl(res.cleanBgPlate),
     sculptFlow,
+    recommendedBeauty: res.recommendedBeauty ?? null,
     timingMs: res.timingMs,
   };
 }

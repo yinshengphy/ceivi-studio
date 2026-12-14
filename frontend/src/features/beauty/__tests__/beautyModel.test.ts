@@ -98,7 +98,7 @@ describe('features/beauty/beautyModel — one-tap bundle, personalized autoSlim,
     expect(getBeautyToolValue(recipe, noneTool)).toBe(0);
   });
 
-  it('supports BodySculpt-Pro body tools (智能美体 / 瘦臂 / 瘦腰 / 天鹅颈 / 长腿) cleanly', () => {
+  it('supports BodySculpt-Pro body tools (智能美体 / 瘦臂 / 瘦腰 / 天鹅颈 / 长腿) cleanly with bidirectional override tracking', () => {
     expect(BODY_TOOLS.map((t) => t.label)).toEqual(['无美体', '智能美体', '瘦臂', '瘦腰', '天鹅颈', '长腿']);
     const recipe = createDefaultRecipe();
     const armsTool = BODY_TOOLS.find((t) => t.id === 'slimArms')!;
@@ -108,9 +108,31 @@ describe('features/beauty/beautyModel — one-tap bundle, personalized autoSlim,
     applyBodyTool(recipe, legsTool, 45);
     expect(getBodyToolValue(recipe, armsTool)).toBe(65);
     expect(getBodyToolValue(recipe, legsTool)).toBe(45);
+    expect(recipe.bodyBg.body.autoTouched).toEqual(['slimArms', 'longLegs']);
     expect(isBodySculptActive(recipe)).toBe(true);
 
     applyBodyTool(recipe, BODY_TOOLS[0]!, 0);
     expect(isBodySculptActive(recipe)).toBe(false);
+    expect(recipe.bodyBg.body.autoTouched).toBeUndefined();
+  });
+
+  it('applies per-portrait recommendedBeauty (千人千面) when provided and falls back cleanly', () => {
+    const recipe = createDefaultRecipe();
+    const rec = {
+      'skin.neutralGray': 40,
+      'skin.smooth': 24,
+      'skin.whiten': 16,
+      'blemish.acne': 30,
+      'blemish.darkCircles': 0,
+      'blemish.nasolabial': 0,
+      'eyesTeeth.eyeBright': 25,
+      'eyesTeeth.teethWhiten': 0,
+      'liquify.autoSlim': 0,
+    };
+    applyBeautyAuto(recipe, 60, rec);
+    expect(recipe.portrait.global.skin.neutralGray).toBe(24);
+    expect(recipe.portrait.global.skin.whiten).toBe(10);
+    expect(recipe.portrait.global.eyesTeeth.teethWhiten).toBe(0);
+    expect(recipe.portrait.global.liquify.autoSlim).toBe(0);
   });
 });

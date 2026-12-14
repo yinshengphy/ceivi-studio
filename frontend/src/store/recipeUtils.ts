@@ -38,7 +38,13 @@ export function normalizeRecipe(input: unknown): EditRecipe {
     },
     bodyBg: {
       ...def.bodyBg,
+      body: {
+        ...def.bodyBg.body,
+        ...(r.bodyBg?.body ?? {}),
+        ...(r.bodyBg?.body?.autoTouched ? { autoTouched: [...r.bodyBg.body.autoTouched] } : {}),
+      },
       background: { ...def.bodyBg.background, ...(r.bodyBg?.background ?? {}) },
+      enhance: { ...def.bodyBg.enhance, ...(r.bodyBg?.enhance ?? {}) },
     },
     manual: { ...def.manual, ...(r.manual ?? {}), liquifyStrokes: [], eraseMaskDataUrl: null },
     beautyAuto: r.beautyAuto ? { amount: r.beautyAuto.amount ?? 0, touched: [...(r.beautyAuto.touched ?? [])] } : undefined,

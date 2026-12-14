@@ -92,4 +92,78 @@ describe('BeautyTab — 面部 / 美体 switcher, personalized 自然美颜 & Bo
     expect(useEditorStore.getState().history.present.bodyBg.body.autoShape).toBe(0);
     expect(container.querySelector('[data-testid="beauty-sub-dot-body"]')).toBeNull();
   });
+
+  it('syncs AI-linked 瘦脸 value directly onto the slider (instead of 0) and allows reducing cleanly to 0', () => {
+    const recipe = createDefaultRecipe();
+    recipe.beautyAuto = { amount: 60, touched: [] };
+    recipe.portrait.global.liquify.autoSlim = 60;
+    useEditorStore.setState({
+      history: createHistory(recipe, '自然美颜'),
+      activePhoto: {
+        ...useEditorStore.getState().activePhoto!,
+        aiAssets: {
+          status: 'ready',
+          faces: [
+            {
+              id: 'face_1',
+              label: '人脸 1',
+              role: 'female_adult',
+              bbox: [0.3, 0.2, 0.3, 0.3],
+              landmarks: [],
+              keyPoints: {},
+            },
+          ],
+          pose: null,
+          masks: {},
+          sculptFlow: {
+            faces: [
+              {
+                faceId: 'face_1',
+                cropBox: [0.2, 0.1, 0.5, 0.5],
+                gridSize: 48,
+                maxShifts: [0.07, 0.04, 0.025],
+                flowsI8B64: '',
+                childProb: 0.01,
+                elderProb: 0.0,
+                isChild: false,
+                femaleProb: 0.99,
+                faceShape: 'round',
+                yawAbs: 0.05,
+                autoWeights: { slimFace: 0.4, cheekbone: 0.15, bigEyes: 0.2 },
+              },
+            ],
+            body: null,
+            bgRevealMaskUrl: null,
+          },
+        },
+      },
+    });
+
+    act(() => {
+      root.render(React.createElement(BeautyTab));
+    });
+
+    // Click 瘦脸 chip
+    const slimBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('瘦脸')
+    );
+    expect(slimBtn).toBeDefined();
+    act(() => {
+      slimBtn!.click();
+    });
+
+    // Slider displays actual synced AI value: 60 * 0.40 = 24 (NOT 0!)
+    const sliderRole = container.querySelector('[data-testid="beauty-slider"] [role="slider"]') as HTMLDivElement | null;
+    expect(sliderRole).not.toBeNull();
+    expect(sliderRole!.getAttribute('aria-valuenow')).toBe('24');
+    expect(container.querySelector('[data-testid="beauty-auto-link-hint"]')?.textContent).toContain('AI 按脸型智能设定');
+
+    // Dragging/reducing 瘦脸 to 0 via Home key marks liquify.slimFace as touched & updates slider cleanly to 0
+    act(() => {
+      sliderRole!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(useEditorStore.getState().history.present.portrait.global.liquify.slimFace).toBe(0);
+    expect(useEditorStore.getState().history.present.beautyAuto?.touched).toContain('liquify.slimFace');
+    expect(sliderRole!.getAttribute('aria-valuenow')).toBe('0');
+  });
 });

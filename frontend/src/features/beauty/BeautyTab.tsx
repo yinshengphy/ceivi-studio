@@ -25,10 +25,12 @@ import {
   BODY_TOOLS,
   DEFAULT_AUTO_AMOUNT,
   DEFAULT_BODY_AUTO_AMOUNT,
-  getBeautyToolValue,
-  getBodyToolValue,
+  getEffectiveBodyToolValue,
+  getEffectiveFaceToolValue,
+  isBodyFieldOverridden,
   isBodySculptActive,
   isFaceBeautyActive,
+  isFaceFieldOverridden,
   type BeautyToolId,
   type BodyToolId,
 } from './beautyModel';
@@ -184,65 +186,77 @@ export const BeautyTab: React.FC = () => {
       : {};
 
   const faceChipItems: ToolChipItem[] = BEAUTY_TOOLS.map((tool) => {
-    const val = getBeautyToolValue(recipe, tool);
-    const linkedActive =
-      (tool.id === 'slimFace' && autoLinkedSlimPct > 0) ||
-      (tool.id === 'bigEyes' && autoLinkedEyesPct > 0);
+    const effVal = getEffectiveFaceToolValue(recipe, tool, autoLinkedSlimPct, autoLinkedEyesPct);
     return {
       id: tool.id,
       label: tool.label,
       icon: FACE_TOOL_ICONS[tool.id],
-      activeDot: tool.id === 'none' ? !faceActive : val > 0 || linkedActive,
+      activeDot: tool.id === 'none' ? !faceActive : effVal > 0,
     };
   });
 
-  const bodyChipItems: ToolChipItem[] = BODY_TOOLS.map((tool) => ({
-    id: tool.id,
-    label: tool.label,
-    icon: BODY_TOOL_ICONS[tool.id],
-    activeDot:
-      tool.id === 'bodyNone'
-        ? !bodyActive
-        : getBodyToolValue(recipe, tool) > 0 || (autoLinkedBodyMap[tool.id] ?? 0) > 0,
-  }));
+  const bodyChipItems: ToolChipItem[] = BODY_TOOLS.map((tool) => {
+    const effVal = getEffectiveBodyToolValue(recipe, tool, autoLinkedBodyMap);
+    return {
+      id: tool.id,
+      label: tool.label,
+      icon: BODY_TOOL_ICONS[tool.id],
+      activeDot: tool.id === 'bodyNone' ? !bodyActive : effVal > 0,
+    };
+  });
 
   const isFaceMode = subMode === 'face';
   const sliderLabel = isFaceMode ? activeFaceTool.label : activeBodyTool.label;
   const sliderValue = isFaceMode
-    ? getBeautyToolValue(recipe, activeFaceTool)
-    : getBodyToolValue(recipe, activeBodyTool);
+    ? getEffectiveFaceToolValue(recipe, activeFaceTool, autoLinkedSlimPct, autoLinkedEyesPct)
+    : getEffectiveBodyToolValue(recipe, activeBodyTool, autoLinkedBodyMap);
   const sliderDisabled = isFaceMode
     ? activeFaceTool.id === 'none'
     : activeBodyTool.id === 'bodyNone';
 
   let autoLinkHint: string | null = null;
-  if (isFaceMode && !missingFacesHint && autoSlimAmt > 0) {
-    if (activeFaceTool.id === 'slimFace') {
-      if (allChildFaces) {
-        autoLinkHint = '儿童/长辈自动保护中（默认不瘦脸 · 拖动滑块可手动微调）';
-      } else if (autoLinkedSlimPct > 0) {
+  if (isFaceMode && !missingFacesHint) {
+    if (
+      activeFaceTool.id === 'auto' &&
+      (recipe.beautyAuto?.amount ?? 0) > 0 &&
+      activePhoto?.aiAssets.recommendedBeauty
+    ) {
+      autoLinkHint = '已按肤色、肤质与五官定制千人千面方案';
+    } else if (autoSlimAmt > 0 && (activeFaceTool.id === 'slimFace' || activeFaceTool.id === 'bigEyes')) {
+      const fieldKey = activeFaceTool.id === 'slimFace' ? 'liquify.slimFace' : 'liquify.bigEyes';
+      const linkedPct = activeFaceTool.id === 'slimFace' ? autoLinkedSlimPct : autoLinkedEyesPct;
+      const overridden = isFaceFieldOverridden(recipe, fieldKey);
+      if (allChildFaces && !overridden) {
+        autoLinkHint = `儿童/长辈自动保护中（默认 0 · 向右拖动可手动微调）`;
+      } else if (!overridden && linkedPct > 0) {
+        autoLinkHint = 'AI 按脸型智能设定（向左可减弱至 0，向右可增强）';
+      } else if (overridden) {
         autoLinkHint =
-          sliderValue > 0
-            ? `自然美颜联动 +${autoLinkedSlimPct} · 已叠加手动微调 +${sliderValue}`
-            : `已由自然美颜智能联动（+${autoLinkedSlimPct} · 拖动滑块可继续微调）`;
-      }
-    } else if (activeFaceTool.id === 'bigEyes') {
-      if (allChildFaces) {
-        autoLinkHint = '儿童/长辈自动保护中（默认不大眼 · 拖动滑块可手动微调）';
-      } else if (autoLinkedEyesPct > 0) {
-        autoLinkHint =
-          sliderValue > 0
-            ? `自然美颜联动 +${autoLinkedEyesPct} · 已叠加手动微调 +${sliderValue}`
-            : `已由自然美颜智能联动（+${autoLinkedEyesPct} · 拖动滑块可继续微调）`;
+          sliderValue === 0
+            ? '已手动关闭（点「无美颜」或重新开启自然美颜可恢复）'
+            : '已按当前滑块数值生效（独立于自然美颜）';
       }
     }
-  } else if (!isFaceMode && !missingBodyHint && autoShapeAmt > 0 && activeBodyTool.id !== 'autoShape') {
+  } else if (!isFaceMode && !missingBodyHint && autoShapeAmt > 0 && activeBodyTool.field && activeBodyTool.field !== 'autoShape') {
     const linkedBodyPct = autoLinkedBodyMap[activeBodyTool.id] ?? 0;
-    if (linkedBodyPct > 0) {
+    const overridden = isBodyFieldOverridden(recipe, activeBodyTool.field);
+    const visKeyMap: Record<string, keyof NonNullable<typeof sb>['visibility']> = {
+      slimArms: 'arms',
+      slimWaist: 'waist',
+      swanNeck: 'neck',
+      longLegs: 'legs',
+    };
+    const visKey = visKeyMap[activeBodyTool.id];
+    const partVis = visKey && sb?.visibility ? sb.visibility[visKey] : 1;
+    if (sb?.subjectProtected && !overridden) {
+      autoLinkHint = '儿童/长辈自动保护中（默认 0 · 向右拖动可手动微调）';
+    } else if (!overridden && linkedBodyPct > 0) {
+      autoLinkHint = 'AI 按身形智能设定（向左可减弱至 0，向右可增强）';
+    } else if (!overridden && sb && partVis < 0.35) {
+      autoLinkHint = '当前构图未露出该部位（默认 0 · 可手动微调）';
+    } else if (overridden) {
       autoLinkHint =
-        sliderValue > 0
-          ? `智能美体联动 +${linkedBodyPct} · 已叠加手动微调 +${sliderValue}`
-          : `已由智能美体联动（+${linkedBodyPct} · 拖动滑块可继续微调）`;
+        sliderValue === 0 ? '已手动关闭该部位塑形' : '已按当前滑块数值生效（独立于智能美体）';
     }
   }
 

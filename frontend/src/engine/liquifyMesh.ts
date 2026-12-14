@@ -241,22 +241,31 @@ function buildFaceWarpOps(
   settings: PortraitSettings,
   aspect: number,
   ops: WarpOp[],
-  skipNeuralFace: boolean = false
+  skipNeuralFace: boolean = false,
+  faceTouched?: ReadonlySet<string>
 ): void {
   const a = extractFaceAnchors(face);
   const lq = settings.liquify;
   const auto = skipNeuralFace ? 0 : (lq.autoSlim || 0) / 100;
+  const slimOverridden = Boolean(faceTouched?.has('liquify.slimFace'));
+  const eyesOverridden = Boolean(faceTouched?.has('liquify.bigEyes'));
 
-  const slimFace = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.slimFace / 100 + auto * 0.55));
-  const narrowFace = Math.max(-1, Math.min(1, lq.narrowFace / 100 + auto * 0.2));
-  const smallFace = Math.max(-1, Math.min(1, lq.smallFace / 100 + auto * 0.2));
-  const jawline = Math.max(-1, Math.min(1, lq.jawline / 100 + auto * 0.4));
+  const slimFace = skipNeuralFace
+    ? 0
+    : Math.max(-1, Math.min(1, slimOverridden ? lq.slimFace / 100 : lq.slimFace / 100 + auto * 0.36));
+  const narrowFace = Math.max(-1, Math.min(1, lq.narrowFace / 100 + (slimOverridden ? 0 : auto * 0.14)));
+  const smallFace = Math.max(-1, Math.min(1, lq.smallFace / 100 + (slimOverridden ? 0 : auto * 0.14)));
+  const jawline = Math.max(-1, Math.min(1, lq.jawline / 100 + (slimOverridden ? 0 : auto * 0.28)));
   const chinLength = lq.chinLength / 100;
-  const cheekbone = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.cheekbone / 100 + auto * 0.25));
+  const cheekbone = skipNeuralFace
+    ? 0
+    : Math.max(-1, Math.min(1, lq.cheekbone / 100 + (slimOverridden ? 0 : auto * 0.16)));
   const temple = lq.temple / 100;
   const forehead = lq.forehead / 100;
 
-  const bigEyes = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.bigEyes / 100 + auto * 0.2));
+  const bigEyes = skipNeuralFace
+    ? 0
+    : Math.max(-1, Math.min(1, eyesOverridden ? lq.bigEyes / 100 : lq.bigEyes / 100 + auto * 0.16));
   const eyeDistance = lq.eyeDistance / 100;
   const eyeTilt = lq.eyeTilt / 100;
   const lowerEyelid = lq.lowerEyelid / 100;
@@ -705,12 +714,21 @@ function buildBodyWarpOps(
   skipNeuralBody: boolean = false
 ): void {
   const auto = skipNeuralBody ? 0 : (body.autoShape || 0) / 100;
+  const touched = new Set(body.autoTouched ?? []);
   const slimBody = Math.max(-1, Math.min(1, body.slimBody / 100 + auto * 0.35));
-  const longLegs = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.longLegs / 100 + auto * 0.45));
-  const slimWaist = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.slimWaist / 100 + auto * 0.55));
-  const slimArms = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.slimArms / 100 + auto * 0.3));
+  const longLegs = skipNeuralBody
+    ? 0
+    : Math.max(0, Math.min(1, touched.has('longLegs') ? body.longLegs / 100 : body.longLegs / 100 + auto * 0.45));
+  const slimWaist = skipNeuralBody
+    ? 0
+    : Math.max(0, Math.min(1, touched.has('slimWaist') ? body.slimWaist / 100 : body.slimWaist / 100 + auto * 0.55));
+  const slimArms = skipNeuralBody
+    ? 0
+    : Math.max(0, Math.min(1, touched.has('slimArms') ? body.slimArms / 100 : body.slimArms / 100 + auto * 0.3));
   const smallHead = Math.max(0, Math.min(1, body.smallHead / 100 + auto * 0.2));
-  const swanNeck = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.swanNeck / 100 + auto * 0.25));
+  const swanNeck = skipNeuralBody
+    ? 0
+    : Math.max(0, Math.min(1, touched.has('swanNeck') ? body.swanNeck / 100 : body.swanNeck / 100 + auto * 0.25));
 
   if (
     Math.abs(slimBody) < 1e-3 &&
@@ -1251,12 +1269,12 @@ interface CompiledNeuralSculpt {
 /**
  * Resolve effective personalized FaceSculpt-Pro auto weights (at `autoSlim = 100`) for one face.
  *
- * Strategy:
+ * Strategy (true per-person differentiation):
  *   - Strict child (`isChild === true`) & elder (`elderProb >= 0.45`) restraint: strictly 0.0.
- *   - Adult male (`femaleProb < 0.5`): restrained jawline definition (`0.10..0.18`), zero cheekbone/eyes.
- *   - Adult female (`femaleProb >= 0.5`): blends neural `autoWeights` with a face-shape-aware natural
- *     editorial baseline so 3/4 side-profile or `long` faces (where raw regression outputs ~0.025)
- *     still receive visible, flattering jawline & cheekbone-coupled refinement.
+ *   - Adult male (`femaleProb < 0.5`): restrained jawline definition (`0.06..0.16`), zero cheekbone/eyes.
+ *   - Adult female (`femaleProb >= 0.5`): trusts per-face neural `autoWeights` with a light,
+ *     face-shape-differentiated floor (slim oval/long/heart stay delicate `0.14..0.16`; fuller
+ *     round/square rise to `0.28..0.30`) plus gentle 3/4 side-profile yaw recovery (`yawAbs > 0.22`).
  */
 export function resolveEffectiveAutoFaceWeights(sf: SculptFlowFaceItem): {
   slimFace: number;
@@ -1270,43 +1288,51 @@ export function resolveEffectiveAutoFaceWeights(sf: SculptFlowFaceItem): {
   const isFemale = (sf.femaleProb ?? 0.5) >= 0.5;
   if (!isFemale) {
     return {
-      slimFace: Math.min(0.18, Math.max(0.10, aw.slimFace || 0)),
+      slimFace: Math.min(0.16, Math.max(0.06, aw.slimFace || 0)),
       cheekbone: 0,
       bigEyes: 0,
     };
   }
-  let baseSlim = 0.38;
-  let baseCheek = 0.16;
-  let baseEyes = 0.18;
+  let floorSlim = 0.16;
+  let floorCheek = 0.08;
+  let floorEyes = 0.12;
   switch (sf.faceShape) {
     case 'round':
+      floorSlim = 0.28;
+      floorCheek = 0.10;
+      floorEyes = 0.14;
+      break;
     case 'square':
-      baseSlim = 0.50;
-      baseCheek = 0.22;
-      baseEyes = 0.22;
+      floorSlim = 0.30;
+      floorCheek = 0.14;
+      floorEyes = 0.12;
       break;
     case 'diamond':
-      baseSlim = 0.42;
-      baseCheek = 0.30;
-      baseEyes = 0.20;
+      floorSlim = 0.22;
+      floorCheek = 0.20;
+      floorEyes = 0.12;
       break;
     case 'long':
-      baseSlim = 0.36;
-      baseCheek = 0.14;
-      baseEyes = 0.18;
+      floorSlim = 0.14;
+      floorCheek = 0.08;
+      floorEyes = 0.12;
       break;
     case 'heart':
     case 'oval':
     default:
-      baseSlim = 0.38;
-      baseCheek = 0.16;
-      baseEyes = 0.18;
+      floorSlim = 0.16;
+      floorCheek = 0.08;
+      floorEyes = 0.12;
       break;
   }
+  // Gentle side-profile recovery where regression under-predicts jawline curvature at high yaw
+  const yawAbs = Math.max(0, sf.yawAbs ?? 0);
+  const yawBoost = Math.max(0, Math.min(0.12, (yawAbs - 0.22) * 0.6));
+
   return {
-    slimFace: Math.min(0.68, Math.max(baseSlim, aw.slimFace || 0)),
-    cheekbone: Math.min(0.45, Math.max(baseCheek, Math.max(0, aw.cheekbone || 0))),
-    bigEyes: Math.min(0.35, Math.max(baseEyes, aw.bigEyes || 0)),
+    slimFace: Math.min(0.65, Math.max(floorSlim + yawBoost, aw.slimFace || 0)),
+    cheekbone: Math.min(0.42, Math.max(floorCheek, Math.max(0, aw.cheekbone || 0))),
+    bigEyes: Math.min(0.32, Math.max(floorEyes, aw.bigEyes || 0)),
   };
 }
 
@@ -1317,6 +1343,10 @@ function compileNeuralSculpt(
 ): CompiledNeuralSculpt {
   const empty: CompiledNeuralSculpt = { faces: [], body: null, hasAny: false };
   if (!sculptFlow) return empty;
+
+  const faceTouched = new Set(recipe.beautyAuto?.touched ?? []);
+  const slimOverridden = faceTouched.has('liquify.slimFace');
+  const eyesOverridden = faceTouched.has('liquify.bigEyes');
 
   const activeFaces: ActiveNeuralFace[] = [];
   for (const sf of sculptFlow.faces || []) {
@@ -1332,11 +1362,16 @@ function compileNeuralSculpt(
     const autoEyesW = autoAmt * effAuto.bigEyes;
 
     const manualSlim = (lq.slimFace || 0) / 100;
+    const manualEyes = (lq.bigEyes || 0) / 100;
+    // Once user touches 瘦脸 / 大眼, slider acts as exact target strength (allowing smooth reduction down to 0)
+    const wSlim = Math.max(-1, Math.min(1, slimOverridden ? manualSlim : manualSlim + autoSlimW));
     const coupledCheek =
       Math.abs(lq.cheekbone || 0) < 1e-4 && manualSlim > 0 ? manualSlim * 0.3 : 0;
-    const wSlim = Math.max(-1, Math.min(1, manualSlim + autoSlimW));
-    const wCheek = Math.max(-1, Math.min(1, (lq.cheekbone || 0) / 100 + coupledCheek + autoCheekW));
-    const wEyes = Math.max(-1, Math.min(1, (lq.bigEyes || 0) / 100 + autoEyesW));
+    const wCheek = Math.max(
+      -1,
+      Math.min(1, (lq.cheekbone || 0) / 100 + coupledCheek + (slimOverridden ? 0 : autoCheekW))
+    );
+    const wEyes = Math.max(-1, Math.min(1, eyesOverridden ? manualEyes : manualEyes + autoEyesW));
     if (Math.abs(wSlim) < 1e-4 && Math.abs(wCheek) < 1e-4 && Math.abs(wEyes) < 1e-4) {
       continue;
     }
@@ -1349,13 +1384,43 @@ function compileNeuralSculpt(
   const sb = sculptFlow.body;
   if (sb && sb.gridSize >= 4 && sb.flowsI8B64) {
     const b = recipe.bodyBg.body;
+    const bodyTouched = new Set(b.autoTouched ?? []);
     const autoAmt = Math.max(0, Math.min(1, (b.autoShape || 0) / 100));
-    const wArms = Math.max(-1, Math.min(1, (b.slimArms || 0) / 100 + autoAmt * (sb.autoWeights?.slimArms ?? 0)));
-    const wWaist = Math.max(-1, Math.min(1, (b.slimWaist || 0) / 100 + autoAmt * (sb.autoWeights?.slimWaist ?? 0)));
-    const wNeck = Math.max(-1, Math.min(1, (b.swanNeck || 0) / 100 + autoAmt * (sb.autoWeights?.swanNeck ?? 0)));
+    const wArms = Math.max(
+      -1,
+      Math.min(
+        1,
+        bodyTouched.has('slimArms')
+          ? (b.slimArms || 0) / 100
+          : (b.slimArms || 0) / 100 + autoAmt * (sb.autoWeights?.slimArms ?? 0)
+      )
+    );
+    const wWaist = Math.max(
+      -1,
+      Math.min(
+        1,
+        bodyTouched.has('slimWaist')
+          ? (b.slimWaist || 0) / 100
+          : (b.slimWaist || 0) / 100 + autoAmt * (sb.autoWeights?.slimWaist ?? 0)
+      )
+    );
+    const wNeck = Math.max(
+      -1,
+      Math.min(
+        1,
+        bodyTouched.has('swanNeck')
+          ? (b.swanNeck || 0) / 100
+          : (b.swanNeck || 0) / 100 + autoAmt * (sb.autoWeights?.swanNeck ?? 0)
+      )
+    );
     const longLegsStrength = Math.max(
       0,
-      Math.min(1, (b.longLegs || 0) / 100 + autoAmt * (sb.legParams?.autoLongLegs ?? 0))
+      Math.min(
+        1,
+        bodyTouched.has('longLegs')
+          ? (b.longLegs || 0) / 100
+          : (b.longLegs || 0) / 100 + autoAmt * (sb.legParams?.autoLongLegs ?? 0)
+      )
     );
     if (
       Math.abs(wArms) > 1e-4 ||
@@ -1485,11 +1550,12 @@ export function collectWarpOps(
   const ops: WarpOp[] = [];
   const neuralFaceIds = new Set((sculptFlow?.faces ?? []).map((f) => f.faceId));
   const hasNeuralBody = Boolean(sculptFlow?.body);
+  const faceTouched = new Set(recipe.beautyAuto?.touched ?? []);
 
   // Multi-face traversal with per-face overrides!
   for (const face of faces) {
     const resolved = resolvePortraitForFace(recipe.portrait, face.id);
-    buildFaceWarpOps(face, resolved, aspect, ops, neuralFaceIds.has(face.id));
+    buildFaceWarpOps(face, resolved, aspect, ops, neuralFaceIds.has(face.id), faceTouched);
   }
 
   // Body reshaping (neural BodySculpt-Pro handles slimArms/slimWaist/swanNeck/longLegs when active)

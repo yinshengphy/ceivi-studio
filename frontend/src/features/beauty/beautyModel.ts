@@ -133,6 +133,16 @@ export const BODY_TOOLS: BodyTool[] = [
 const ALL_BODY_FIELDS: BodyField[] = ['autoShape', 'slimArms', 'slimWaist', 'swanNeck', 'longLegs'];
 
 export const DEFAULT_BODY_AUTO_AMOUNT = 60;
+/** Gentle initial auto body sculpt strength applied automatically during AI 一键精修 (adult visible body only). */
+export const DEFAULT_AUTO_BODY_INITIAL = 55;
+
+export function isFaceFieldOverridden(recipe: EditRecipe, field: BeautyField): boolean {
+  return Boolean(recipe.beautyAuto?.touched?.includes(field));
+}
+
+export function isBodyFieldOverridden(recipe: EditRecipe, field: BodyField): boolean {
+  return Boolean(recipe.bodyBg.body.autoTouched?.includes(field));
+}
 
 export function getPortraitField(p: PortraitSettings, field: BeautyField): number {
   const [group, key] = field.split('.') as [keyof PortraitSettings, string];
@@ -177,27 +187,42 @@ export function clearAllBodySculpt(recipe: EditRecipe): void {
   for (const field of ALL_BODY_FIELDS) {
     setBodyField(recipe.bodyBg.body, field, 0);
   }
+  delete recipe.bodyBg.body.autoTouched;
 }
 
-/** Mutating (immer draft friendly): set one-tap amount and re-drive untouched fields. */
-export function applyBeautyAuto(recipe: EditRecipe, amount: number): void {
+/** Mutating (immer draft friendly): set one-tap amount and re-drive untouched fields using per-portrait recommendations when available. */
+export function applyBeautyAuto(
+  recipe: EditRecipe,
+  amount: number,
+  recommendedBeauty?: Record<string, number> | null
+): void {
   const auto = ensureAuto(recipe);
   auto.amount = Math.max(0, Math.min(100, Math.round(amount)));
   const touched = new Set(auto.touched);
   for (const field of Object.keys(BEAUTY_BUNDLE) as AutoBeautyField[]) {
     if (touched.has(field)) continue;
-    setPortraitField(recipe.portrait.global, field, (BEAUTY_BUNDLE[field] * auto.amount) / 100);
+    const recVal = recommendedBeauty?.[field];
+    const baseVal =
+      typeof recVal === 'number' && Number.isFinite(recVal)
+        ? Math.max(0, Math.min(100, recVal))
+        : BEAUTY_BUNDLE[field];
+    setPortraitField(recipe.portrait.global, field, (baseVal * auto.amount) / 100);
   }
 }
 
 /** Mutating: set an individual facial beauty tool value; marks its fields as user-touched. */
-export function applyBeautyTool(recipe: EditRecipe, tool: BeautyTool, value: number): void {
+export function applyBeautyTool(
+  recipe: EditRecipe,
+  tool: BeautyTool,
+  value: number,
+  recommendedBeauty?: Record<string, number> | null
+): void {
   if (tool.id === 'none') {
     clearAllBeauty(recipe);
     return;
   }
   if (!tool.field) {
-    applyBeautyAuto(recipe, value);
+    applyBeautyAuto(recipe, value, recommendedBeauty);
     return;
   }
   const auto = ensureAuto(recipe);
@@ -217,6 +242,14 @@ export function applyBodyTool(recipe: EditRecipe, tool: BodyTool, value: number)
     return;
   }
   setBodyField(recipe.bodyBg.body, tool.field, value);
+  if (tool.field !== 'autoShape') {
+    const touched = recipe.bodyBg.body.autoTouched ?? [];
+    if (!touched.includes(tool.field)) {
+      recipe.bodyBg.body.autoTouched = [...touched, tool.field];
+    }
+  } else if (Math.round(value) === 0 && !isBodySculptActive(recipe)) {
+    delete recipe.bodyBg.body.autoTouched;
+  }
 }
 
 export function getBeautyToolValue(recipe: EditRecipe, tool: BeautyTool): number {
@@ -225,9 +258,49 @@ export function getBeautyToolValue(recipe: EditRecipe, tool: BeautyTool): number
   return getPortraitField(recipe.portrait.global, tool.field);
 }
 
+/**
+ * Effective slider value for facial beauty tools: when 瘦脸 / 大眼 is still driven by
+ * 自然美颜 (not yet manually touched), returns the live AI-linked value directly so the
+ * slider visually syncs and allows smooth bidirectional adjustment (left to 0, right to 100).
+ */
+export function getEffectiveFaceToolValue(
+  recipe: EditRecipe,
+  tool: BeautyTool,
+  autoLinkedSlimPct: number,
+  autoLinkedEyesPct: number
+): number {
+  const raw = getBeautyToolValue(recipe, tool);
+  if (tool.id === 'slimFace' && !isFaceFieldOverridden(recipe, 'liquify.slimFace') && autoLinkedSlimPct > 0) {
+    return Math.min(100, Math.round(raw + autoLinkedSlimPct));
+  }
+  if (tool.id === 'bigEyes' && !isFaceFieldOverridden(recipe, 'liquify.bigEyes') && autoLinkedEyesPct > 0) {
+    return Math.min(100, Math.round(raw + autoLinkedEyesPct));
+  }
+  return raw;
+}
+
 export function getBodyToolValue(recipe: EditRecipe, tool: BodyTool): number {
   if (tool.id === 'bodyNone' || !tool.field) return 0;
   return getBodyField(recipe.bodyBg.body, tool.field);
+}
+
+/**
+ * Effective slider value for body sculpt tools: when 瘦臂 / 瘦腰 / 天鹅颈 / 长腿 is driven
+ * by 智能美体 (not yet manually touched), shows the actual AI-linked strength directly on
+ * the slider so dragging left cleanly reduces/disables it to 0.
+ */
+export function getEffectiveBodyToolValue(
+  recipe: EditRecipe,
+  tool: BodyTool,
+  autoLinkedBodyMap: Partial<Record<BodyToolId, number>>
+): number {
+  const raw = getBodyToolValue(recipe, tool);
+  if (!tool.field || tool.field === 'autoShape') return raw;
+  const linked = autoLinkedBodyMap[tool.id] ?? 0;
+  if (!isBodyFieldOverridden(recipe, tool.field) && linked > 0) {
+    return Math.min(100, Math.round(raw + linked));
+  }
+  return raw;
 }
 
 export function isFaceBeautyActive(recipe: EditRecipe): boolean {

@@ -150,6 +150,22 @@ export function diffRecipes(a: EditRecipe, b: EditRecipe): RecipeDiffItem[] {
         from: String(Math.round(va)),
         to: String(Math.round(vb)),
       });
+    } else if (
+      item.group === 'liquify' &&
+      (item.key === 'slimFace' || item.key === 'bigEyes') &&
+      (a.portrait.global.liquify.autoSlim > 0 || b.portrait.global.liquify.autoSlim > 0)
+    ) {
+      const fk = `liquify.${item.key}`;
+      const ta = Boolean(a.beautyAuto?.touched?.includes(fk));
+      const tb = Boolean(b.beautyAuto?.touched?.includes(fk));
+      if (ta !== tb) {
+        diffs.push({
+          category: '美颜',
+          label: item.label,
+          from: ta ? String(Math.round(va)) : '智能联动',
+          to: tb ? String(Math.round(vb)) : '智能联动',
+        });
+      }
     }
   }
 
@@ -164,6 +180,20 @@ export function diffRecipes(a: EditRecipe, b: EditRecipe): RecipeDiffItem[] {
         from: String(Math.round(va)),
         to: String(Math.round(vb)),
       });
+    } else if (
+      item.key !== 'autoShape' &&
+      (a.bodyBg.body.autoShape > 0 || b.bodyBg.body.autoShape > 0)
+    ) {
+      const ta = Boolean(a.bodyBg.body.autoTouched?.includes(String(item.key)));
+      const tb = Boolean(b.bodyBg.body.autoTouched?.includes(String(item.key)));
+      if (ta !== tb) {
+        diffs.push({
+          category: '美体',
+          label: item.label,
+          from: ta ? String(Math.round(va)) : '智能联动',
+          to: tb ? String(Math.round(vb)) : '智能联动',
+        });
+      }
     }
   }
 
@@ -281,6 +311,12 @@ export function recipesEqual(a: EditRecipe, b: EditRecipe): boolean {
     return false;
   }
   if (Math.round(a.beautyAuto?.amount ?? 0) !== Math.round(b.beautyAuto?.amount ?? 0)) {
+    return false;
+  }
+  if (JSON.stringify(a.beautyAuto?.touched ?? []) !== JSON.stringify(b.beautyAuto?.touched ?? [])) {
+    return false;
+  }
+  if (JSON.stringify(a.bodyBg.body.autoTouched ?? []) !== JSON.stringify(b.bodyBg.body.autoTouched ?? [])) {
     return false;
   }
   if (JSON.stringify(a.geometry) !== JSON.stringify(b.geometry)) {

@@ -185,6 +185,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "heavy_erase": True,
         "cudnn_conv_use_max_workspace": False,
         "enable_cpu_mem_arena": False,
+        "graph_optimization_level": "basic",
         "estimated_vram_mb": 720,
         "arena_limit_mb": 1800,
         "filename": "objectclear_cond.fp16.onnx",
@@ -459,6 +460,7 @@ class ProModelManager:
             inter_threads=1,
             is_cuda=use_cuda,
             enable_cpu_mem_arena=spec.get("enable_cpu_mem_arena"),
+            graph_optimization_level=spec.get("graph_optimization_level"),
         )
         if use_cuda:
             spec_arena = spec.get("arena_limit_mb")

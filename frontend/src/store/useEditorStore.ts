@@ -26,6 +26,7 @@ import {
   clearAllBeauty,
   clearAllBodySculpt,
   DEFAULT_AUTO_AMOUNT,
+  DEFAULT_AUTO_BODY_INITIAL,
   isBeautyActive,
   isBodySculptActive,
   isFaceBeautyActive,
@@ -433,6 +434,19 @@ function syncPhotoClarityWithRecipe(
   };
 }
 
+function shouldAutoEnableBodySculpt(aiAssets?: PhotoAiAssets | null): boolean {
+  const sb = aiAssets?.sculptFlow?.body;
+  if (!sb || sb.subjectProtected) return false;
+  const aw = sb.autoWeights;
+  const maxW = Math.max(
+    aw?.slimArms ?? 0,
+    aw?.slimWaist ?? 0,
+    aw?.swanNeck ?? 0,
+    sb.legParams?.autoLongLegs ?? aw?.longLegs ?? 0
+  );
+  return maxW > 0.03;
+}
+
 function hydrateAiAssetsFromTask(task: TaskDetail): {
   aiAssets: PhotoAiAssets;
   mattingStatus: 'idle' | 'loading' | 'ready' | 'error';
@@ -727,13 +741,17 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
 
     const bestPreset = photo.aiRecommendedPresets![0];
     const hasFace = (photo.aiAssets.faces?.length ?? 0) > 0;
+    const autoBodyReady = shouldAutoEnableBodySculpt(photo.aiAssets);
     const stepLabel = `AI 一键精修 · ${bestPreset.name}`;
 
     get().mutateRecipe(
       (draft) => {
         syncPresetSlidersToRecipe(draft, bestPreset, 100, photo.stats);
         if (hasFace) {
-          applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+          applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT, photo.aiAssets.recommendedBeauty);
+        }
+        if (autoBodyReady) {
+          draft.bodyBg.body.autoShape = DEFAULT_AUTO_BODY_INITIAL;
         }
         if (photo.clarityEnabled) {
           draft.bodyBg.enhance.clarityEnabled = true;
@@ -744,7 +762,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       'autoRetouch'
     );
 
-    if (hasFace) {
+    if (hasFace && autoBodyReady) {
+      get().triggerEffectFeedback(`已自动精修 · ${bestPreset.name}`);
+      get().addToast('success', `已自动应用 AI 一键精修（${bestPreset.name} + 自然美颜·智能美体）· 可随时撤销`);
+    } else if (hasFace) {
       get().triggerEffectFeedback(`已自动精修 · ${bestPreset.name}`);
       get().addToast('success', `已自动应用 AI 一键精修（${bestPreset.name} + 自然美颜）· 可随时撤销`);
     } else {
@@ -2154,9 +2175,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // -----------------------------------------------------------------------
 
     setBeautyToolValue(tool, value) {
+      const recBeauty = get().activePhoto?.aiAssets.recommendedBeauty;
       get().mutateRecipe(
         (draft) => {
-          applyBeautyTool(draft, tool, value);
+          applyBeautyTool(draft, tool, value, recBeauty);
           // If one-tap beauty overwrote untouched fields, clear stale preset beauty deltas for them
           // so switching presets or reverting to 原图 preserves the one-tap beauty values cleanly.
           if (tool.id === 'auto' && draft.preset.appliedBeauty) {
@@ -2404,12 +2426,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             : undefined;
         if (bestRecommended) {
           const hasFace = (preCheckPhoto.aiAssets.faces?.length ?? 0) > 0;
+          const autoBodyReady = shouldAutoEnableBodySculpt(preCheckPhoto.aiAssets);
           const stepLabel = `AI 一键精修 · ${bestRecommended.name}`;
           get().mutateRecipe(
             (draft) => {
               syncPresetSlidersToRecipe(draft, bestRecommended, 100, preCheckPhoto.stats);
               if (hasFace) {
-                applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+                applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT, preCheckPhoto.aiAssets.recommendedBeauty);
+              }
+              if (autoBodyReady && !isBodySculptActive(draft)) {
+                draft.bodyBg.body.autoShape = DEFAULT_AUTO_BODY_INITIAL;
               }
             },
             true,
@@ -2417,7 +2443,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           );
 
           platform.haptic('success');
-          if (hasFace) {
+          if (hasFace && autoBodyReady) {
+            get().triggerEffectFeedback(`AI 精修 · ${bestRecommended.name}`);
+            get().addToast(
+              'success',
+              `已应用 AI 一键精修（${bestRecommended.name} + 自然美颜·智能美体）`
+            );
+          } else if (hasFace) {
             get().triggerEffectFeedback(`AI 精修 · ${bestRecommended.name}`);
             get().addToast(
               'success',
@@ -2537,7 +2569,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             draft.preset.appliedAiLut = res.aiLutDataUrl ? true : undefined;
 
             if (hasFace) {
-              applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT);
+              applyBeautyAuto(draft, DEFAULT_AUTO_AMOUNT, latestPhoto.aiAssets.recommendedBeauty);
+            }
+            if (shouldAutoEnableBodySculpt(latestPhoto.aiAssets) && !isBodySculptActive(draft)) {
+              draft.bodyBg.body.autoShape = DEFAULT_AUTO_BODY_INITIAL;
             }
           },
           true,

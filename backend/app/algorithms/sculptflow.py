@@ -382,12 +382,268 @@ def _estimate_anatomical_bone_channels(
     return ch * np.clip(person_512 * 1.2, 0.0, 1.0)[None]
 
 
+def _vis_gate(vis: float) -> float:
+    """Smooth visibility gate: below 0.35 -> 0.0 (out of frame / occluded), ramp 0.35..0.65 -> 0..1."""
+    if vis < 0.35:
+        return 0.0
+    return float(np.clip((vis - 0.35) / 0.30, 0.0, 1.0))
+
+
+def apply_body_safety_gating(
+    auto_weights: Dict[str, float],
+    visibility: Dict[str, float],
+    leg_params: Optional[Dict[str, float]] = None,
+    face_attrs: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, float], float, bool]:
+    """Apply age/gender protection + anatomical visibility gating + natural editorial caps to BodySculpt autoWeights.
+
+    Returns `(gated_auto_weights, gated_auto_long_legs, subject_protected)`.
+    """
+    subject_protected = False
+    is_male_primary = False
+    if face_attrs:
+        pf = face_attrs[0]
+        is_child = bool(pf.get("isChild")) or float(pf.get("childProb", 0.0)) >= CHILD_PROB_THRESHOLD
+        is_elder = float(pf.get("elderProb", 0.0)) >= 0.45
+        if is_child or is_elder:
+            subject_protected = True
+        elif float(pf.get("femaleProb", 1.0)) < 0.50:
+            is_male_primary = True
+
+    if subject_protected:
+        zero_w = {"slimArms": 0.0, "slimWaist": 0.0, "swanNeck": 0.0, "longLegs": 0.0}
+        return zero_w, 0.0, True
+
+    g_arms = _vis_gate(float(visibility.get("arms", 0.0)))
+    g_waist = _vis_gate(float(visibility.get("waist", 0.0)))
+    g_neck = _vis_gate(float(visibility.get("neck", 0.0)))
+    g_legs = _vis_gate(float(visibility.get("legs", 0.0)))
+
+    # Prevent lower-torso distortion on half-body portraits when leg vertical span is insufficient
+    if leg_params is not None:
+        yp = float(leg_params.get("yPelvis", 0.5))
+        ya = float(leg_params.get("yAnkle", 0.5))
+        if (ya - yp) < 0.12 or yp >= 0.85:
+            g_legs = 0.0
+
+    raw_arms = float(np.clip(auto_weights.get("slimArms", 0.0), 0.0, 1.0)) * g_arms
+    raw_waist = float(np.clip(auto_weights.get("slimWaist", 0.0), 0.0, 1.0)) * g_waist
+    raw_neck = float(np.clip(auto_weights.get("swanNeck", 0.0), 0.0, 1.0)) * g_neck
+    raw_legs = float(np.clip(auto_weights.get("longLegs", 0.0), 0.0, 1.0)) * g_legs
+
+    if is_male_primary:
+        w_arms = 0.0
+        w_neck = 0.0
+        w_waist = min(raw_waist, 0.12)
+        w_legs = min(raw_legs, 0.14)
+    else:
+        w_arms = min(raw_arms, 0.36)
+        w_waist = min(raw_waist, 0.38)
+        w_neck = min(raw_neck, 0.30)
+        w_legs = min(raw_legs, 0.32)
+
+    gated = {
+        "slimArms": round(w_arms, 4),
+        "slimWaist": round(w_waist, 4),
+        "swanNeck": round(w_neck, 4),
+        "longLegs": round(w_legs, 4),
+    }
+    return gated, round(w_legs, 4), False
+
+
+def _lerp_clamp(val: float, x0: float, x1: float, y0: float, y1: float) -> float:
+    t = float(np.clip((val - x0) / max(1e-6, x1 - x0), 0.0, 1.0))
+    return float(y0 + t * (y1 - y0))
+
+
+def _match_hw_2d(arr: Optional[np.ndarray], h: int, w: int) -> Optional[np.ndarray]:
+    if arr is None:
+        return None
+    if arr.shape[0] == h and arr.shape[1] == w:
+        return arr
+    return cv2.resize(arr.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _match_hw_rgb(arr: np.ndarray, h: int, w: int) -> np.ndarray:
+    if arr.shape[0] == h and arr.shape[1] == w:
+        return arr
+    return cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+
+
+def compute_recommended_beauty(
+    work_rgb: np.ndarray,
+    masks_f: Dict[str, np.ndarray],
+    neutral_gray_u8: np.ndarray,
+    blemish_rgb_u8: np.ndarray,
+    wrinkle_rgb_u8: np.ndarray,
+    sculpt_faces: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """Compute true per-portrait recommended beauty values (at `自然美颜 = 100` scale) from
+    actual neural outputs: Parse-Pro-Max semantic masks + RetouchNet-Commercial residuals +
+    FaceSculpt-Pro age/gender attributes. Runs in <5 ms on CPU with zero extra VRAM.
+    """
+    h, w = work_rgb.shape[:2]
+    lab = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2LAB)
+    lab_L = lab[:, :, 0].astype(np.float32)
+    lab_b = lab[:, :, 2].astype(np.float32)
+
+    ng_rgb = _match_hw_rgb(neutral_gray_u8, h, w)
+    bl_rgb = _match_hw_rgb(blemish_rgb_u8, h, w)
+    wr_rgb = _match_hw_rgb(wrinkle_rgb_u8, h, w)
+
+    work_f = work_rgb.astype(np.float32)
+    diff_ng = np.mean(np.abs(ng_rgb.astype(np.float32) - 128.0), axis=2)
+    diff_bl = np.mean(np.abs(bl_rgb.astype(np.float32) - work_f), axis=2)
+    diff_wr = np.mean(np.abs(wr_rgb.astype(np.float32) - work_f), axis=2)
+
+    primary_is_child = False
+    primary_is_elder = False
+    primary_female = True
+    all_protected = False
+    if sculpt_faces:
+        pf = sculpt_faces[0]
+        primary_is_child = bool(pf.get("isChild")) or float(pf.get("childProb", 0.0)) >= CHILD_PROB_THRESHOLD
+        primary_is_elder = float(pf.get("elderProb", 0.0)) >= 0.45
+        primary_female = float(pf.get("femaleProb", 0.8)) >= 0.50
+        all_protected = all(
+            bool(f.get("isChild"))
+            or float(f.get("childProb", 0.0)) >= CHILD_PROB_THRESHOLD
+            or float(f.get("elderProb", 0.0)) >= 0.45
+            for f in sculpt_faces
+        )
+
+    face_skin = _match_hw_2d(masks_f.get("faceSkin"), h, w)
+    if face_skin is None or int(np.count_nonzero(face_skin > 0.45)) < 50:
+        face_skin = _match_hw_2d(masks_f.get("skin"), h, w)
+    m_skin = (face_skin > 0.45) if face_skin is not None else np.zeros((h, w), dtype=bool)
+    has_skin = int(np.count_nonzero(m_skin)) >= 50
+
+    # 1. skin.whiten: derived from median CIELAB L* on faceSkin (fair skin stays restrained, dark/backlit gets more lift)
+    med_L = 65.0
+    if has_skin:
+        med_L = float(np.median(lab_L[m_skin])) * (100.0 / 255.0)
+        whiten = _lerp_clamp(78.0 - med_L, 0.0, 28.0, 14.0, 64.0)
+    else:
+        whiten = 30.0
+    if primary_is_child:
+        whiten = min(whiten * 0.40, 18.0)
+    elif primary_is_elder:
+        whiten = min(whiten * 0.65, 32.0)
+    elif not primary_female:
+        whiten = min(whiten * 0.55, 28.0)
+
+    # 2. blemish.acne: derived from RetouchNet-Commercial blemish residual energy on faceSkin
+    if has_skin:
+        bl_p95 = float(np.percentile(diff_bl[m_skin], 95))
+        bl_mean = float(np.mean(diff_bl[m_skin]))
+        bl_score = 0.65 * bl_p95 + 0.35 * (bl_mean * 3.0)
+        acne = _lerp_clamp(bl_score, 1.2, 13.0, 28.0, 96.0)
+    else:
+        acne = 55.0
+    if primary_is_child:
+        acne = min(acne * 0.45, 30.0)
+    elif primary_is_elder:
+        acne = min(acne * 0.70, 58.0)
+    elif not primary_female:
+        acne = min(acne * 0.85, 78.0)
+
+    # 3. skin.neutralGray & skin.smooth: derived from RetouchNet neutral-gray dodging/burning residual energy
+    if has_skin:
+        ng_p90 = float(np.percentile(diff_ng[m_skin], 90))
+        ng_mean = float(np.mean(diff_ng[m_skin]))
+        ng_score = 0.60 * ng_p90 + 0.40 * (ng_mean * 2.2)
+        neutral_gray_val = _lerp_clamp(ng_score, 2.0, 12.0, 40.0, 86.0)
+    else:
+        neutral_gray_val = 60.0
+    if primary_is_child:
+        neutral_gray_val = min(neutral_gray_val * 0.35, 25.0)
+    elif primary_is_elder:
+        neutral_gray_val = min(neutral_gray_val * 0.62, 50.0)
+    elif not primary_female:
+        neutral_gray_val = min(neutral_gray_val * 0.58, 48.0)
+    smooth_val = neutral_gray_val * (0.50 if (primary_is_child or not primary_female) else 0.60)
+
+    # 4. blemish.darkCircles: derived from wrinkle residual + luminance drop under eyes
+    undereye = _match_hw_2d(masks_f.get("undereye"), h, w)
+    m_ue = (undereye > 0.30) if undereye is not None else np.zeros((h, w), dtype=bool)
+    if primary_is_child or int(np.count_nonzero(m_ue)) < 20:
+        dark_circles = 0.0
+    else:
+        ue_p90 = float(np.percentile(diff_wr[m_ue], 90))
+        ue_mean = float(np.mean(diff_wr[m_ue]))
+        ue_l = float(np.median(lab_L[m_ue])) * (100.0 / 255.0)
+        ue_l_drop = max(0.0, med_L - ue_l)
+        ue_score = 0.55 * ue_p90 + 0.25 * (ue_mean * 2.5) + 0.20 * ue_l_drop
+        dark_circles = _lerp_clamp(ue_score, 1.5, 13.0, 22.0, 84.0)
+        if primary_is_elder:
+            dark_circles = min(dark_circles * 0.62, 48.0)
+        elif not primary_female:
+            dark_circles = min(dark_circles * 0.65, 50.0)
+
+    # 5. blemish.nasolabial: derived from wrinkle residual along nasolabial folds
+    nasolabial = _match_hw_2d(masks_f.get("nasolabial"), h, w)
+    m_nl = (nasolabial > 0.30) if nasolabial is not None else np.zeros((h, w), dtype=bool)
+    if primary_is_child or int(np.count_nonzero(m_nl)) < 20:
+        nasolabial_val = 0.0
+    else:
+        nl_p90 = float(np.percentile(diff_wr[m_nl], 90))
+        nl_mean = float(np.mean(diff_wr[m_nl]))
+        nl_score = 0.65 * nl_p90 + 0.35 * (nl_mean * 2.5)
+        nasolabial_val = _lerp_clamp(nl_score, 1.5, 12.0, 16.0, 74.0)
+        if primary_is_elder:
+            nasolabial_val = min(nasolabial_val * 0.55, 40.0)
+        elif not primary_female:
+            nasolabial_val = min(nasolabial_val * 0.55, 40.0)
+
+    # 6. eyesTeeth.eyeBright: 0 if eyes occluded/closed, else adapted to eye luminance
+    eyes_m = _match_hw_2d(masks_f.get("eyes"), h, w)
+    m_eye = (eyes_m > 0.30) if eyes_m is not None else np.zeros((h, w), dtype=bool)
+    if int(np.count_nonzero(m_eye)) < 15:
+        eye_bright = 0.0
+    else:
+        eye_L = float(np.median(lab_L[m_eye])) * (100.0 / 255.0)
+        eye_bright = _lerp_clamp(52.0 - eye_L, 0.0, 27.0, 24.0, 50.0)
+        if primary_is_child:
+            eye_bright = min(eye_bright * 0.55, 22.0)
+        elif not primary_female:
+            eye_bright = min(eye_bright * 0.65, 28.0)
+
+    # 7. eyesTeeth.teethWhiten: strictly 0 when mouth closed (no visible teeth), else proportional to Lab b* yellowness
+    teeth_m = _match_hw_2d(masks_f.get("teeth"), h, w)
+    m_teeth = (teeth_m > 0.35) if teeth_m is not None else np.zeros((h, w), dtype=bool)
+    if int(np.count_nonzero(m_teeth)) < 18:
+        teeth_whiten = 0.0
+    else:
+        teeth_b = float(np.median(lab_b[m_teeth])) - 128.0
+        teeth_L = float(np.median(lab_L[m_teeth])) * (100.0 / 255.0)
+        yellow_score = max(0.0, teeth_b) + max(0.0, 78.0 - teeth_L) * 0.35
+        teeth_whiten = _lerp_clamp(yellow_score, 4.0, 24.0, 18.0, 70.0)
+        if primary_is_child:
+            teeth_whiten = min(teeth_whiten * 0.50, 25.0)
+
+    # 8. liquify.autoSlim: 0 if all faces are child/elder, else 100 (per-face weights govern individual faces)
+    auto_slim_val = 0 if all_protected else 100
+
+    return {
+        "skin.neutralGray": int(np.clip(round(neutral_gray_val), 0, 100)),
+        "skin.smooth": int(np.clip(round(smooth_val), 0, 100)),
+        "skin.whiten": int(np.clip(round(whiten), 0, 100)),
+        "blemish.acne": int(np.clip(round(acne), 0, 100)),
+        "blemish.darkCircles": int(np.clip(round(dark_circles), 0, 100)),
+        "blemish.nasolabial": int(np.clip(round(nasolabial_val), 0, 100)),
+        "eyesTeeth.eyeBright": int(np.clip(round(eye_bright), 0, 100)),
+        "eyesTeeth.teethWhiten": int(np.clip(round(teeth_whiten), 0, 100)),
+        "liquify.autoSlim": int(auto_slim_val),
+    }
+
+
 def run_bodysculpt_pro(
     rgb: np.ndarray,
     pm_full: Dict[str, np.ndarray],
     faces: List[Dict[str, Any]],
     *,
     grid_size: int = 64,
+    face_attrs: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Tuple[Dict[str, Any], np.ndarray]]:
     """Run Ceivi-BodySculpt-Pro (512px) returning (body_payload_dict, bg_reveal_u8_mask)."""
     if not pro_model_manager.is_active("bodysculpt_pro"):
@@ -454,6 +710,25 @@ def run_bodysculpt_pro(
     vis_arms, vis_waist, vis_neck, vis_legs = [float(np.clip(v, 0.0, 1.0)) for v in ba[0:4]]
     auto_arms, auto_waist, auto_neck = [float(np.clip(v, 0.0, 1.0)) for v in ba[4:7]]
 
+    vis_dict = {
+        "arms": round(vis_arms, 3),
+        "waist": round(vis_waist, 3),
+        "neck": round(vis_neck, 3),
+        "legs": round(vis_legs, 3),
+    }
+    raw_auto_weights = {
+        "slimArms": auto_arms,
+        "slimWaist": auto_waist,
+        "swanNeck": auto_neck,
+        "longLegs": auto_legs,
+    }
+    gated_weights, gated_legs, subject_protected = apply_body_safety_gating(
+        raw_auto_weights,
+        vis_dict,
+        leg_params={"yPelvis": y_pelvis, "yAnkle": y_ankle},
+        face_attrs=face_attrs,
+    )
+
     reveal_valid = body_bg_reveal[0, 0, py256 : py256 + nh256, px256 : px256 + nw256]
     reveal_full = cv2.resize(reveal_valid.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
     reveal_u8 = np.clip(np.round(reveal_full * 255.0), 0, 255).astype(np.uint8)
@@ -467,19 +742,10 @@ def run_bodysculpt_pro(
             "yKnee": round(y_knee, 4),
             "yAnkle": round(y_ankle, 4),
             "yGround": round(y_ground, 4),
-            "autoLongLegs": round(auto_legs, 4),
+            "autoLongLegs": gated_legs,
         },
-        "visibility": {
-            "arms": round(vis_arms, 3),
-            "waist": round(vis_waist, 3),
-            "neck": round(vis_neck, 3),
-            "legs": round(vis_legs, 3),
-        },
-        "autoWeights": {
-            "slimArms": round(auto_arms, 4),
-            "slimWaist": round(auto_waist, 4),
-            "swanNeck": round(auto_neck, 4),
-            "longLegs": round(auto_legs, 4),
-        },
+        "visibility": vis_dict,
+        "autoWeights": gated_weights,
+        "subjectProtected": subject_protected,
     }
     return payload, reveal_u8

@@ -1067,7 +1067,7 @@ describe('SculptFlow-Pro neural flow basis synthesis (FaceSculpt-Pro + BodySculp
     expect(Math.abs(dFeet.y)).toBeLessThan(1e-6);
   });
 
-  it('resolves visible shape-aware auto face weights for adult 3/4-profile females while keeping child/elder strictly 0', () => {
+  it('resolves shape-differentiated auto face weights and respects manual slider overrides down to 0', () => {
     const baseFace = {
       faceId: 'face_1',
       cropBox: [0.53, 0.25, 0.38, 0.25] as [number, number, number, number],
@@ -1083,19 +1083,70 @@ describe('SculptFlow-Pro neural flow basis synthesis (FaceSculpt-Pro + BodySculp
       autoWeights: { slimFace: 0.0254, cheekbone: 0.0042, bigEyes: 0.0717 },
     };
 
-    const femaleEff = resolveEffectiveAutoFaceWeights(baseFace);
-    expect(femaleEff.slimFace).toBeGreaterThanOrEqual(0.36);
-    expect(femaleEff.cheekbone).toBeGreaterThanOrEqual(0.14);
-    expect(femaleEff.bigEyes).toBeGreaterThanOrEqual(0.18);
+    const profileLongEff = resolveEffectiveAutoFaceWeights(baseFace);
+    expect(profileLongEff.slimFace).toBeGreaterThanOrEqual(0.20);
+    expect(profileLongEff.cheekbone).toBeGreaterThanOrEqual(0.08);
+    expect(profileLongEff.bigEyes).toBeGreaterThanOrEqual(0.12);
+
+    // True per-face differentiation: fuller round face gets stronger auto slimming than slim frontal long face
+    const frontalLongEff = resolveEffectiveAutoFaceWeights({ ...baseFace, yawAbs: 0.05 });
+    const roundEff = resolveEffectiveAutoFaceWeights({
+      ...baseFace,
+      faceShape: 'round',
+      yawAbs: 0.05,
+      autoWeights: { slimFace: 0.35, cheekbone: 0.14, bigEyes: 0.16 },
+    });
+    expect(roundEff.slimFace).toBeGreaterThan(frontalLongEff.slimFace + 0.15);
 
     const maleEff = resolveEffectiveAutoFaceWeights({ ...baseFace, femaleProb: 0.05 });
-    expect(maleEff.slimFace).toBeGreaterThanOrEqual(0.10);
-    expect(maleEff.slimFace).toBeLessThanOrEqual(0.18);
+    expect(maleEff.slimFace).toBeGreaterThanOrEqual(0.06);
+    expect(maleEff.slimFace).toBeLessThanOrEqual(0.16);
     expect(maleEff.cheekbone).toBe(0);
     expect(maleEff.bigEyes).toBe(0);
 
     const childEff = resolveEffectiveAutoFaceWeights({ ...baseFace, isChild: true, childProb: 0.65 });
     expect(childEff).toEqual({ slimFace: 0, cheekbone: 0, bigEyes: 0 });
+
+    // Bidirectional override: touching liquify.slimFace to 0 MUST disable autoSlim displacement on that channel!
+    const g = 8;
+    const rawFace = new Uint8Array(6 * g * g);
+    for (let i = 0; i < g * g; i++) rawFace[i] = 64;
+    const faceB64 = btoa(String.fromCharCode(...rawFace));
+    const face = makeMockFace('face_1', 0.5, 0.35, 0.25, 0.28);
+    const sfAdult = {
+      faces: [
+        {
+          ...baseFace,
+          cropBox: [0.25, 0.15, 0.5, 0.4] as [number, number, number, number],
+          gridSize: g,
+          flowsI8B64: faceB64,
+        },
+      ],
+      body: null,
+      bgRevealMaskUrl: null,
+    };
+
+    const autoRecipe = createDefaultRecipe();
+    autoRecipe.portrait.global.liquify.autoSlim = 60;
+    const [dAuto] = computeLiquifyDisplacements([{ x: 0.5, y: 0.35 }], autoRecipe, [face], null, 1.0, true, undefined, sfAdult);
+    expect(Math.abs(dAuto.x)).toBeGreaterThan(1e-4);
+
+    // Now user drags 瘦脸 slider left to 0 -> marked in beautyAuto.touched -> displacement becomes 0!
+    const overrideZeroRecipe = createDefaultRecipe();
+    overrideZeroRecipe.portrait.global.liquify.autoSlim = 60;
+    overrideZeroRecipe.portrait.global.liquify.slimFace = 0;
+    overrideZeroRecipe.beautyAuto = { amount: 60, touched: ['liquify.slimFace'] };
+    const [dZero] = computeLiquifyDisplacements(
+      [{ x: 0.5, y: 0.35 }],
+      overrideZeroRecipe,
+      [face],
+      null,
+      1.0,
+      true,
+      undefined,
+      sfAdult
+    );
+    expect(Math.abs(dZero.x)).toBeLessThan(1e-6);
   });
 });
 

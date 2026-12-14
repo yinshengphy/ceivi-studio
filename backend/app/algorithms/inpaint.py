@@ -240,6 +240,7 @@ def _run_erasediff_roi(
     zero_lat = np.zeros((1, 4, 64, 64), dtype=np.float32)
     zero_im = np.zeros((1, 3, 512, 512), dtype=np.float32)
 
+    resident_all = pro_model_manager.is_resident_all_cuda()
     try:
         sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
@@ -251,6 +252,10 @@ def _run_erasediff_roi(
                     "latent": zero_lat,
                 },
             )[0].astype(np.float32)
+
+        if not resident_all:
+            pro_model_manager.unload_session("erasediff_vae")
+            pro_model_manager.prepare_cuda_headroom(keep=("erasediff_unet",), min_free_vram_mb=2400)
 
         sched = PureNumpyLCMScheduler()
         timesteps = sched.set_timesteps(steps)
@@ -272,8 +277,9 @@ def _run_erasediff_roi(
                 )[0]
                 lat = sched.step(eps, idx, lat, rng)
 
-        if not pro_model_manager.is_resident_all_cuda():
+        if not resident_all:
             pro_model_manager.unload_session("erasediff_unet")
+            pro_model_manager.prepare_cuda_headroom(keep=("erasediff_vae",), min_free_vram_mb=2400)
 
         sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
@@ -292,7 +298,13 @@ def _run_erasediff_roi(
     except StrictModelUnavailableError:
         raise
     except Exception as exc:
-        raise StrictModelUnavailableError("erasediff", f"ONNX inference failed: {exc}") from exc
+        from core.device import cuda_free_memory_mib
+
+        free_mb = cuda_free_memory_mib()
+        raise StrictModelUnavailableError(
+            "erasediff",
+            f"ONNX inference failed (free_vram_mb={free_mb}, resident_all={resident_all}): {exc}",
+        ) from exc
 
 
 def run_seamless_inpaint(
@@ -324,7 +336,7 @@ def run_seamless_inpaint(
     if not resident_all:
         pro_model_manager.prepare_cuda_headroom(
             keep=("erasediff_unet", "erasediff_vae"),
-            min_free_vram_mb=2400,
+            min_free_vram_mb=3200,
         )
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):

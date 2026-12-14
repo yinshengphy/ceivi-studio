@@ -207,6 +207,7 @@ def get_ort_providers_and_options(
     fixed_shape: bool = True,
     arena_limit_mb: int | None = None,
     cudnn_conv_use_max_workspace: bool | None = None,
+    cudnn_conv_algo_search: str | None = None,
 ) -> List[Any]:
     """Return strict ONNX Runtime provider list (no silent CUDA -> CPU downgrade)."""
     if device_info.device == "cuda":
@@ -221,11 +222,16 @@ def get_ort_providers_and_options(
             if (cudnn_conv_use_max_workspace if cudnn_conv_use_max_workspace is not None else fixed_shape)
             else "0"
         )
+        algo_search = (
+            cudnn_conv_algo_search
+            if cudnn_conv_algo_search in _VALID_CUDNN_SEARCH
+            else resolve_cudnn_conv_algo_search(fixed_shape=fixed_shape)
+        )
         cuda_opts = {
             "device_id": 0,
             "arena_extend_strategy": "kSameAsRequested",
             "gpu_mem_limit": int(max(512, cap_mb)) * 1024 * 1024,
-            "cudnn_conv_algo_search": resolve_cudnn_conv_algo_search(fixed_shape=fixed_shape),
+            "cudnn_conv_algo_search": algo_search,
             "cudnn_conv_use_max_workspace": max_ws,
             "do_copy_in_default_stream": True,
         }

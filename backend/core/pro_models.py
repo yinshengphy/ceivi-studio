@@ -161,6 +161,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "fixed_shape": True,
         "preload": False,
         "cudnn_conv_use_max_workspace": False,
+        "cudnn_conv_algo_search": "DEFAULT",
         "estimated_vram_mb": 230,
         "arena_limit_mb": 2600,
         "filename": "ceivi_erasediff_vae.fp16.onnx",
@@ -375,6 +376,7 @@ class ProModelManager:
                 model_vram_limit_mb=model_limit,
                 fixed_shape=bool(spec.get("fixed_shape", True)),
                 cudnn_conv_use_max_workspace=spec.get("cudnn_conv_use_max_workspace"),
+                cudnn_conv_algo_search=spec.get("cudnn_conv_algo_search"),
             )
         else:
             providers = ["CPUExecutionProvider"]
@@ -514,6 +516,8 @@ class ProModelManager:
             "erasediff_vae",
             "bodysculpt_pro",
             "facesculpt_pro",
+            "parsematte_pro",
+            "colornet_pro",
         )
         for name in priority:
             key = self._session_key(name)

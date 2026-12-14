@@ -35,6 +35,7 @@ import {
   createBaseLiquifyMesh,
   hasActiveBodyOrManualLiquify,
   hasActiveLiquify,
+  resolveEffectiveAutoFaceWeights,
 } from '../liquifyMesh';
 import { computeMakeupSignature } from '../makeupLayer';
 import { CeiviEngine, computeWhiteBalanceFromRgb } from '../CeiviEngine';
@@ -346,11 +347,11 @@ describe('3D LUT Strip (1089x33) Coordinate Mapping & Trilinear Sampling', () =>
   });
 });
 
-describe('liquifyMesh — 64x64 Mesh, Multi-Face Overrides, Body & Manual Strokes', () => {
-  it('constructs a valid 64x64 triangle mesh topology', () => {
+describe('liquifyMesh — 96x96 Mesh, Multi-Face Overrides, Body & Manual Strokes', () => {
+  it('constructs a valid 96x96 triangle mesh topology', () => {
     const mesh = createBaseLiquifyMesh(LIQUIFY_GRID_SIZE);
-    expect(mesh.vertexCount).toBe(65 * 65);
-    expect(mesh.indexCount).toBe(64 * 64 * 6);
+    expect(mesh.vertexCount).toBe((LIQUIFY_GRID_SIZE + 1) * (LIQUIFY_GRID_SIZE + 1));
+    expect(mesh.indexCount).toBe(LIQUIFY_GRID_SIZE * LIQUIFY_GRID_SIZE * 6);
     expect(mesh.positions.length).toBe(mesh.vertexCount * 2);
     expect(mesh.uvs.length).toBe(mesh.vertexCount * 2);
   });
@@ -1064,6 +1065,37 @@ describe('SculptFlow-Pro neural flow basis synthesis (FaceSculpt-Pro + BodySculp
     );
     expect(dPelvis.y).toBeLessThan(-0.005);
     expect(Math.abs(dFeet.y)).toBeLessThan(1e-6);
+  });
+
+  it('resolves visible shape-aware auto face weights for adult 3/4-profile females while keeping child/elder strictly 0', () => {
+    const baseFace = {
+      faceId: 'face_1',
+      cropBox: [0.53, 0.25, 0.38, 0.25] as [number, number, number, number],
+      gridSize: 48,
+      maxShifts: [0.07, 0.04, 0.025] as [number, number, number],
+      flowsI8B64: '',
+      childProb: 0.001,
+      elderProb: 0.0,
+      isChild: false,
+      femaleProb: 0.997,
+      faceShape: 'long' as const,
+      yawAbs: 0.35,
+      autoWeights: { slimFace: 0.0254, cheekbone: 0.0042, bigEyes: 0.0717 },
+    };
+
+    const femaleEff = resolveEffectiveAutoFaceWeights(baseFace);
+    expect(femaleEff.slimFace).toBeGreaterThanOrEqual(0.36);
+    expect(femaleEff.cheekbone).toBeGreaterThanOrEqual(0.14);
+    expect(femaleEff.bigEyes).toBeGreaterThanOrEqual(0.18);
+
+    const maleEff = resolveEffectiveAutoFaceWeights({ ...baseFace, femaleProb: 0.05 });
+    expect(maleEff.slimFace).toBeGreaterThanOrEqual(0.10);
+    expect(maleEff.slimFace).toBeLessThanOrEqual(0.18);
+    expect(maleEff.cheekbone).toBe(0);
+    expect(maleEff.bigEyes).toBe(0);
+
+    const childEff = resolveEffectiveAutoFaceWeights({ ...baseFace, isChild: true, childProb: 0.65 });
+    expect(childEff).toEqual({ slimFace: 0, cheekbone: 0, bigEyes: 0 });
   });
 });
 

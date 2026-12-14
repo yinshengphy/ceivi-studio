@@ -119,6 +119,57 @@ def test_clutterseg_protagonist_companion_and_held_prop_protection():
     assert by_name_cat[("bottle", "clutter")]["recommendedRemove"] is True
 
 
+def test_clutterseg_v32_focus_plane_and_held_book_protection():
+    """Verify D16A0001 failure modes: blurred passerby behind protagonist -> passerby, held book -> protected_prop."""
+    w, h = 682, 1024
+    dets = [
+        {
+            "cls": 0,
+            "name": "person",
+            "conf": 0.94,
+            "box": [342, 304, 674, 1022],
+            "box_area_ratio": 0.341,
+            "area_ratio": 0.24,
+            "lap90": 66.0,
+        },
+        {
+            "cls": 73,
+            "name": "book",
+            "conf": 0.43,
+            "box": [345, 559, 483, 678],
+            "box_area_ratio": 0.023,
+            "area_ratio": 0.02,
+            "lap90": 124.0,
+        },
+        {
+            "cls": 0,
+            "name": "person",
+            "conf": 0.79,
+            "box": [254, 641, 390, 1024],
+            "box_area_ratio": 0.075,
+            "area_ratio": 0.06,
+            "lap90": 24.0,
+        },
+    ]
+    out = classify_protagonist_and_clutter(dets, w, h)
+    by_name_cat = {(d["name"], d["category"]): d for d in out}
+    assert ("person", "protagonist") in by_name_cat
+    assert ("book", "protected_prop") in by_name_cat
+    assert by_name_cat[("book", "protected_prop")]["protected"] is True
+    assert by_name_cat[("book", "protected_prop")]["recommendedRemove"] is False
+    assert ("person", "passerby") in by_name_cat
+    assert by_name_cat[("person", "passerby")]["recommendedRemove"] is True
+
+
+def test_inpaint_square_roi_in_bounds_no_edge_reflection():
+    from app.algorithms.inpaint import crop_roi_proportional
+
+    rx1, ry1, rx2, ry2 = crop_roi_proportional(1024, 682, 0, 750, 220, 1024)
+    assert 0 <= rx1 < rx2 <= 682
+    assert 0 <= ry1 < ry2 <= 1024
+    assert (rx2 - rx1) == (ry2 - ry1), f"Expected square ROI, got {rx2 - rx1}x{ry2 - ry1}"
+
+
 def test_facesculpt_child_threshold_040_strict_restraint():
     assert CHILD_PROB_THRESHOLD == pytest.approx(0.40)
 

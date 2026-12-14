@@ -17,6 +17,7 @@ import {
   Wand2,
   Waves,
 } from 'lucide-react';
+import { resolveEffectiveAutoFaceWeights } from '../../engine/liquifyMesh';
 import { useEditorStore } from '../../store/useEditorStore';
 import { Slider, ToolChipRow, type ToolChipItem } from '../../ui';
 import {
@@ -151,18 +152,58 @@ export const BeautyTab: React.FC = () => {
     }
   };
 
-  const faceChipItems: ToolChipItem[] = BEAUTY_TOOLS.map((tool) => ({
-    id: tool.id,
-    label: tool.label,
-    icon: FACE_TOOL_ICONS[tool.id],
-    activeDot: tool.id === 'none' ? !faceActive : getBeautyToolValue(recipe, tool) > 0,
-  }));
+  // Compute effective AI auto-linked sculpt values so chips & slider feedback show live 自然美颜 / 智能美体 linkage
+  const autoSlimAmt = recipe.portrait.global.liquify.autoSlim || 0;
+  const sculptFaces = activePhoto?.aiAssets.sculptFlow?.faces ?? [];
+  const allChildFaces =
+    sculptFaces.length > 0 && sculptFaces.every((f) => f.isChild || (f.elderProb ?? 0) >= 0.45);
+  let autoLinkedSlimPct = 0;
+  let autoLinkedEyesPct = 0;
+  if (autoSlimAmt > 0 && sculptFaces.length > 0) {
+    for (const sf of sculptFaces) {
+      const eff = resolveEffectiveAutoFaceWeights(sf);
+      autoLinkedSlimPct = Math.max(autoLinkedSlimPct, Math.round((autoSlimAmt * eff.slimFace) / 1));
+      autoLinkedEyesPct = Math.max(autoLinkedEyesPct, Math.round((autoSlimAmt * eff.bigEyes) / 1));
+    }
+  } else if (autoSlimAmt > 0 && facesCount > 0) {
+    // Fallback preview when faces exist before SculptFlow metadata arrives
+    autoLinkedSlimPct = Math.round(autoSlimAmt * 0.36);
+    autoLinkedEyesPct = Math.round(autoSlimAmt * 0.18);
+  }
+
+  const autoShapeAmt = recipe.bodyBg.body.autoShape || 0;
+  const sb = activePhoto?.aiAssets.sculptFlow?.body;
+  const autoLinkedBodyMap: Partial<Record<BodyToolId, number>> =
+    autoShapeAmt > 0 && sb
+      ? {
+          slimArms: Math.round(autoShapeAmt * (sb.autoWeights?.slimArms ?? 0)),
+          slimWaist: Math.round(autoShapeAmt * (sb.autoWeights?.slimWaist ?? 0)),
+          swanNeck: Math.round(autoShapeAmt * (sb.autoWeights?.swanNeck ?? 0)),
+          longLegs: Math.round(autoShapeAmt * (sb.legParams?.autoLongLegs ?? 0)),
+        }
+      : {};
+
+  const faceChipItems: ToolChipItem[] = BEAUTY_TOOLS.map((tool) => {
+    const val = getBeautyToolValue(recipe, tool);
+    const linkedActive =
+      (tool.id === 'slimFace' && autoLinkedSlimPct > 0) ||
+      (tool.id === 'bigEyes' && autoLinkedEyesPct > 0);
+    return {
+      id: tool.id,
+      label: tool.label,
+      icon: FACE_TOOL_ICONS[tool.id],
+      activeDot: tool.id === 'none' ? !faceActive : val > 0 || linkedActive,
+    };
+  });
 
   const bodyChipItems: ToolChipItem[] = BODY_TOOLS.map((tool) => ({
     id: tool.id,
     label: tool.label,
     icon: BODY_TOOL_ICONS[tool.id],
-    activeDot: tool.id === 'bodyNone' ? !bodyActive : getBodyToolValue(recipe, tool) > 0,
+    activeDot:
+      tool.id === 'bodyNone'
+        ? !bodyActive
+        : getBodyToolValue(recipe, tool) > 0 || (autoLinkedBodyMap[tool.id] ?? 0) > 0,
   }));
 
   const isFaceMode = subMode === 'face';
@@ -173,6 +214,37 @@ export const BeautyTab: React.FC = () => {
   const sliderDisabled = isFaceMode
     ? activeFaceTool.id === 'none'
     : activeBodyTool.id === 'bodyNone';
+
+  let autoLinkHint: string | null = null;
+  if (isFaceMode && !missingFacesHint && autoSlimAmt > 0) {
+    if (activeFaceTool.id === 'slimFace') {
+      if (allChildFaces) {
+        autoLinkHint = '儿童/长辈自动保护中（默认不瘦脸 · 拖动滑块可手动微调）';
+      } else if (autoLinkedSlimPct > 0) {
+        autoLinkHint =
+          sliderValue > 0
+            ? `自然美颜联动 +${autoLinkedSlimPct} · 已叠加手动微调 +${sliderValue}`
+            : `已由自然美颜智能联动（+${autoLinkedSlimPct} · 拖动滑块可继续微调）`;
+      }
+    } else if (activeFaceTool.id === 'bigEyes') {
+      if (allChildFaces) {
+        autoLinkHint = '儿童/长辈自动保护中（默认不大眼 · 拖动滑块可手动微调）';
+      } else if (autoLinkedEyesPct > 0) {
+        autoLinkHint =
+          sliderValue > 0
+            ? `自然美颜联动 +${autoLinkedEyesPct} · 已叠加手动微调 +${sliderValue}`
+            : `已由自然美颜智能联动（+${autoLinkedEyesPct} · 拖动滑块可继续微调）`;
+      }
+    }
+  } else if (!isFaceMode && !missingBodyHint && autoShapeAmt > 0 && activeBodyTool.id !== 'autoShape') {
+    const linkedBodyPct = autoLinkedBodyMap[activeBodyTool.id] ?? 0;
+    if (linkedBodyPct > 0) {
+      autoLinkHint =
+        sliderValue > 0
+          ? `智能美体联动 +${linkedBodyPct} · 已叠加手动微调 +${sliderValue}`
+          : `已由智能美体联动（+${linkedBodyPct} · 拖动滑块可继续微调）`;
+    }
+  }
 
   return (
     <div data-testid="beauty-tab" className="w-full pt-1 pb-2 flex flex-col gap-1.5">
@@ -251,6 +323,11 @@ export const BeautyTab: React.FC = () => {
         {missingBodyHint && (
           <p className="text-[12px] text-[#8E94A3] text-center -mt-1 mb-1">
             未检测到人物主体，{activeBodyTool.label}暂不生效
+          </p>
+        )}
+        {autoLinkHint && (
+          <p data-testid="beauty-auto-link-hint" className="text-[11px] text-[#FFAD92]/90 text-center -mt-1 mb-1">
+            {autoLinkHint}
           </p>
         )}
       </div>

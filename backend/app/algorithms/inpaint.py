@@ -179,19 +179,40 @@ def crop_roi_proportional(
     y1: int,
     x2: int,
     y2: int,
-    pad_factor: float = 0.95,
+    pad_factor: float = 0.90,
     min_pad: int = 96,
 ) -> Tuple[int, int, int, int]:
-    """Compute a near-square source-resolution ROI around a mask cluster with rich context."""
-    span = max(x2 - x1, y2 - y1, 64)
+    """Compute a true in-bounds square ROI around a mask cluster with rich surrounding context.
+
+    Shifts the square window inside `[0, w] x [0, h]` whenever the cluster fits within `min(h, w)`
+    so edge-touching passersby never trigger asymmetric border reflection!
+    """
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    span = max(bw, bh, 64)
+    short_edge = min(h, w)
     pad = min(max(min_pad, int(round(span * pad_factor))), max(h, w) // 2)
+    side = span + 2 * pad
+    if span <= short_edge:
+        side = min(side, short_edge)
+    else:
+        side = min(side, max(h, w))
+
     cx = (x1 + x2) // 2
     cy = (y1 + y2) // 2
-    half = min(max(h, w) // 2, span // 2 + pad)
-    rx1 = max(0, cx - half)
-    ry1 = max(0, cy - half)
-    rx2 = min(w, cx + half)
-    ry2 = min(h, cy + half)
+
+    if side <= w:
+        rx1 = max(0, min(w - side, cx - side // 2))
+        rx2 = rx1 + side
+    else:
+        rx1, rx2 = 0, w
+
+    if side <= h:
+        ry1 = max(0, min(h - side, cy - side // 2))
+        ry2 = ry1 + side
+    else:
+        ry1, ry2 = 0, h
+
     return rx1, ry1, rx2, ry2
 
 
@@ -208,11 +229,28 @@ def build_effective_alpha(roi_hole_u8: np.ndarray, feather_r: int) -> np.ndarray
     return alpha
 
 
+def _estimate_cluster_is_bokeh(rgb: np.ndarray, comp_mask: np.ndarray) -> bool:
+    """Detect whether the masked cluster sits in an out-of-focus bokeh background vs sharp plane."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 768.0 / max(h, w))
+    sw, sh = max(32, int(round(w * scale))), max(32, int(round(h * scale)))
+    gray = cv2.cvtColor(cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+    m_small = cv2.resize(comp_mask, (sw, sh), interpolation=cv2.INTER_NEAREST) > 127
+    if int(np.count_nonzero(m_small)) < 16:
+        return False
+    img_sharp = float(np.percentile(lap, 95))
+    if img_sharp < 20.0:
+        return False
+    cluster_sharp = float(np.percentile(lap[m_small], 90))
+    return cluster_sharp < img_sharp * 0.55
+
+
 def _run_erasediff_roi(
     roi_rgb: np.ndarray,
     roi_hole_u8: np.ndarray,
     *,
-    steps: int = 4,
+    steps: int = 6,
     seed: int = 42,
 ) -> np.ndarray:
     """Run pure-ORT Ceivi-EraseDiff (Weight-Only INT8 UNet + Unified FP16 VAE) on a single ROI."""
@@ -223,17 +261,22 @@ def _run_erasediff_roi(
     pb = side - rh - pt
     pr = side - rw - pl
 
-    sq_rgb = cv2.copyMakeBorder(roi_rgb, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
-    sq_m = cv2.copyMakeBorder(roi_hole_u8, pt, pb, pl, pr, cv2.BORDER_CONSTANT, value=0)
+    if pt or pb or pl or pr:
+        sq_rgb = cv2.copyMakeBorder(roi_rgb, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
+        # CRITICAL FIX: reflect mask identically to RGB so edge-touching passersby stay masked in padding!
+        sq_m = cv2.copyMakeBorder(roi_hole_u8, pt, pb, pl, pr, cv2.BORDER_REFLECT_101)
+    else:
+        sq_rgb = roi_rgb
+        sq_m = roi_hole_u8
 
     im_m11 = (
         cv2.resize(sq_rgb, (512, 512), interpolation=cv2.INTER_AREA).astype(np.float32) / 127.5 - 1.0
     ).transpose(2, 0, 1)[None]
-    m_512 = (cv2.resize(sq_m, (512, 512), interpolation=cv2.INTER_NEAREST) > 127).astype(np.float32)[
-        None, None
-    ]
+    # Area-aware conservative downsampling prevents dark border leaks between m_512 and latent m_64
+    m_512_2d = (cv2.resize(sq_m, (512, 512), interpolation=cv2.INTER_AREA) > 32).astype(np.float32)
+    m_512 = m_512_2d[None, None]
     masked_m11 = np.ascontiguousarray(im_m11 * (1.0 - m_512), dtype=np.float32)
-    m_64 = (cv2.resize(sq_m, (64, 64), interpolation=cv2.INTER_NEAREST) > 127).astype(np.float32)[
+    m_64 = (cv2.resize(m_512_2d, (64, 64), interpolation=cv2.INTER_AREA) > 0.05).astype(np.float32)[
         None, None
     ]
 
@@ -327,11 +370,12 @@ def run_seamless_inpaint(
     steps: Optional[int] = None,
     seed: int = 42,
 ) -> np.ndarray:
-    """Remove painted/selected regions using pure-ORT Ceivi-EraseDiff with per-cluster cropping.
+    """Remove painted/selected regions using pure-ORT Ceivi-EraseDiff with per-cluster square cropping.
 
     Guarantees:
       - Zero legacy MI-GAN / LaMa / OpenCV fallback.
-      - Spatially separated objects are cropped & removed independently at source resolution.
+      - Spatially separated objects are cropped & removed independently in true square ROIs.
+      - Crowd internal gaps and blurry bokeh halos are cleanly closed before diffusion.
       - Strictly 0 changed pixels outside the single-pass effective alpha support.
     """
     h, w = rgb.shape[:2]
@@ -339,8 +383,8 @@ def run_seamless_inpaint(
     if np.count_nonzero(mask_bin) == 0:
         return rgb.copy()
 
-    eff_steps = int(steps) if steps is not None else max(2, min(8, ceivi_env_int("ERASEDIFF_STEPS", 4)))
-    clusters = cluster_mask_components(mask_bin, merge_gap_ratio=0.25, min_area=12)
+    eff_steps = int(steps) if steps is not None else max(2, min(8, ceivi_env_int("ERASEDIFF_STEPS", 6)))
+    clusters = cluster_mask_components(mask_bin, merge_gap_ratio=0.20, min_area=12)
     if not clusters:
         return rgb.copy()
 
@@ -354,9 +398,23 @@ def run_seamless_inpaint(
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
             span = max(x2 - x1, y2 - y1, 48)
-            dilate_r = max(5, min(17, int(round(span * 0.035))))
+            is_bokeh = _estimate_cluster_is_bokeh(out, comp_mask)
+
+            # 1. Close internal gaps between crowded passersby & fill interior pinholes/islands
+            close_r = max(6, min(22, int(round(span * (0.065 if is_bokeh else 0.04)))))
+            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+            closed = cv2.morphologyEx(comp_mask, cv2.MORPH_CLOSE, close_k)
+            cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts:
+                cv2.drawContours(closed, cnts, -1, 255, thickness=cv2.FILLED)
+
+            # 2. Bokeh-aware halo dilation clears out-of-focus blur skirts around passersby
+            if is_bokeh:
+                dilate_r = max(12, min(28, int(round(span * 0.065))))
+            else:
+                dilate_r = max(7, min(18, int(round(span * 0.04))))
             dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1))
-            hole_bin = cv2.dilate(comp_mask, dilate_k)
+            hole_bin = cv2.dilate(closed, dilate_k)
 
             ys, xs = np.where(hole_bin > 127)
             if ys.size == 0:
@@ -370,7 +428,7 @@ def run_seamless_inpaint(
             pred = _run_erasediff_roi(roi_rgb, roi_hole, steps=eff_steps, seed=seed + cluster_idx)
 
             rh, rw = roi_rgb.shape[:2]
-            feather_r = max(4, min(14, int(round(max(rh, rw) * 0.02))))
+            feather_r = max(5, min(15, int(round(max(rh, rw) * 0.022))))
             alpha = build_effective_alpha(roi_hole, feather_r)[:, :, None]
             # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
             blended = np.clip(

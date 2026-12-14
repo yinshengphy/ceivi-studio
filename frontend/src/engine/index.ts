@@ -39,6 +39,7 @@ export {
 
 export {
   LIQUIFY_GRID_SIZE,
+  resolveEffectiveAutoFaceWeights,
   extractFaceAnchors,
   hasActiveLiquify,
   collectWarpOps,

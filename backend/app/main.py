@@ -68,6 +68,7 @@ from app.storage_fs import tenant_storage
 from app.task_worker import task_worker
 from core.db import db
 from core.device import DEVICE_INFO, required_model_names_for_device
+from core.env import ceivi_env_int
 from core.model_manager import StrictModelUnavailableError, model_manager
 from core.pro_models import REQUIRED_PRO_MODELS, default_color_style, pro_model_manager
 
@@ -793,7 +794,7 @@ def erase_detect_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         det_hash = sha256_bytes(
-            f"clutterseg_m_v1:{conf_clamped:.2f}:".encode("ascii"),
+            f"clutterseg_m_v2:{conf_clamped:.2f}:".encode("ascii"),
             img_bytes,
         )
         ns = f"{_cache_ns_prefix(request)}clutter_{det_hash}"
@@ -809,7 +810,18 @@ def erase_detect_endpoint(
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
             work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
-            result = run_clutterseg_detect(work_rgb, conf_thr=conf_clamped)
+            face_boxes_norm = None
+            try:
+                detected_faces = detect_faces(work_rgb)
+                if detected_faces:
+                    face_boxes_norm = [f["bbox"] for f in detected_faces if f.get("bbox")]
+            except Exception:
+                face_boxes_norm = None
+            result = run_clutterseg_detect(
+                work_rgb,
+                conf_thr=conf_clamped,
+                face_boxes_norm=face_boxes_norm,
+            )
             payload: Dict[str, Any] = {
                 "photoHash": det_hash,
                 **result,
@@ -820,7 +832,7 @@ def erase_detect_endpoint(
 
 
 # ---------------------------------------------------------------------------
-# 4. POST /api/inpaint  (Ceivi-EraseDiff 4-Step Pure-ONNX INT8, source-res crop)
+# 4. POST /api/inpaint  (Ceivi-EraseDiff 6-Step Pure-ONNX INT8, source-res square crop)
 # ---------------------------------------------------------------------------
 @app.post("/api/inpaint")
 def inpaint_endpoint(
@@ -842,7 +854,11 @@ def inpaint_endpoint(
         task_row = accounts_repo.get_task_raw(owner_uid, task_id)
         if task_row is None:
             raise HTTPException(status_code=404, detail="任务不存在")
-    eff_steps = max(2, min(8, int(steps))) if steps is not None else 4
+    eff_steps = (
+        max(2, min(8, int(steps)))
+        if steps is not None
+        else max(2, min(8, ceivi_env_int("ERASEDIFF_STEPS", 6)))
+    )
     with admission_controller.byte_reservation() as res:
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
         img_bytes = b""
@@ -869,7 +885,7 @@ def inpaint_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         combo_hash = sha256_bytes(
-            f"inpaint_v4_erasediff_int8_s{eff_steps}:".encode("ascii"),
+            f"inpaint_v5_erasediff_int8_s{eff_steps}:".encode("ascii"),
             img_bytes,
             b"::mask::",
             mask_bytes,

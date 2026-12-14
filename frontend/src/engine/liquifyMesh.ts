@@ -11,7 +11,7 @@ import {
   type SculptFlowFaceItem,
 } from '../types/recipe';
 
-export const LIQUIFY_GRID_SIZE = 64;
+export const LIQUIFY_GRID_SIZE = 96;
 
 export interface Vec2 {
   x: number;
@@ -1248,6 +1248,68 @@ interface CompiledNeuralSculpt {
   hasAny: boolean;
 }
 
+/**
+ * Resolve effective personalized FaceSculpt-Pro auto weights (at `autoSlim = 100`) for one face.
+ *
+ * Strategy:
+ *   - Strict child (`isChild === true`) & elder (`elderProb >= 0.45`) restraint: strictly 0.0.
+ *   - Adult male (`femaleProb < 0.5`): restrained jawline definition (`0.10..0.18`), zero cheekbone/eyes.
+ *   - Adult female (`femaleProb >= 0.5`): blends neural `autoWeights` with a face-shape-aware natural
+ *     editorial baseline so 3/4 side-profile or `long` faces (where raw regression outputs ~0.025)
+ *     still receive visible, flattering jawline & cheekbone-coupled refinement.
+ */
+export function resolveEffectiveAutoFaceWeights(sf: SculptFlowFaceItem): {
+  slimFace: number;
+  cheekbone: number;
+  bigEyes: number;
+} {
+  if (sf.isChild || (sf.elderProb ?? 0) >= 0.45) {
+    return { slimFace: 0, cheekbone: 0, bigEyes: 0 };
+  }
+  const aw = sf.autoWeights ?? { slimFace: 0, cheekbone: 0, bigEyes: 0 };
+  const isFemale = (sf.femaleProb ?? 0.5) >= 0.5;
+  if (!isFemale) {
+    return {
+      slimFace: Math.min(0.18, Math.max(0.10, aw.slimFace || 0)),
+      cheekbone: 0,
+      bigEyes: 0,
+    };
+  }
+  let baseSlim = 0.38;
+  let baseCheek = 0.16;
+  let baseEyes = 0.18;
+  switch (sf.faceShape) {
+    case 'round':
+    case 'square':
+      baseSlim = 0.50;
+      baseCheek = 0.22;
+      baseEyes = 0.22;
+      break;
+    case 'diamond':
+      baseSlim = 0.42;
+      baseCheek = 0.30;
+      baseEyes = 0.20;
+      break;
+    case 'long':
+      baseSlim = 0.36;
+      baseCheek = 0.14;
+      baseEyes = 0.18;
+      break;
+    case 'heart':
+    case 'oval':
+    default:
+      baseSlim = 0.38;
+      baseCheek = 0.16;
+      baseEyes = 0.18;
+      break;
+  }
+  return {
+    slimFace: Math.min(0.68, Math.max(baseSlim, aw.slimFace || 0)),
+    cheekbone: Math.min(0.45, Math.max(baseCheek, Math.max(0, aw.cheekbone || 0))),
+    bigEyes: Math.min(0.35, Math.max(baseEyes, aw.bigEyes || 0)),
+  };
+}
+
 function compileNeuralSculpt(
   recipe: EditRecipe,
   faces: DetectedFace[],
@@ -1263,10 +1325,11 @@ function compileNeuralSculpt(
     const resolved = resolvePortraitForFace(recipe.portrait, sf.faceId);
     const lq = resolved.liquify;
     const autoAmt = Math.max(0, Math.min(1, (lq.autoSlim || 0) / 100));
-    // Child protection: auto weights are strictly 0.0 when isChild === true, while manual sliders remain user-controllable
-    const autoSlimW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.slimFace ?? 0);
-    const autoCheekW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.cheekbone ?? 0);
-    const autoEyesW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.bigEyes ?? 0);
+    // Child & elder protection: auto weights are strictly 0.0 while manual sliders remain user-controllable
+    const effAuto = resolveEffectiveAutoFaceWeights(sf);
+    const autoSlimW = autoAmt * effAuto.slimFace;
+    const autoCheekW = autoAmt * effAuto.cheekbone;
+    const autoEyesW = autoAmt * effAuto.bigEyes;
 
     const manualSlim = (lq.slimFace || 0) / 100;
     const coupledCheek =
@@ -1327,6 +1390,13 @@ function compileNeuralSculpt(
   };
 }
 
+// Empirical calibration gains: Stage 1 FaceSculpt-Pro GT targets were conservative ~1.8-2.5%
+// editorial warps (~4.5px at 100 on 682px portraits). Scaling keeps 自然美颜 natural & clearly
+// visible while manual slider 0..100 provides smooth, responsive sculpting headroom.
+const NEURAL_FACE_SLIM_GAIN = 1.9;
+const NEURAL_FACE_CHEEK_GAIN = 1.75;
+const NEURAL_FACE_EYES_GAIN = 1.65;
+
 /**
  * Evaluate exact backward UV offset delta(u, v) for neural SculptFlow (I_out(u, v) = I_in(u + du, v + dv)).
  */
@@ -1348,12 +1418,15 @@ function evalNeuralBackwardDelta(u: number, v: number, neural: CompiledNeuralScu
       nf.item.gridSize,
       lu,
       lv,
-      nf.wSlim * ms[0],
-      nf.wCheek * ms[1],
-      nf.wEyes * ms[2]
+      nf.wSlim * ms[0] * NEURAL_FACE_SLIM_GAIN,
+      nf.wCheek * ms[1] * NEURAL_FACE_CHEEK_GAIN,
+      nf.wEyes * ms[2] * NEURAL_FACE_EYES_GAIN
     );
-    du += d.x * cw;
-    dv += d.y * ch;
+    const maxCropShift = 0.095;
+    const sx = Math.max(-maxCropShift, Math.min(maxCropShift, d.x));
+    const sy = Math.max(-maxCropShift, Math.min(maxCropShift, d.y));
+    du += sx * cw;
+    dv += sy * ch;
   }
 
   const nb = neural.body;

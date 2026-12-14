@@ -40,7 +40,9 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
   const toggleEraseCandidate = useEditorStore((s) => s.toggleEraseCandidate);
 
   const visibleCanvasRef = useRef<HTMLCanvasElement>(null);
+  const candidateCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const maskImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const hasInkRef = useRef(false);
@@ -342,7 +344,7 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     ? 'border-2 border-dashed border-white bg-black/15 shadow-[0_0_0_1.5px_rgba(0,0,0,0.85)]'
     : 'border-2 border-[#FF8A65] bg-[#FF8A65]/18 shadow-[0_0_0_1.5px_rgba(0,0,0,0.75)]';
 
-  // Render auto-detected polygons/badges when image is uncropped & unrotated (direct normalized mapping)
+  // Render auto-detected pixel masks/badges when image is uncropped & unrotated (direct normalized mapping)
   const showCandidateOverlay =
     eraseCandidates.length > 0 &&
     !geometry.crop &&
@@ -351,9 +353,99 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     !geometry.flipV &&
     ((geometry.quarterTurns ?? 0) % 4) === 0;
 
+  // Composite pixel-accurate ClutterSeg M instance masks onto candidateCanvasRef
+  useEffect(() => {
+    const canvas = candidateCanvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== backing.width || canvas.height !== backing.height) {
+      canvas.width = backing.width;
+      canvas.height = backing.height;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!showCandidateOverlay) return;
+
+    const visibleCands = eraseCandidates.filter(
+      (c) => Boolean(c.maskDataUrl) && (!c.protected || eraseSelectedIds.includes(c.id))
+    );
+    if (visibleCands.length === 0) return;
+
+    let cancelled = false;
+    const loadCached = async (url: string): Promise<HTMLImageElement | null> => {
+      const hit = maskImgCacheRef.current.get(url);
+      if (hit) return hit;
+      const loaded = await loadImageElement(url);
+      if (loaded) {
+        if (maskImgCacheRef.current.size > 48) {
+          maskImgCacheRef.current.clear();
+        }
+        maskImgCacheRef.current.set(url, loaded);
+      }
+      return loaded;
+    };
+
+    const drawTintedGroup = (
+      imgs: Array<HTMLImageElement | null>,
+      fillStyle: string
+    ) => {
+      const valid = imgs.filter((im): im is HTMLImageElement => Boolean(im));
+      if (valid.length === 0) return;
+      const tmp = document.createElement('canvas');
+      tmp.width = canvas.width;
+      tmp.height = canvas.height;
+      const tctx = tmp.getContext('2d');
+      if (!tctx) return;
+      // Draw grayscale white-on-black masks using 'lighten' so overlapping passerby masks union cleanly
+      tctx.fillStyle = '#000000';
+      tctx.fillRect(0, 0, tmp.width, tmp.height);
+      tctx.globalCompositeOperation = 'lighten';
+      for (const im of valid) {
+        tctx.drawImage(im, 0, 0, tmp.width, tmp.height);
+      }
+      // Convert luminance (R channel) into alpha channel for smooth anti-aliased coral tint
+      const idata = tctx.getImageData(0, 0, tmp.width, tmp.height);
+      const px = idata.data;
+      for (let i = 0; i < px.length; i += 4) {
+        px[i + 3] = px[i];
+      }
+      tctx.globalCompositeOperation = 'source-over';
+      tctx.putImageData(idata, 0, 0);
+      tctx.globalCompositeOperation = 'source-in';
+      tctx.fillStyle = fillStyle;
+      tctx.fillRect(0, 0, tmp.width, tmp.height);
+      ctx.drawImage(tmp, 0, 0);
+      tmp.width = tmp.height = 0;
+    };
+
+    void (async () => {
+      const selCands = visibleCands.filter((c) => eraseSelectedIds.includes(c.id));
+      const unselCands = visibleCands.filter((c) => !eraseSelectedIds.includes(c.id));
+      const [selImgs, unselImgs] = await Promise.all([
+        Promise.all(selCands.map((c) => loadCached(c.maskDataUrl))),
+        Promise.all(unselCands.map((c) => loadCached(c.maskDataUrl))),
+      ]);
+      if (cancelled) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      drawTintedGroup(unselImgs, 'rgba(255, 200, 128, 0.22)');
+      drawTintedGroup(selImgs, 'rgba(255, 118, 86, 0.44)');
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showCandidateOverlay, eraseCandidates, eraseSelectedIds, backing.width, backing.height]);
+
   return (
     <div className="absolute inset-0 z-20 rounded-[16px] overflow-hidden">
-      {/* Interactive ClutterSeg M instance polygon overlay */}
+      {/* Pixel-accurate translucent mask overlay for ClutterSeg M candidates */}
+      <canvas
+        ref={candidateCanvasRef}
+        data-testid="erase-candidate-mask-overlay"
+        className="pointer-events-none absolute inset-0 w-full h-full"
+      />
+
+      {/* Crisp fine contour outline overlay for ClutterSeg M candidates */}
       {showCandidateOverlay && (
         <svg
           className="pointer-events-none absolute inset-0 w-full h-full"
@@ -374,10 +466,10 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
               <polygon
                 key={cand.id}
                 points={pts}
-                fill={selected ? 'rgba(255, 118, 86, 0.36)' : 'rgba(255, 196, 120, 0.14)'}
-                stroke={selected ? '#FF8A65' : 'rgba(255, 255, 255, 0.55)'}
-                strokeWidth="0.004"
-                strokeDasharray={selected ? undefined : '0.012 0.008'}
+                fill={cand.maskDataUrl ? 'none' : selected ? 'rgba(255, 118, 86, 0.36)' : 'rgba(255, 196, 120, 0.14)'}
+                stroke={selected ? 'rgba(255, 138, 101, 0.92)' : 'rgba(255, 255, 255, 0.58)'}
+                strokeWidth="0.0026"
+                strokeDasharray={selected ? undefined : '0.010 0.007'}
               />
             );
           })}

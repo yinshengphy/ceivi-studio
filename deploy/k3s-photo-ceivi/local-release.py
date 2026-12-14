@@ -275,7 +275,7 @@ def build_backend(revision, device):
           "--pull=never", "-f", dockerfile, "--target", "backend-runtime", *proxy_args,
           "--build-arg", f"{base_arg}={base}",
           "--build-arg", f"CEIVI_SOURCE_REVISION={revision}",
-          "--tag", image, ".", timeout=3600, capture_output=False, extra_env=proxy_env)
+          "--tag", image, ".", timeout=3600, capture=False, extra_env=proxy_env)
     build("buildah", "push", "--format", "oci", "--tls-verify=false", image, f"docker://{image}",
           timeout=900, capture=False)
     manifest = run("/usr/bin/curl", "-fsS", "-H", "Accept: application/vnd.oci.image.manifest.v1+json",

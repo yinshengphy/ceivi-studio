@@ -137,7 +137,7 @@ def test_health_endpoint(client: TestClient):
     assert data["status"] in ("ok", "degraded")
     if not data["missing_required_models"]:
         assert data["status"] == "ok"
-    assert isinstance(data["version"], str) and data["version"] == "3.0.0"
+    assert isinstance(data["version"], str) and data["version"] == "3.1.0"
     assert "deepRetouch" not in data["features"]
     assert "optional_models" not in data
     assert "pose_engine" not in data
@@ -151,9 +151,9 @@ def test_health_endpoint(client: TestClient):
     assert isinstance(data["vram_limit_mb"], int) and data["vram_limit_mb"] > 0
     assert isinstance(data["cpu_ram_limit_mb"], int) and data["cpu_ram_limit_mb"] > 0
     assert isinstance(data["rss_mb"], (int, float))
-    assert isinstance(data["open_source_models"], list) and len(data["open_source_models"]) == 4
+    assert isinstance(data["open_source_models"], list) and len(data["open_source_models"]) == 2
     assert isinstance(data["pro_models"], dict) and len(data["pro_models"]) == 3
-    assert isinstance(data["required_models"], list) and len(data["required_models"]) == 7
+    assert isinstance(data["required_models"], list) and len(data["required_models"]) == 5
     assert "cacheStats" in data
     for k in ("memoryEntries", "diskEntries", "diskBytes"):
         assert k in data["cacheStats"]
@@ -333,11 +333,11 @@ def test_matting_endpoint(client: TestClient, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 4. POST /api/inpaint (MI-GAN v2 / LaMa)
+# 4. POST /api/inpaint (Ceivi-EraseDiff 4-Step Pure-ONNX INT8)
 # ---------------------------------------------------------------------------
 def test_inpaint_endpoint(client: TestClient):
-    if not _weights_present("migan_inpaint"):
-        pytest.skip("migan_pipeline_v2.onnx not present locally")
+    if not pro_model_manager.is_erasediff_active():
+        pytest.skip("Ceivi-EraseDiff ONNX weights not staged locally")
 
     h, w = 480, 640
     clean = np.zeros((h, w, 3), dtype=np.uint8)

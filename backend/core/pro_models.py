@@ -86,37 +86,111 @@ PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Optional on-demand PASS 0 clarity enhancement models (preload=False, release-after-use, 0 MB idle VRAM).
-# Kept separate from strict 3-model `PRO_MODEL_SPECS` / `REQUIRED_PRO_MODELS` so zero-fallback startup
-# guarantees and health `pro_models` schema remain 100% unchanged.
+# Extended self-trained Pro models & PASS 0 clarity models (pinned SHA-256).
+# Kept separate from strict 3-model `PRO_MODEL_SPECS` / `REQUIRED_PRO_MODELS` so zero-fallback core
+# guarantees and health `pro_models` schema remain 100% backward-compatible.
+# On RTX 2060 6GB CUDA, models with `preload=True` (and clarity models when `CEIVI_RESIDENT_ALL=1`)
+# stay resident simultaneously in VRAM (~3.18 GB total static weights, >1.5 GB headroom).
 OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "facesculpt_pro": {
+        "env_flag": "PRO_SCULPTFLOW",
+        "license": "Self-Trained Research (Ceivi-FaceSculpt-Pro v1.2, ConvNeXt-Tiny 256px FP16)",
+        "engine": "onnxruntime",
+        "engine_name": "facesculpt_promax_256",
+        "fixed_shape": False,  # dynamic batch N=1..4 faces
+        "preload": True,
+        "estimated_vram_mb": 150,
+        "filename": "facesculpt_promax_256.fp16.onnx",
+        "default_filename": "facesculpt_promax_256.fp16.onnx",
+        "sha256": "e3476cad9d07966d49870b55a52a04280edaeb10b134ae370ecedb6e46c8a212",
+        "input_size": 256,
+        "child_threshold": 0.40,
+        "description": "Ceivi-FaceSculpt-Pro (256px 3-basis face sculpting flow + age/gender/shape auto-weights, FP16, 54.8 MB)",
+    },
+    "bodysculpt_pro": {
+        "env_flag": "PRO_SCULPTFLOW",
+        "license": "Self-Trained Research (Ceivi-BodySculpt-Pro v1.2, ConvNeXt-Tiny 512px FP16)",
+        "engine": "onnxruntime",
+        "engine_name": "bodysculpt_promax_512",
+        "fixed_shape": True,
+        "preload": True,
+        "estimated_vram_mb": 180,
+        "filename": "bodysculpt_promax_512.fp16.onnx",
+        "default_filename": "bodysculpt_promax_512.fp16.onnx",
+        "sha256": "308767ad817b2f7eb09a9b56673a8174ff55d0c64ca0abafdb9ab012ee20164c",
+        "input_size": 512,
+        "description": "Ceivi-BodySculpt-Pro (512px 3-basis body flow + foot-anchored 1D leg params + bg reveal mask, FP16, 55.0 MB)",
+    },
+    "clutterseg_pro": {
+        "env_flag": "PRO_CLUTTERSEG",
+        "license": "Self-Trained / Fine-Tuned Research (Ceivi-ClutterSeg M 640px FP16)",
+        "engine": "onnxruntime",
+        "engine_name": "ceivi_clutterseg_m",
+        "fixed_shape": True,
+        "preload": True,
+        "estimated_vram_mb": 140,
+        "filename": "ceivi_clutterseg_m.fp16.onnx",
+        "default_filename": "ceivi_clutterseg_m.fp16.onnx",
+        "sha256": "f54c577028b57ff81cdb15e787614c17b625612c0a9e4572ba763b63023eecd4",
+        "input_size": 640,
+        "description": "Ceivi-ClutterSeg M (640px instance segmentation for automatic passerby & clutter detection with protagonist/prop protection, FP16, 42.9 MiB)",
+    },
+    "erasediff_unet": {
+        "env_flag": "PRO_ERASEDIFF",
+        "license": "Self-Trained Research (Ceivi-EraseDiff SD1.5-Inpaint + Rank-32 Object-Removal LoRA + 4-Step LCM, Per-Channel Weight-Only INT8)",
+        "engine": "onnxruntime",
+        "engine_name": "ceivi_erasediff_int8",
+        "fixed_shape": True,
+        "preload": True,
+        "disabled_optimizers": ("ConstantFolding",),
+        "estimated_vram_mb": 950,
+        "filename": "ceivi_erasediff_unet.int8.onnx",
+        "default_filename": "ceivi_erasediff_unet.int8.onnx",
+        "sha256": "4b20ff5e6d694b615b9f02f826ec97a771392ff87b94031f9c0696be3b24c0c8",
+        "input_size": 64,
+        "description": "Ceivi-EraseDiff 4-Step UNet (baked removal prompt, ZERO CLIP, opset-19 Weight-Only INT8, 822 MiB / ~940 MiB VRAM)",
+    },
+    "erasediff_vae": {
+        "env_flag": "PRO_ERASEDIFF",
+        "license": "Self-Trained / Distilled Research (Ceivi-EraseDiff Unified Enc+Dec FP16 VAE)",
+        "engine": "onnxruntime",
+        "engine_name": "ceivi_erasediff_vae_fp16",
+        "fixed_shape": True,
+        "preload": True,
+        "estimated_vram_mb": 230,
+        "filename": "ceivi_erasediff_vae.fp16.onnx",
+        "default_filename": "ceivi_erasediff_vae.fp16.onnx",
+        "sha256": "efc38cb5bc670c80c0ed8955ebb179ca9c28967d2ed48b6dff5d90334f48e4bf",
+        "input_size": 512,
+        "description": "Ceivi-EraseDiff Unified Single-File FP16 VAE (Encoder+Decoder via ONNX If branch, 160 MiB / ~218 MiB VRAM)",
+    },
     "clarity_sr_pro": {
         "env_flag": "PRO_CLARITY",
-        "license": "BSD-3-Clause (Real-ESRGAN-x2plus FP16 ONNX, on-demand release-after-use)",
+        "license": "BSD-3-Clause (Real-ESRGAN-x2plus FP16 ONNX)",
         "engine": "onnxruntime",
         "engine_name": "realesrgan_x2",
         "fixed_shape": False,
         "preload": False,
-        "estimated_vram_mb": 1100,
+        "estimated_vram_mb": 240,
         "filename": "real_esrgan_x2.fp16.onnx",
         "default_filename": "real_esrgan_x2.fp16.onnx",
         "sha256": "e0e9d002a4dabd23e2f87da20a1a676745097f9c77dcd7d32d359b679a55be48",
         "scale": 2,
-        "description": "PASS 0 Whole-Image 2x Super-Resolution & Deblur (Real-ESRGAN-x2plus FP16, tiled, 0 MB idle VRAM)",
+        "description": "PASS 0 Whole-Image 2x Super-Resolution & Deblur (Real-ESRGAN-x2plus FP16, tiled, 33 MB)",
     },
     "clarity_face_pro": {
         "env_flag": "PRO_CLARITY",
-        "license": "Research / Non-Commercial (GPEN-BFR-512 FP16 ONNX, on-demand release-after-use)",
+        "license": "Research / Non-Commercial (GPEN-BFR-512 FP16 ONNX)",
         "engine": "onnxruntime",
         "engine_name": "gpen_bfr_512",
         "fixed_shape": True,
         "preload": False,
-        "estimated_vram_mb": 900,
+        "estimated_vram_mb": 280,
         "filename": "gpen_bfr_512.fp16.onnx",
         "default_filename": "gpen_bfr_512.fp16.onnx",
         "sha256": "4a2ee22e9656bdb37bb7b1a73c0d12030b25e0758507dad885b47dceadf9a487",
         "input_size": 512,
-        "description": "PASS 0 High-Fidelity Face Restoration (GPEN-BFR-512 FP16, 80% blend + Parse-Pro-Max gating, 0 MB idle VRAM)",
+        "description": "PASS 0 High-Fidelity Face Restoration (GPEN-BFR-512 FP16, 80% blend + Parse-Pro-Max gating, 140 MB)",
     },
     "clarity_yunet": {
         "env_flag": "PRO_CLARITY",
@@ -297,7 +371,12 @@ class ProModelManager:
         else:
             providers = ["CPUExecutionProvider"]
 
-        sess = ort.InferenceSession(str(path), sess_options=sess_opts, providers=providers)
+        kwargs: Dict[str, Any] = {"sess_options": sess_opts, "providers": providers}
+        disabled_opts = spec.get("disabled_optimizers")
+        if disabled_opts:
+            kwargs["disabled_optimizers"] = list(disabled_opts)
+
+        sess = ort.InferenceSession(str(path), **kwargs)
         active = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
         if use_cuda and active != "CUDAExecutionProvider":
             raise RuntimeError(
@@ -358,20 +437,60 @@ class ProModelManager:
         try:
             import numpy as np
 
+            dtype_map = {
+                "tensor(float)": np.float32,
+                "tensor(float16)": np.float16,
+                "tensor(int64)": np.int64,
+                "tensor(int32)": np.int32,
+                "tensor(uint8)": np.uint8,
+                "tensor(bool)": np.bool_,
+            }
             feeds: Dict[str, Any] = {}
             for inp in sess.get_inputs():
+                dt = dtype_map.get(getattr(inp, "type", ""), np.float32)
+                if dt is np.bool_ and not inp.shape:
+                    feeds[inp.name] = np.array(True, dtype=np.bool_)
+                    continue
                 shape = [d if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
-                feeds[inp.name] = np.zeros(tuple(shape), dtype=np.float32)
+                arr = np.zeros(tuple(shape), dtype=dt)
+                if inp.name == "timestep":
+                    arr.fill(999)
+                feeds[inp.name] = arr
             with self._lock_for_key(key):
                 sess.run(None, feeds)
+                # For unified EraseDiff VAE, warm both encode (True) and decode (False) branches
+                if "is_encode" in feeds:
+                    feeds["is_encode"] = np.array(False, dtype=np.bool_)
+                    sess.run(None, feeds)
             logger.info("Warmed up Pro ONNX session %s (%s)", key, self._providers.get(key, "unknown"))
         except Exception as exc:
             logger.debug("Pro ONNX warmup skipped for %s: %s", key, exc)
 
+    def _resident_all_cuda(self) -> bool:
+        if self.device_info.device != "cuda":
+            return False
+        raw = ceivi_env_str("RESIDENT_ALL", "auto").strip().lower()
+        if raw in _FALSY:
+            return False
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        return self.device_info.vram_total_mb == 0 or self.device_info.vram_total_mb >= 5500
+
     def warmup_active_models(self) -> List[str]:
-        """Preload & warm up all 3 required Pro-Max models at startup (PASS 0 clarity stays on-demand)."""
+        """Preload & warm up core Pro-Max + active extended ONNX models for RTX 2060 6GB all-resident mode."""
         warmed: List[str] = []
-        for name in REQUIRED_PRO_MODELS:
+        resident_all = self._resident_all_cuda()
+
+        candidate_names: List[str] = list(REQUIRED_PRO_MODELS)
+        for name, spec in OPTIONAL_PRO_MODEL_SPECS.items():
+            if spec.get("engine") != "onnxruntime":
+                continue
+            if spec.get("preload", False) or resident_all:
+                candidate_names.append(name)
+
+        for name in candidate_names:
+            if name in OPTIONAL_PRO_MODEL_SPECS and not self.is_active(name):
+                continue
             path = self.resolve_weight_path(name)
             if path is None:
                 continue
@@ -396,6 +515,18 @@ class ProModelManager:
     def is_clarity_active(self) -> bool:
         """True when at least one PASS 0 clarity enhancement model (SR or face) is active."""
         return self.is_active("clarity_sr_pro") or self.is_active("clarity_face_pro")
+
+    def is_erasediff_active(self) -> bool:
+        """True when both EraseDiff INT8 UNet and Unified FP16 VAE are verified & active."""
+        return self.is_active("erasediff_unet") and self.is_active("erasediff_vae")
+
+    def is_clutterseg_active(self) -> bool:
+        """True when Ceivi-ClutterSeg M is verified & active."""
+        return self.is_active("clutterseg_pro")
+
+    def is_sculptflow_active(self) -> bool:
+        """True when FaceSculpt-Pro or BodySculpt-Pro is verified & active."""
+        return self.is_active("facesculpt_pro") or self.is_active("bodysculpt_pro")
 
     def unload_session(self, key: str) -> bool:
         lock = self._lock_for_key(key)
@@ -444,12 +575,31 @@ class ProModelManager:
         if self.is_active("clarity_face_pro"):
             clarity_parts.append(OPTIONAL_PRO_MODEL_SPECS["clarity_face_pro"]["engine_name"])
         clarity_eng = "+".join(clarity_parts) if clarity_parts else "disabled"
+
+        sculpt_parts: List[str] = []
+        if self.is_active("facesculpt_pro"):
+            sculpt_parts.append(OPTIONAL_PRO_MODEL_SPECS["facesculpt_pro"]["engine_name"])
+        if self.is_active("bodysculpt_pro"):
+            sculpt_parts.append(OPTIONAL_PRO_MODEL_SPECS["bodysculpt_pro"]["engine_name"])
+        sculpt_eng = "+".join(sculpt_parts) if sculpt_parts else "disabled"
+
         return {
             "clarity": clarity_eng,
             "color": PRO_MODEL_SPECS["colornet_pro"]["engine_name"],
             "parsing": PRO_MODEL_SPECS["parsematte_pro"]["engine_name"],
             "matting": "modnet",
             "retouch": PRO_MODEL_SPECS["retouchnet_pro"]["engine_name"],
+            "sculpt": sculpt_eng,
+            "clutter": (
+                OPTIONAL_PRO_MODEL_SPECS["clutterseg_pro"]["engine_name"]
+                if self.is_clutterseg_active()
+                else "disabled"
+            ),
+            "inpaint": (
+                "ceivi_erasediff_int8+vae_fp16"
+                if self.is_erasediff_active()
+                else "disabled"
+            ),
         }
 
     def status_report(self) -> Dict[str, Dict[str, Any]]:
@@ -486,6 +636,29 @@ class ProModelManager:
                 entry["inputSize"] = int(spec["input_size"])
                 entry["outputMode"] = str(spec["output_mode"])
             report[name] = entry
+        return report
+
+    def extended_status_report(self) -> Dict[str, Dict[str, Any]]:
+        """Status telemetry for extended self-trained & clarity Pro models (SculptFlow, ClutterSeg, EraseDiff, Clarity)."""
+        report: Dict[str, Dict[str, Any]] = {}
+        for name, spec in OPTIONAL_PRO_MODEL_SPECS.items():
+            key = self._session_key(name)
+            path = self.resolve_weight_path(name)
+            present = path is not None
+            ready = self.is_active(name)
+            report[name] = {
+                "active": ready,
+                "weightPresent": present,
+                "weightFile": spec["filename"],
+                "weightSizeMb": round(path.stat().st_size / (1024 * 1024), 2) if path is not None else 0.0,
+                "sha256Pinned": bool(spec.get("sha256")),
+                "loaded": key in self._sessions,
+                "provider": self._providers.get(key, "unloaded"),
+                "preload": bool(spec.get("preload", False)),
+                "estimatedVramMb": int(spec["estimated_vram_mb"]),
+                "description": spec["description"],
+                "error": self._errors.get(name),
+            }
         return report
 
     def shutdown(self) -> None:

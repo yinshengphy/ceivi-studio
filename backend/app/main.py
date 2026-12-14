@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from app import accounts_repo
 from app.admission import AdmissionRejected, admission_controller
 from app.algorithms.clarity_enhance import DEFAULT_FACE_BLEND, run_clarity_enhance
+from app.algorithms.clutterseg import run_clutterseg_detect
 from app.algorithms.color_ai import (
     compute_best_auto_color,
     compute_preset_recommendations,
@@ -40,6 +41,7 @@ from app.algorithms.portrait import (
     detect_faces,
 )
 from app.algorithms.retouchnet_pro import run_retouchnet_pro
+from app.algorithms.sculptflow import run_bodysculpt_pro, run_facesculpt_pro
 from app.auth import AuthResult, auth_guard
 from app.cache_store import cache_store, sha256_bytes
 from app.config import (
@@ -48,6 +50,7 @@ from app.config import (
     CORS_ALLOW_ORIGINS,
     FRONTEND_DIST_DIR,
     MAX_ANALYSIS_LONG_EDGE,
+    MAX_INPAINT_LONG_EDGE,
 )
 from app.free_trial import (
     extract_client_ip,
@@ -74,7 +77,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ceivi.api")
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 
 
 @asynccontextmanager
@@ -360,6 +363,9 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "proColor": bool(pro_status["colornet_pro"]["active"]),
         "proParseMatte": bool(pro_status["parsematte_pro"]["active"]),
         "proRetouch": bool(pro_status["retouchnet_pro"]["active"]),
+        "proSculptFlow": pro_model_manager.is_sculptflow_active(),
+        "proClutterSeg": pro_model_manager.is_clutterseg_active(),
+        "proEraseDiff": pro_model_manager.is_erasediff_active(),
         "freeTrial": is_free_trial_enabled(),
     }
 
@@ -400,6 +406,7 @@ async def health_check(request: Request) -> Dict[str, Any]:
         "features": features,
         "models": models_summary,
         "pro_models": pro_status,
+        "extended_pro_models": pro_model_manager.extended_status_report(),
         "active_engines": active_engines,
         "cacheStats": cache_store.stats(),
         # Hardware & strict no-fallback telemetry
@@ -424,7 +431,8 @@ async def health_check(request: Request) -> Dict[str, Any]:
 
 
 def _portrait_hash(raw_bytes: bytes) -> str:
-    prefix = "analyze_v9_strict_parse_promax_retouchnet_commercial"
+    sf_tag = "_sf1" if pro_model_manager.is_sculptflow_active() else ""
+    prefix = f"analyze_v9_strict_parse_promax_retouchnet_commercial{sf_tag}"
     return sha256_bytes(f"{prefix}:".encode("utf-8"), raw_bytes)
 
 
@@ -437,7 +445,8 @@ def _run_portrait_analysis_pipeline(
     task_target: Optional[tuple[str, str, str]] = None,
 ) -> Dict[str, Any]:
     """Strict zero-fallback portrait analysis: Parse-Pro-Max 512px + MediaPipe 478-pt Face
-    Landmarker + RetouchNet-Commercial 768px. Hair-level matting runs on demand via `/api/matting`.
+    Landmarker + RetouchNet-Commercial 768px (+ optional SculptFlow Dual Experts when staged).
+    Hair-level matting runs on demand via `/api/matting`.
     """
     t0 = time.perf_counter()
 
@@ -472,7 +481,7 @@ def _run_portrait_analysis_pipeline(
     glasses_frame = pm_refined.get("glassesFrame")
     glasses_lens = pm_refined.get("glassesLens")
 
-    _step("retouch", "Ceivi-RetouchNet-Commercial 768px 商业级精修…", 74)
+    _step("retouch", "Ceivi-RetouchNet-Commercial 768px 商业级精修…", 72)
     rn_res = run_retouchnet_pro(
         work_rgb,
         masks_f,
@@ -485,8 +494,19 @@ def _run_portrait_analysis_pipeline(
     blemish_rgb = rn_res.blemish_rgb_u8
     wrinkle_rgb = rn_res.wrinkle_rgb_u8
 
+    sculpt_faces: Optional[List[Dict[str, Any]]] = None
+    sculpt_body: Optional[Dict[str, Any]] = None
+    sculpt_reveal_u8: Optional[np.ndarray] = None
+    if pro_model_manager.is_sculptflow_active():
+        _step("sculptflow", "Ceivi-SculptFlow-Pro 神经美颜与美体流场预测…", 85)
+        sculpt_faces = run_facesculpt_pro(work_rgb, faces, pm_refined)
+        body_out = run_bodysculpt_pro(work_rgb, pm_refined, faces)
+        if body_out is not None:
+            sculpt_body, sculpt_reveal_u8 = body_out
+
     _step("saving", "写入缓存与纹理打包…", 95)
     mask_urls: Dict[str, str] = {}
+    bg_reveal_url: Optional[str] = None
     if task_target is not None:
         t_uid, t_pid, t_tid = task_target
         for m_key, m_arr in masks_f.items():
@@ -495,6 +515,10 @@ def _run_portrait_analysis_pipeline(
         neutral_url = tenant_storage.save_ai_rgb_png(t_uid, t_pid, t_tid, "delta_neutral_gray", neutral_gray)
         blemish_url = tenant_storage.save_ai_rgb_jpg(t_uid, t_pid, t_tid, "delta_blemish", blemish_rgb, quality=94)
         wrinkle_url = tenant_storage.save_ai_rgb_jpg(t_uid, t_pid, t_tid, "delta_wrinkle", wrinkle_rgb, quality=94)
+        if sculpt_reveal_u8 is not None:
+            bg_reveal_url = tenant_storage.save_ai_mask_png(
+                t_uid, t_pid, t_tid, "mask_body_bg_reveal", sculpt_reveal_u8
+            )
     else:
         for m_key, m_arr in masks_f.items():
             m_u8 = np.clip(np.round(m_arr * 255.0), 0, 255).astype(np.uint8)
@@ -503,6 +527,8 @@ def _run_portrait_analysis_pipeline(
         neutral_url = cache_store.save_rgb_png(ns, "delta_neutral_gray", neutral_gray)
         blemish_url = cache_store.save_rgb_jpg(ns, "delta_blemish", blemish_rgb, quality=94)
         wrinkle_url = cache_store.save_rgb_jpg(ns, "delta_wrinkle", wrinkle_rgb, quality=94)
+        if sculpt_reveal_u8 is not None:
+            bg_reveal_url = cache_store.save_mask_png(ns, "mask_body_bg_reveal", sculpt_reveal_u8)
 
     deltas: Dict[str, str] = {
         "neutralGrayDelta": neutral_url,
@@ -520,6 +546,12 @@ def _run_portrait_analysis_pipeline(
         "deltas": deltas,
         "timingMs": elapsed_ms,
     }
+    if sculpt_faces is not None or sculpt_body is not None:
+        payload["sculptFlow"] = {
+            "faces": sculpt_faces or [],
+            "body": sculpt_body,
+            "bgRevealMaskUrl": bg_reveal_url,
+        }
     if task_target is None:
         cache_store.set_json(ns, payload)
     return payload
@@ -551,6 +583,8 @@ def _analyze_persisted_task(
         "wrinkleDelta": deltas.get("wrinkleDelta"),
         "timingMs": payload.get("timingMs"),
     }
+    if payload.get("sculptFlow"):
+        ai_assets["sculptFlow"] = payload["sculptFlow"]
     return ai_assets, False
 
 
@@ -740,7 +774,53 @@ def matting_endpoint(
 
 
 # ---------------------------------------------------------------------------
-# 4. POST /api/inpaint
+# 4a. POST /api/erase/detect  (Ceivi-ClutterSeg M Auto Passerby/Clutter Detection)
+# ---------------------------------------------------------------------------
+@app.post("/api/erase/detect")
+def erase_detect_endpoint(
+    request: Request,
+    image: UploadFile = File(...),
+    conf: float = Form(default=0.25),
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    is_guest = _is_guest_request(request)
+    conf_clamped = round(max(0.10, min(0.80, float(conf))), 2)
+    with admission_controller.byte_reservation() as res:
+        img_bytes = admission_controller.read_bounded_upload(image, res)
+        if not img_bytes:
+            raise HTTPException(status_code=400, detail="Empty image upload")
+        if is_guest:
+            _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
+
+        det_hash = sha256_bytes(
+            f"clutterseg_m_v1:{conf_clamped:.2f}:".encode("ascii"),
+            img_bytes,
+        )
+        ns = f"{_cache_ns_prefix(request)}clutter_{det_hash}"
+        cached = cache_store.get_json(ns)
+        if cached is not None:
+            cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return cached
+
+        with admission_controller.heavy_slot(wait=True, timeout=6.0):
+            try:
+                rgb_orig, _, _ = decode_image_bytes(img_bytes)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
+
+            work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
+            result = run_clutterseg_detect(work_rgb, conf_thr=conf_clamped)
+            payload: Dict[str, Any] = {
+                "photoHash": det_hash,
+                **result,
+                "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+            cache_store.set_json(ns, payload)
+            return payload
+
+
+# ---------------------------------------------------------------------------
+# 4. POST /api/inpaint  (Ceivi-EraseDiff 4-Step Pure-ONNX INT8, source-res crop)
 # ---------------------------------------------------------------------------
 @app.post("/api/inpaint")
 def inpaint_endpoint(
@@ -748,6 +828,7 @@ def inpaint_endpoint(
     image: UploadFile = File(...),
     mask: UploadFile = File(...),
     task_id: Optional[str] = Form(default=None),
+    steps: Optional[int] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     is_guest = _is_guest_request(request)
@@ -759,6 +840,7 @@ def inpaint_endpoint(
         task_row = accounts_repo.get_task_raw(owner_uid, task_id)
         if task_row is None:
             raise HTTPException(status_code=404, detail="任务不存在")
+    eff_steps = max(2, min(8, int(steps))) if steps is not None else 4
     with admission_controller.byte_reservation() as res:
         img_bytes = admission_controller.read_bounded_upload(image, res)
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
@@ -767,7 +849,12 @@ def inpaint_endpoint(
         if is_guest:
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
-        combo_hash = sha256_bytes(b"inpaint_v3_lama:", img_bytes, b"::mask::", mask_bytes)
+        combo_hash = sha256_bytes(
+            f"inpaint_v4_erasediff_int8_s{eff_steps}:".encode("ascii"),
+            img_bytes,
+            b"::mask::",
+            mask_bytes,
+        )
         ns = f"{_cache_ns_prefix(request)}inpaint_{combo_hash}"
         if task_row is None:
             cached = cache_store.get_json(ns)
@@ -781,7 +868,8 @@ def inpaint_endpoint(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid image: {exc}") from exc
 
-            work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
+            # Preserve source resolution up to MAX_INPAINT_LONG_EDGE (4096px) — fixes P0 1024px downscale loss!
+            work_rgb, _ = resize_long_edge(rgb_orig, MAX_INPAINT_LONG_EDGE)
             wh, ww = work_rgb.shape[:2]
 
             try:
@@ -789,23 +877,31 @@ def inpaint_endpoint(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid mask image: {exc}") from exc
 
-            repaired = run_seamless_inpaint(work_rgb, mask_f)
+            repaired = (
+                run_seamless_inpaint(work_rgb, mask_f, steps=eff_steps)
+                if steps is not None
+                else run_seamless_inpaint(work_rgb, mask_f)
+            )
             if task_row is not None and owner_uid:
                 pid = task_row["project_id"]
                 tid = task_row["id"]
                 res_url = tenant_storage.save_ai_rgb_jpg(
-                    owner_uid, pid, tid, f"inpaint_{combo_hash[:12]}", repaired, quality=94
+                    owner_uid, pid, tid, f"inpaint_{combo_hash[:12]}", repaired, quality=96
                 )
                 total_bytes = tenant_storage.measure_task_bytes(owner_uid, pid, tid)
                 accounts_repo.merge_task_ai_fields(
                     owner_uid, tid, {"inpaintResultUrl": res_url}, file_bytes=total_bytes
                 )
             else:
-                res_url = cache_store.save_rgb_jpg(ns, "inpaint_result", repaired, quality=94)
+                res_url = cache_store.save_rgb_jpg(ns, "inpaint_result", repaired, quality=96)
 
             payload = {
                 "photoHash": combo_hash,
                 "resultUrl": res_url,
+                "engine": "ceivi_erasediff_int8",
+                "steps": eff_steps,
+                "width": ww,
+                "height": wh,
                 "timingMs": round((time.perf_counter() - t0) * 1000.0, 2),
             }
             if task_row is None:

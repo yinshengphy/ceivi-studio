@@ -174,17 +174,19 @@ void main() {
   }
   float protect = clamp(1.0 - eraseVal, 0.0, 1.0);
 
-  // 1. AI Inpaint Result (full composite RGB from /api/inpaint, respects erase brush)
+  // 1. AI Inpaint Result (single-pass effective alpha, respects erase brush — 0 drift outside mask!)
+  float inpBlend = 0.0;
   if (uHasInpaint > 0.5) {
     vec3 inp = texture(uInpaintTex, vUv).rgb;
-    // Optional cumulative inpaint region mask: only replace painted areas so the
-    // (proxy-resolution) inpaint plate never softens untouched pixels at export.
     float inpW = 1.0;
     if (uHasInpaintMask > 0.5) {
       vec4 m = texture(uInpaintMask, vUv);
       inpW = max(m.r, max(m.g, m.b)) * m.a;
     }
-    col = mix(col, inp, protect * inpW);
+    inpBlend = protect * inpW;
+    if (inpBlend > 0.0039) {
+      col = mix(col, inp, inpBlend);
+    }
   }
 
   // Semantic masks (with smooth YCbCr skin fallback before AI analysis returns)
@@ -256,7 +258,8 @@ void main() {
     aiDenoise > 0.005 ||
     uEnhanceDetail > 0.005;
 
-  vec3 baseOrig = uHasInpaint > 0.5 ? texture(uInpaintTex, vUv).rgb : orig;
+  // P0 Fix: baseOrig is col (native full-res orig everywhere outside inpaint mask!)
+  vec3 baseOrig = col;
   vec3 fineBlur = col;
   vec3 medBlur = col;
   if (needBilateral) {
@@ -265,7 +268,7 @@ void main() {
     float resScale = clamp(longEdgePx / 2048.0, 0.55, 2.5);
     float fineR = 1.6 * resScale;
     float medR = 5.0 * resScale;
-    if (uHasInpaint > 0.5) {
+    if (inpBlend > 0.01) {
       fineBlur = bilateralBlur(uInpaintTex, vUv, baseOrig, fineR, 0.065);
       medBlur  = bilateralBlur(uInpaintTex, vUv, baseOrig, medR, 0.105);
     } else {
@@ -810,9 +813,12 @@ uniform sampler2D uMatchLutTex;   // unit 3: 1089x33 AI ColorMatch 3D LUT
 uniform sampler2D uMaskA;         // unit 4: person, faceSkin, skin, hair
 uniform sampler2D uMaskB;         // unit 5: clothes, background, eyes, lips
 uniform sampler2D uBrushMasksTex; // unit 6: packed brush local masks (R,G,B,A)
+uniform sampler2D uWarpMaskUvTex; // unit 7: optional PASS3 inverse warp flow (128/255 == 0.0)
 
 uniform vec2 uTexelSize;
 uniform float uHasMasks;
+uniform float uHasWarpMaskUv;
+uniform float uWarpMaskMaxShift;
 
 // AI 2.5D Studio Relight
 uniform vec3 uRelight; // x=intensity (0..1), y=angleRad, z=warmth (-1..1)
@@ -1034,8 +1040,13 @@ float evalLocalMask(int idx, vec2 uv, vec4 maskA, vec4 maskB, float skinFb) {
 
 void main() {
   vec3 col = texture(uInputTex, vUv).rgb;
-  vec4 maskA = uHasMasks > 0.5 ? texture(uMaskA, vUv) : vec4(0.0);
-  vec4 maskB = uHasMasks > 0.5 ? texture(uMaskB, vUv) : vec4(0.0);
+  vec2 maskUv = vUv;
+  if (uHasWarpMaskUv > 0.5) {
+    vec2 wDelta = (texture(uWarpMaskUvTex, vUv).rg - (128.0 / 255.0)) * (255.0 / 127.0) * uWarpMaskMaxShift;
+    maskUv = clamp(vUv + wDelta, 0.0, 1.0);
+  }
+  vec4 maskA = uHasMasks > 0.5 ? texture(uMaskA, maskUv) : vec4(0.0);
+  vec4 maskB = uHasMasks > 0.5 ? texture(uMaskB, maskUv) : vec4(0.0);
   float skinFb = detectSkinFallback(col);
 
   // ------------------------------------------------------------------

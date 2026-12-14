@@ -6,6 +6,9 @@ import {
   type EditRecipe,
   type LiquifyStroke,
   type PortraitSettings,
+  type SculptFlowAssets,
+  type SculptFlowBodyItem,
+  type SculptFlowFaceItem,
 } from '../types/recipe';
 
 export const LIQUIFY_GRID_SIZE = 64;
@@ -237,22 +240,23 @@ function buildFaceWarpOps(
   face: DetectedFace,
   settings: PortraitSettings,
   aspect: number,
-  ops: WarpOp[]
+  ops: WarpOp[],
+  skipNeuralFace: boolean = false
 ): void {
   const a = extractFaceAnchors(face);
   const lq = settings.liquify;
-  const auto = (lq.autoSlim || 0) / 100;
+  const auto = skipNeuralFace ? 0 : (lq.autoSlim || 0) / 100;
 
-  const slimFace = Math.max(-1, Math.min(1, lq.slimFace / 100 + auto * 0.55));
+  const slimFace = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.slimFace / 100 + auto * 0.55));
   const narrowFace = Math.max(-1, Math.min(1, lq.narrowFace / 100 + auto * 0.2));
   const smallFace = Math.max(-1, Math.min(1, lq.smallFace / 100 + auto * 0.2));
   const jawline = Math.max(-1, Math.min(1, lq.jawline / 100 + auto * 0.4));
   const chinLength = lq.chinLength / 100;
-  const cheekbone = Math.max(-1, Math.min(1, lq.cheekbone / 100 + auto * 0.25));
+  const cheekbone = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.cheekbone / 100 + auto * 0.25));
   const temple = lq.temple / 100;
   const forehead = lq.forehead / 100;
 
-  const bigEyes = Math.max(-1, Math.min(1, lq.bigEyes / 100 + auto * 0.2));
+  const bigEyes = skipNeuralFace ? 0 : Math.max(-1, Math.min(1, lq.bigEyes / 100 + auto * 0.2));
   const eyeDistance = lq.eyeDistance / 100;
   const eyeTilt = lq.eyeTilt / 100;
   const lowerEyelid = lq.lowerEyelid / 100;
@@ -697,15 +701,16 @@ function buildBodyWarpOps(
   pose: BodyPose | null,
   faces: DetectedFace[],
   aspect: number,
-  ops: WarpOp[]
+  ops: WarpOp[],
+  skipNeuralBody: boolean = false
 ): void {
-  const auto = (body.autoShape || 0) / 100;
+  const auto = skipNeuralBody ? 0 : (body.autoShape || 0) / 100;
   const slimBody = Math.max(-1, Math.min(1, body.slimBody / 100 + auto * 0.35));
-  const longLegs = Math.max(0, Math.min(1, body.longLegs / 100 + auto * 0.45));
-  const slimWaist = Math.max(0, Math.min(1, body.slimWaist / 100 + auto * 0.55));
-  const slimArms = Math.max(0, Math.min(1, body.slimArms / 100 + auto * 0.3));
+  const longLegs = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.longLegs / 100 + auto * 0.45));
+  const slimWaist = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.slimWaist / 100 + auto * 0.55));
+  const slimArms = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.slimArms / 100 + auto * 0.3));
   const smallHead = Math.max(0, Math.min(1, body.smallHead / 100 + auto * 0.2));
-  const swanNeck = Math.max(0, Math.min(1, body.swanNeck / 100 + auto * 0.25));
+  const swanNeck = skipNeuralBody ? 0 : Math.max(0, Math.min(1, body.swanNeck / 100 + auto * 0.25));
 
   if (
     Math.abs(slimBody) < 1e-3 &&
@@ -1144,6 +1149,252 @@ export function evaluateWarpOpsAt(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Neural SculptFlow-Pro (FaceSculpt-Pro 256px + BodySculpt-Pro 512px) Engine
+// ---------------------------------------------------------------------------
+
+const decodedFlowCache = new Map<string, Int8Array>();
+
+function decodeFlowI8B64(b64: string, expectedLen: number): Int8Array | null {
+  const cached = decodedFlowCache.get(b64);
+  if (cached) return cached;
+  try {
+    const bin = atob(b64);
+    if (bin.length < expectedLen) return null;
+    const arr = new Int8Array(expectedLen);
+    for (let i = 0; i < expectedLen; i++) {
+      const byte = bin.charCodeAt(i);
+      arr[i] = byte > 127 ? byte - 256 : byte;
+    }
+    if (decodedFlowCache.size > 32) {
+      const firstKey = decodedFlowCache.keys().next().value;
+      if (firstKey !== undefined) decodedFlowCache.delete(firstKey);
+    }
+    decodedFlowCache.set(b64, arr);
+    return arr;
+  } catch {
+    return null;
+  }
+}
+
+function sampleFlow6Bilinear(
+  data: Int8Array,
+  gridSize: number,
+  u01: number,
+  v01: number,
+  w0: number,
+  w1: number,
+  w2: number
+): Vec2 {
+  const gx = Math.max(0, Math.min(gridSize - 1, u01 * gridSize - 0.5));
+  const gy = Math.max(0, Math.min(gridSize - 1, v01 * gridSize - 0.5));
+  const x0 = Math.floor(gx);
+  const y0 = Math.floor(gy);
+  const x1 = Math.min(gridSize - 1, x0 + 1);
+  const y1 = Math.min(gridSize - 1, y0 + 1);
+  const fx = gx - x0;
+  const fy = gy - y0;
+  const stride = gridSize * gridSize;
+
+  const sampleCh = (ch: number): number => {
+    const base = ch * stride;
+    const v00 = data[base + y0 * gridSize + x0];
+    const v10 = data[base + y0 * gridSize + x1];
+    const v01_ = data[base + y1 * gridSize + x0];
+    const v11 = data[base + y1 * gridSize + x1];
+    const top = v00 + (v10 - v00) * fx;
+    const bot = v01_ + (v11 - v01_) * fx;
+    return (top + (bot - top) * fy) / 127.0;
+  };
+
+  let du = 0;
+  let dv = 0;
+  if (Math.abs(w0) > 1e-5) {
+    du += sampleCh(0) * w0;
+    dv += sampleCh(1) * w0;
+  }
+  if (Math.abs(w1) > 1e-5) {
+    du += sampleCh(2) * w1;
+    dv += sampleCh(3) * w1;
+  }
+  if (Math.abs(w2) > 1e-5) {
+    du += sampleCh(4) * w2;
+    dv += sampleCh(5) * w2;
+  }
+  return { x: du, y: dv };
+}
+
+interface ActiveNeuralFace {
+  item: SculptFlowFaceItem;
+  data: Int8Array;
+  wSlim: number;
+  wCheek: number;
+  wEyes: number;
+}
+
+interface ActiveNeuralBody {
+  item: SculptFlowBodyItem;
+  data: Int8Array;
+  wArms: number;
+  wWaist: number;
+  wNeck: number;
+  longLegsStrength: number;
+  headYMin: number | null;
+}
+
+interface CompiledNeuralSculpt {
+  faces: ActiveNeuralFace[];
+  body: ActiveNeuralBody | null;
+  hasAny: boolean;
+}
+
+function compileNeuralSculpt(
+  recipe: EditRecipe,
+  faces: DetectedFace[],
+  sculptFlow?: SculptFlowAssets | null
+): CompiledNeuralSculpt {
+  const empty: CompiledNeuralSculpt = { faces: [], body: null, hasAny: false };
+  if (!sculptFlow) return empty;
+
+  const activeFaces: ActiveNeuralFace[] = [];
+  for (const sf of sculptFlow.faces || []) {
+    const g = sf.gridSize;
+    if (g < 4 || !sf.flowsI8B64) continue;
+    const resolved = resolvePortraitForFace(recipe.portrait, sf.faceId);
+    const lq = resolved.liquify;
+    const autoAmt = Math.max(0, Math.min(1, (lq.autoSlim || 0) / 100));
+    // Child protection: auto weights are strictly 0.0 when isChild === true, while manual sliders remain user-controllable
+    const autoSlimW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.slimFace ?? 0);
+    const autoCheekW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.cheekbone ?? 0);
+    const autoEyesW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.bigEyes ?? 0);
+
+    const wSlim = Math.max(-1, Math.min(1, (lq.slimFace || 0) / 100 + autoSlimW));
+    const wCheek = Math.max(-1, Math.min(1, (lq.cheekbone || 0) / 100 + autoCheekW));
+    const wEyes = Math.max(-1, Math.min(1, (lq.bigEyes || 0) / 100 + autoEyesW));
+    if (Math.abs(wSlim) < 1e-4 && Math.abs(wCheek) < 1e-4 && Math.abs(wEyes) < 1e-4) {
+      continue;
+    }
+    const data = decodeFlowI8B64(sf.flowsI8B64, 6 * g * g);
+    if (!data) continue;
+    activeFaces.push({ item: sf, data, wSlim, wCheek, wEyes });
+  }
+
+  let activeBody: ActiveNeuralBody | null = null;
+  const sb = sculptFlow.body;
+  if (sb && sb.gridSize >= 4 && sb.flowsI8B64) {
+    const b = recipe.bodyBg.body;
+    const autoAmt = Math.max(0, Math.min(1, (b.autoShape || 0) / 100));
+    const wArms = Math.max(-1, Math.min(1, (b.slimArms || 0) / 100 + autoAmt * (sb.autoWeights?.slimArms ?? 0)));
+    const wWaist = Math.max(-1, Math.min(1, (b.slimWaist || 0) / 100 + autoAmt * (sb.autoWeights?.slimWaist ?? 0)));
+    const wNeck = Math.max(-1, Math.min(1, (b.swanNeck || 0) / 100 + autoAmt * (sb.autoWeights?.swanNeck ?? 0)));
+    const longLegsStrength = Math.max(
+      0,
+      Math.min(1, (b.longLegs || 0) / 100 + autoAmt * (sb.legParams?.autoLongLegs ?? 0))
+    );
+    if (
+      Math.abs(wArms) > 1e-4 ||
+      Math.abs(wWaist) > 1e-4 ||
+      Math.abs(wNeck) > 1e-4 ||
+      longLegsStrength > 1e-4
+    ) {
+      const data = decodeFlowI8B64(sb.flowsI8B64, 6 * sb.gridSize * sb.gridSize);
+      if (data) {
+        let headYMin: number | null = null;
+        for (const f of faces) {
+          const topY = f.bbox[1];
+          headYMin = headYMin === null ? topY : Math.min(headYMin, topY);
+        }
+        activeBody = {
+          item: sb,
+          data,
+          wArms,
+          wWaist,
+          wNeck,
+          longLegsStrength,
+          headYMin,
+        };
+      }
+    }
+  }
+
+  return {
+    faces: activeFaces,
+    body: activeBody,
+    hasAny: activeFaces.length > 0 || activeBody !== null,
+  };
+}
+
+/**
+ * Evaluate exact backward UV offset delta(u, v) for neural SculptFlow (I_out(u, v) = I_in(u + du, v + dv)).
+ */
+function evalNeuralBackwardDelta(u: number, v: number, neural: CompiledNeuralSculpt): Vec2 {
+  let du = 0;
+  let dv = 0;
+
+  for (let i = 0; i < neural.faces.length; i++) {
+    const nf = neural.faces[i];
+    const [cx0, cy0, cw, ch] = nf.item.cropBox;
+    if (u < cx0 || u > cx0 + cw || v < cy0 || v > cy0 + ch || cw <= 1e-5 || ch <= 1e-5) {
+      continue;
+    }
+    const lu = (u - cx0) / cw;
+    const lv = (v - cy0) / ch;
+    const ms = nf.item.maxShifts;
+    const d = sampleFlow6Bilinear(
+      nf.data,
+      nf.item.gridSize,
+      lu,
+      lv,
+      nf.wSlim * ms[0],
+      nf.wCheek * ms[1],
+      nf.wEyes * ms[2]
+    );
+    du += d.x * cw;
+    dv += d.y * ch;
+  }
+
+  const nb = neural.body;
+  if (nb) {
+    const ms = nb.item.maxShifts;
+    if (Math.abs(nb.wArms) > 1e-4 || Math.abs(nb.wWaist) > 1e-4 || Math.abs(nb.wNeck) > 1e-4) {
+      const d = sampleFlow6Bilinear(
+        nb.data,
+        nb.item.gridSize,
+        u,
+        v,
+        nb.wArms * ms[0],
+        nb.wWaist * ms[1],
+        nb.wNeck * ms[2]
+      );
+      du += d.x;
+      dv += d.y;
+    }
+    // Foot-anchored 1D long-legs vertical remap (feet strictly anchored: dv == 0 for v >= yAnkle!)
+    if (nb.longLegsStrength > 1e-4) {
+      const yp = nb.item.legParams.yPelvis;
+      const ya = nb.item.legParams.yAnkle;
+      const legSpan = Math.max(0.05, ya - yp);
+      const rawLift = nb.longLegsStrength * 0.12 * legSpan;
+      const maxSafeLift =
+        nb.headYMin !== null ? Math.max(0, nb.headYMin * 0.55) : Math.max(0, yp * 0.18);
+      const lift = Math.min(rawLift, maxSafeLift);
+      if (lift > 1e-5 && v < ya) {
+        const ypNew = yp - lift;
+        if (v >= ypNew) {
+          const tLeg = Math.max(0, Math.min(1, (ya - v) / Math.max(1e-4, ya - ypNew)));
+          dv += lift * tLeg;
+        } else {
+          const topPad = Math.max(0.04, ypNew * 0.35);
+          const tTop = Math.max(0, Math.min(1, v / topPad));
+          dv += lift * (3 * tTop * tTop - 2 * tTop * tTop * tTop);
+        }
+      }
+    }
+  }
+
+  return { x: du, y: dv };
+}
+
 /**
  * Compile all warp operations for the current recipe, faces, pose, and image aspect ratio.
  */
@@ -1152,24 +1403,27 @@ export function collectWarpOps(
   faces: DetectedFace[],
   pose: BodyPose | null,
   aspect: number = 1.0,
-  poses?: BodyPose[]
+  poses?: BodyPose[],
+  sculptFlow?: SculptFlowAssets | null
 ): WarpOp[] {
   const ops: WarpOp[] = [];
+  const neuralFaceIds = new Set((sculptFlow?.faces ?? []).map((f) => f.faceId));
+  const hasNeuralBody = Boolean(sculptFlow?.body);
 
   // Multi-face traversal with per-face overrides!
   for (const face of faces) {
     const resolved = resolvePortraitForFace(recipe.portrait, face.id);
-    buildFaceWarpOps(face, resolved, aspect, ops);
+    buildFaceWarpOps(face, resolved, aspect, ops, neuralFaceIds.has(face.id));
   }
 
-  // Body reshaping (supports multi-person RTMW-x poses for group photos)
+  // Body reshaping (neural BodySculpt-Pro handles slimArms/slimWaist/swanNeck/longLegs when active)
   const poseList = poses && poses.length > 0 ? poses : pose ? [pose] : [];
   if (poseList.length > 0) {
     for (const p of poseList) {
-      buildBodyWarpOps(recipe.bodyBg.body, p, faces, aspect, ops);
+      buildBodyWarpOps(recipe.bodyBg.body, p, faces, aspect, ops, hasNeuralBody);
     }
   } else {
-    buildBodyWarpOps(recipe.bodyBg.body, null, faces, aspect, ops);
+    buildBodyWarpOps(recipe.bodyBg.body, null, faces, aspect, ops, hasNeuralBody);
   }
 
   // Manual liquify brush strokes
@@ -1189,11 +1443,24 @@ export function computeLiquifyDisplacements(
   pose: BodyPose | null,
   aspect: number = 1.0,
   pinBorders: boolean = true,
-  poses?: BodyPose[]
+  poses?: BodyPose[],
+  sculptFlow?: SculptFlowAssets | null
 ): Vec2[] {
-  const ops = collectWarpOps(recipe, faces, pose, aspect, poses);
+  const ops = collectWarpOps(recipe, faces, pose, aspect, poses, sculptFlow);
+  const neural = compileNeuralSculpt(recipe, faces, sculptFlow);
   return points.map((p) => {
-    const dst = evaluateWarpOpsAt(p.x, p.y, ops, pinBorders);
+    let x = p.x;
+    let y = p.y;
+    if (neural.hasAny) {
+      // Exact 2-step fixed-point inversion from backward flow to forward mesh displacement
+      const d0 = evalNeuralBackwardDelta(x, y, neural);
+      const c1x = x - d0.x;
+      const c1y = y - d0.y;
+      const d1 = evalNeuralBackwardDelta(c1x, c1y, neural);
+      x -= d1.x;
+      y -= d1.y;
+    }
+    const dst = ops.length > 0 ? evaluateWarpOpsAt(x, y, ops, pinBorders) : { x, y };
     return { x: dst.x - p.x, y: dst.y - p.y };
   });
 }
@@ -1246,7 +1513,7 @@ export function createBaseLiquifyMesh(gridSize: number = LIQUIFY_GRID_SIZE): Liq
 }
 
 /**
- * Update `mesh.positions` in-place from the current recipe, faces, pose, and image aspect ratio.
+ * Update `mesh.positions` in-place from the current recipe, faces, pose, and optional neural SculptFlow.
  * Runs in < 1.5ms for a 64x64 mesh (4225 vertices) — easily sustaining 60fps.
  */
 export function updateLiquifyMeshPositions(
@@ -1256,21 +1523,44 @@ export function updateLiquifyMeshPositions(
   pose: BodyPose | null,
   aspect: number = 1.0,
   pinBorders: boolean = true,
-  poses?: BodyPose[]
+  poses?: BodyPose[],
+  sculptFlow?: SculptFlowAssets | null
 ): boolean {
-  const ops = collectWarpOps(recipe, faces, pose, aspect, poses);
+  const ops = collectWarpOps(recipe, faces, pose, aspect, poses, sculptFlow);
+  const neural = compileNeuralSculpt(recipe, faces, sculptFlow);
   const { uvs, positions, vertexCount } = mesh;
 
-  if (ops.length === 0) {
+  if (ops.length === 0 && !neural.hasAny) {
     positions.set(uvs);
     return false;
   }
 
   for (let i = 0; i < vertexCount; i++) {
     const idx = i * 2;
-    const dst = evaluateWarpOpsAt(uvs[idx], uvs[idx + 1], ops, pinBorders);
-    positions[idx] = dst.x;
-    positions[idx + 1] = dst.y;
+    const u = uvs[idx];
+    const v = uvs[idx + 1];
+    let x = u;
+    let y = v;
+    if (neural.hasAny) {
+      // Exact 2-step fixed-point inversion from backward flow to forward mesh displacement
+      const d0 = evalNeuralBackwardDelta(u, v, neural);
+      const d1 = evalNeuralBackwardDelta(u - d0.x, v - d0.y, neural);
+      x = u - d1.x;
+      y = v - d1.y;
+    }
+    if (ops.length > 0) {
+      const dst = evaluateWarpOpsAt(x, y, ops, pinBorders);
+      x = dst.x;
+      y = dst.y;
+    } else if (pinBorders) {
+      const edgeMargin = 0.025;
+      const bw = Math.min(1, Math.max(0, Math.min(u, 1 - u) / edgeMargin)) *
+        Math.min(1, Math.max(0, Math.min(v, 1 - v) / edgeMargin));
+      x = u + (x - u) * bw;
+      y = v + (y - v) * bw;
+    }
+    positions[idx] = Math.max(-0.05, Math.min(1.05, x));
+    positions[idx + 1] = Math.max(-0.05, Math.min(1.05, y));
   }
 
   // Light Jacobian / foldover damping pass if extreme opposite sliders collide
@@ -1305,6 +1595,30 @@ export function updateLiquifyMeshPositions(
 }
 
 /**
+ * Pack the PASS3 mesh's inverse UV displacement `(srcUv - dstPos)` into an RGBA8 buffer
+ * (`128 == strict 0.0`) so PASS4 semantic masks stay pixel-locked to sculpted silhouettes.
+ */
+export function fillInverseMaskUvBuffer(
+  mesh: LiquifyMeshGeometry,
+  outRgba: Uint8Array,
+  maxShift: number = 0.15
+): void {
+  const { positions, uvs, vertexCount } = mesh;
+  const invScale = 127.0 / Math.max(1e-4, maxShift);
+  for (let i = 0; i < vertexCount; i++) {
+    const pIdx = i * 2;
+    // Backward offset for output coordinate: approximates srcUv - dstPos smoothly
+    const du = uvs[pIdx] - positions[pIdx];
+    const dv = uvs[pIdx + 1] - positions[pIdx + 1];
+    const o = i * 4;
+    outRgba[o] = Math.max(1, Math.min(255, Math.round(128 + du * invScale)));
+    outRgba[o + 1] = Math.max(1, Math.min(255, Math.round(128 + dv * invScale)));
+    outRgba[o + 2] = 0;
+    outRgba[o + 3] = 255;
+  }
+}
+
+/**
  * Convenience builder returning a fresh deformed mesh geometry.
  */
 export function buildLiquifyMeshGeometry(
@@ -1314,9 +1628,10 @@ export function buildLiquifyMeshGeometry(
   aspect: number = 1.0,
   gridSize: number = LIQUIFY_GRID_SIZE,
   pinBorders: boolean = true,
-  poses?: BodyPose[]
+  poses?: BodyPose[],
+  sculptFlow?: SculptFlowAssets | null
 ): LiquifyMeshGeometry {
   const mesh = createBaseLiquifyMesh(gridSize);
-  updateLiquifyMeshPositions(mesh, recipe, faces, pose, aspect, pinBorders, poses);
+  updateLiquifyMeshPositions(mesh, recipe, faces, pose, aspect, pinBorders, poses, sculptFlow);
   return mesh;
 }

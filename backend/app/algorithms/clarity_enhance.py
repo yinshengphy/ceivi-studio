@@ -414,15 +414,20 @@ def run_clarity_enhance(
             "PASS 0 clarity enhancement weights (real_esrgan_x2.fp16.onnx / gpen_bfr_512.fp16.onnx) are not active.",
         )
 
-    # Always release heavy PASS 0 SR/GPEN sessions after inference unless explicitly opted in
-    # via CEIVI_KEEP_CLARITY_LOADED=1 (decoupled from CEIVI_UNLOAD_HEAVY_AFTER_USE=0 used for
-    # resident core models on RTX 2060 6GB so idle VRAM remains 0 MB).
-    unload_after = ceivi_env_str("KEEP_CLARITY_LOADED", "0").strip().lower() not in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    # Keep PASS 0 clarity resident when CEIVI_KEEP_CLARITY_LOADED=1 or CEIVI_RESIDENT_ALL=1 on CUDA;
+    # otherwise release immediately after use so idle VRAM stays 0 MB on constrained hosts.
+    keep_clarity_raw = ceivi_env_str("KEEP_CLARITY_LOADED", "").strip().lower()
+    if keep_clarity_raw in ("1", "true", "yes", "on"):
+        unload_after = False
+    elif keep_clarity_raw in ("0", "false", "no", "off"):
+        unload_after = True
+    else:
+        resident_raw = ceivi_env_str("RESIDENT_ALL", "0").strip().lower()
+        keep_resident_cuda = (
+            pro_model_manager.device_info.device == "cuda"
+            and resident_raw in ("1", "true", "yes", "on")
+        )
+        unload_after = not keep_resident_cuda
     do_sr_2x = sr_active and assessment.long_edge <= MAX_SR_INPUT_LONG_EDGE
     engines_used: List[str] = []
     scale_used = 1

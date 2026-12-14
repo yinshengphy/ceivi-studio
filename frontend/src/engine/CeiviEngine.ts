@@ -24,6 +24,7 @@ import {
 import {
   LIQUIFY_GRID_SIZE,
   createBaseLiquifyMesh,
+  fillInverseMaskUvBuffer,
   hasActiveBodyOrManualLiquify,
   updateLiquifyMeshPositions,
   type LiquifyMeshGeometry,
@@ -259,6 +260,9 @@ export class CeiviEngine {
   private maskPackBTex!: WebGLTexture;
   private maskPackCTex!: WebGLTexture;
   private brushMasksTex!: WebGLTexture;
+  private warpMaskUvTex!: WebGLTexture;
+  private warpMaskUvBuf = new Uint8Array((LIQUIFY_GRID_SIZE + 1) * (LIQUIFY_GRID_SIZE + 1) * 4);
+  private hasActiveWarpMaskUv = false;
 
   // Source image texture & CPU readback cache (for eyedropper)
   private baseTex: WebGLTexture | null = null;
@@ -488,6 +492,7 @@ export class CeiviEngine {
     this.maskPackBTex = this.createSolidTexture(0, 0, 0, 0);
     this.maskPackCTex = this.createSolidTexture(0, 0, 0, 0);
     this.brushMasksTex = this.createSolidTexture(0, 0, 0, 0);
+    this.warpMaskUvTex = this.createSolidTexture(128, 128, 0, 255);
   }
 
   public isContextLost(): boolean {
@@ -1063,6 +1068,7 @@ export class CeiviEngine {
       this.maskPackBTex,
       this.maskPackCTex,
       this.brushMasksTex,
+      this.warpMaskUvTex,
     ];
     for (const tex of singleTexs) {
       if (tex) gl.deleteTexture(tex);
@@ -1359,16 +1365,23 @@ export class CeiviEngine {
 
     const useSeparatedBgFg = isBgReplace || isBokeh || isAntiDistortionProtect;
 
-    // Update 64x64 liquify mesh vertices (if separated FG, borders don't need strict pinning!)
-    updateLiquifyMeshPositions(
+    // Update 64x64 liquify mesh vertices (includes FaceSculpt-Pro & BodySculpt-Pro neural flows!)
+    const meshWarped = updateLiquifyMeshPositions(
       this.liquifyMesh,
       r,
       faces,
       pose,
       srcAspect,
       !useSeparatedBgFg,
-      poses
+      poses,
+      assets?.sculptFlow
     );
+    this.hasActiveWarpMaskUv = meshWarped;
+    if (meshWarped) {
+      fillInverseMaskUvBuffer(this.liquifyMesh, this.warpMaskUvBuf, 0.15);
+      const side = this.liquifyMesh.gridSize + 1;
+      this.uploadRgbaBytes(this.warpMaskUvTex, side, side, this.warpMaskUvBuf);
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, this.liquifyPosVbo);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.liquifyMesh.positions);
 
@@ -1554,9 +1567,12 @@ export class CeiviEngine {
     this.bindTex(4, this.maskPackATex, p4, 'uMaskA');
     this.bindTex(5, this.maskPackBTex, p4, 'uMaskB');
     this.bindTex(6, this.brushMasksTex, p4, 'uBrushMasksTex');
+    this.bindTex(7, this.warpMaskUvTex, p4, 'uWarpMaskUvTex');
 
     this.set2f(p4, 'uTexelSize', 1 / fbo4.width, 1 / fbo4.height);
     this.set1f(p4, 'uHasMasks', this.hasPackedMasks ? 1 : 0);
+    this.set1f(p4, 'uHasWarpMaskUv', this.hasActiveWarpMaskUv ? 1 : 0);
+    this.set1f(p4, 'uWarpMaskMaxShift', 0.15);
 
     // AI 2.5D Studio Relight
     this.set3f(

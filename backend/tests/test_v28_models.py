@@ -29,7 +29,6 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app import main as main_mod
-from app.algorithms.inpaint import _try_migan_inpaint, run_seamless_inpaint
 from app.algorithms.retouchnet_pro import RetouchNetProResult
 from app.config import MODEL_SPECS
 from app.main import APP_VERSION, app
@@ -40,7 +39,7 @@ from core.device import (
     required_model_names_for_device,
 )
 from core.model_manager import WEIGHTS_MANIFEST_PATH, StrictModelUnavailableError, model_manager
-from core.pro_models import PRO_MODEL_SPECS, REQUIRED_PRO_MODELS, pro_model_manager
+from core.pro_models import OPTIONAL_PRO_MODEL_SPECS, PRO_MODEL_SPECS, REQUIRED_PRO_MODELS, pro_model_manager
 
 client = TestClient(app)
 
@@ -67,8 +66,8 @@ def _load_sample_portrait() -> np.ndarray:
     return rgb
 
 
-def test_v30_strict_7_model_manifest_and_zero_legacy_models():
-    """Exactly 4 open-source models + 3 Pro-Max models are registered; all legacy/backup models are gone."""
+def test_v31_strict_manifest_and_zero_legacy_models():
+    """2 open-source models + 3 core Pro-Max + 5 self-trained extended Pro ONNX; MI-GAN & LaMa removed."""
     manifest = json.loads(WEIGHTS_MANIFEST_PATH.read_text(encoding="utf-8"))
     models = manifest["models"]
 
@@ -85,6 +84,8 @@ def test_v30_strict_7_model_manifest_and_zero_legacy_models():
         "abpn_local_detection",
         "abpn_local_inpainting",
         "retouchformer",
+        "migan_inpaint",
+        "lama_inpaint",
     }
     assert removed_models.isdisjoint(set(MODEL_SPECS.keys()))
     assert removed_models.isdisjoint(set(models.keys()))
@@ -93,8 +94,6 @@ def test_v30_strict_7_model_manifest_and_zero_legacy_models():
     expected_os_models = {
         "mediapipe_face_landmarker",
         "modnet_portrait_matting",
-        "migan_inpaint",
-        "lama_inpaint",
     }
     assert set(MODEL_SPECS.keys()) == expected_os_models
     assert set(models.keys()) == expected_os_models
@@ -106,6 +105,10 @@ def test_v30_strict_7_model_manifest_and_zero_legacy_models():
     for pname, pspec in PRO_MODEL_SPECS.items():
         assert "variants" not in pspec, f"Backup variants must be deleted from {pname}"
         assert len(pspec["sha256"]) == 64
+
+    for ext_name in ("facesculpt_pro", "bodysculpt_pro", "clutterseg_pro", "erasediff_unet", "erasediff_vae"):
+        assert ext_name in OPTIONAL_PRO_MODEL_SPECS
+        assert len(OPTIONAL_PRO_MODEL_SPECS[ext_name]["sha256"]) == 64
 
     for name, spec in MODEL_SPECS.items():
         assert spec["license"] in ("MIT", "Apache-2.0"), f"Unexpected license for {name}: {spec['license']}"
@@ -120,43 +123,25 @@ def test_v30_strict_7_model_manifest_and_zero_legacy_models():
             assert model_manager.verify_weight_integrity(name, wpath), f"SHA-256 mismatch on {wpath}"
 
 
-def test_v28_migan_inpaint_live():
-    """MI-GAN Pipeline v2 fills masked region cleanly while preserving outside pixels verbatim."""
-    if not model_manager.weight_path("migan_inpaint").exists():
-        pytest.skip("migan_pipeline_v2.onnx not present locally")
-
-    rgb = cv2.resize(_load_sample_portrait(), (384, 384))
-    hole_bin = np.zeros((384, 384), dtype=np.uint8)
-    hole_bin[160:220, 160:220] = 255
-
-    pred = _try_migan_inpaint(rgb, hole_bin)
-    assert pred is not None
-    assert pred.shape == rgb.shape
-    assert pred.dtype == np.uint8
-    diff_out = float(np.mean(np.abs(pred[:80, :80].astype(np.float32) - rgb[:80, :80].astype(np.float32))))
-    assert diff_out == 0.0
-
-    out = run_seamless_inpaint(rgb, hole_bin.astype(np.float32) / 255.0)
-    assert out.shape == rgb.shape
-    assert out.dtype == np.uint8
-
-
-def test_v30_health_and_lazy_portrait_api_contract(monkeypatch):
-    """/api/health reports strict 7-model telemetry (no deepRetouch/optional_models) and /api/analyze/portrait returns 15 masks."""
+def test_v31_health_and_lazy_portrait_api_contract(monkeypatch):
+    """/api/health reports v3.1.0 telemetry (2 open-source + 3 core Pro + extended Pro) and /api/analyze/portrait returns 15 masks."""
     h_resp = client.get("/api/health")
     assert h_resp.status_code == 200
     h_data = h_resp.json()
-    assert h_data["version"] == APP_VERSION == "3.0.0"
+    assert h_data["version"] == APP_VERSION == "3.1.0"
     assert h_data["strict_no_fallback"] is True
     assert h_data["matting_engine"] == "modnet"
     assert h_data["face_parsing_engine"] == "parse_promax"
     assert "pose_engine" not in h_data
     assert "optional_models" not in h_data
     assert "deepRetouch" not in h_data["features"]
-    assert h_data["inpaint_engine"] == "auto"
-    assert isinstance(h_data["required_models"], list) and len(h_data["required_models"]) == 7
-    assert isinstance(h_data["open_source_models"], list) and len(h_data["open_source_models"]) == 4
+    assert h_data["inpaint_engine"] == "erasediff"
+    assert isinstance(h_data["required_models"], list) and len(h_data["required_models"]) == 5
+    assert isinstance(h_data["open_source_models"], list) and len(h_data["open_source_models"]) == 2
     assert isinstance(h_data["pro_models"], dict) and len(h_data["pro_models"]) == 3
+    assert isinstance(h_data["extended_pro_models"], dict)
+    for fk in ("proSculptFlow", "proClutterSeg", "proEraseDiff"):
+        assert fk in h_data["features"]
 
     if not model_manager.weight_path("mediapipe_face_landmarker").exists():
         pytest.skip("mediapipe_face_landmarker weight not present locally")

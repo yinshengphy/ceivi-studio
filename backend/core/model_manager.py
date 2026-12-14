@@ -188,7 +188,15 @@ class ModelManager:
             return None
 
     def resident_all_enabled(self) -> bool:
-        return ceivi_env_str("RESIDENT_ALL", "0").strip().lower() in ("1", "true", "yes", "on")
+        raw = ceivi_env_str("RESIDENT_ALL", "auto").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        # Default ON for CUDA GPUs (>= 5.5 GB VRAM, e.g. RTX 2060 6GB all-models-resident mode)
+        return self.device_info.device == "cuda" and (
+            self.device_info.vram_total_mb == 0 or self.device_info.vram_total_mb >= 5500
+        )
 
     def is_loaded(self, name: str) -> bool:
         return name in self._instances
@@ -196,8 +204,7 @@ class ModelManager:
     def is_resident(self, name: str) -> bool:
         spec = MODEL_SPECS[name]
         if self.device_info.device == "cuda" and self.resident_all_enabled():
-            if name == "lama_inpaint":
-                return self.device_info.vram_total_mb >= 9000 or self.device_info.vram_limit_mb >= 7000
+            return True
         if self.device_info.device == "cuda" and "resident_on_cuda" in spec:
             return bool(spec["resident_on_cuda"])
         return bool(spec.get("resident", False))

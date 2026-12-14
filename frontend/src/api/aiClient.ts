@@ -214,6 +214,23 @@ export const aiClient = {
     return { ...res, resultUrl: resolveAssetUrl(res.resultUrl) ?? '' };
   },
 
+  async detectEraseClutter(
+    image: Blob,
+    opts: { conf?: number; signal?: AbortSignal } = {}
+  ): Promise<import('../types/recipe').EraseDetectResponse> {
+    const fd = new FormData();
+    fd.append('image', image, 'source.jpg');
+    if (typeof opts.conf === 'number') {
+      fd.append('conf', String(opts.conf));
+    }
+    return postForm<import('../types/recipe').EraseDetectResponse>(
+      API_ENDPOINTS.ERASE_DETECT,
+      fd,
+      45_000,
+      opts.signal
+    );
+  },
+
   async runAutoColor(image: Blob, signal?: AbortSignal, style?: number): Promise<AutoColorResponse> {
     const fd = new FormData();
     fd.append('image', image, 'source.jpg');
@@ -289,6 +306,14 @@ export function analysisToAssets(res: AnalyzeResult): Partial<PhotoAiAssets> {
     const u = resolveAssetUrl(v);
     if (u) masks[k] = u;
   }
+  const sculptFlow = res.sculptFlow
+    ? {
+        ...res.sculptFlow,
+        bgRevealMaskUrl: res.sculptFlow.bgRevealMaskUrl
+          ? resolveAssetUrl(res.sculptFlow.bgRevealMaskUrl)
+          : null,
+      }
+    : null;
   return {
     photoHash: res.photoHash,
     faces: res.faces || [],
@@ -299,6 +324,7 @@ export function analysisToAssets(res: AnalyzeResult): Partial<PhotoAiAssets> {
     blemishDelta: resolveAssetUrl(res.deltas?.blemishDelta),
     wrinkleDelta: resolveAssetUrl(res.deltas?.wrinkleDelta),
     cleanBgPlate: resolveAssetUrl(res.cleanBgPlate),
+    sculptFlow,
     timingMs: res.timingMs,
   };
 }

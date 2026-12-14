@@ -1,17 +1,20 @@
-"""Strict Zero-Fallback Device & Fixed 7-Model Policy for Ceivi Studio / 曦微影像 (v3.0.0).
+"""Strict Zero-Fallback Device & All-Resident ONNX Policy for Ceivi Studio / 曦微影像 (v3.1.0).
 
 Zero-fallback policy:
-  - Fixed 7-model production stack (3 self-trained Pro-Max ONNX + 4 open-source models).
+  - 2 open-source models (MediaPipe Face Landmarker + MODNet Portrait Matting) — legacy MI-GAN & LaMa removed.
+  - Self-trained & distilled Pro ONNX models (ColorNet v5, Parse-Pro-Max, RetouchNet-Commercial,
+    FaceSculpt-Pro, BodySculpt-Pro, ClutterSeg M, EraseDiff INT8 UNet + Unified FP16 VAE, Clarity SR/Face).
+  - Optimized for NVIDIA RTX 2060 6GB all-models-resident VRAM mode (~3.18 GB static weights).
   - Never silently downgrades CUDA -> CPU if CEIVI_DEVICE=cuda is explicitly requested.
   - Never falls back to legacy/backup models or classical OpenCV approximations.
 
 Reads (legacy PIXCAKE_* aliases are also accepted):
   - CEIVI_DEVICE=auto|cuda|cpu (default: auto)
-  - CEIVI_VRAM_LIMIT_MB=4500   (default: 4500 MB safe budget for 6GB RTX 2060)
+  - CEIVI_VRAM_LIMIT_MB=5000   (default: 5000 MB safe budget for 6GB RTX 2060 all-resident mode)
   - CEIVI_CPU_RAM_LIMIT_MB=2400
-  - CEIVI_INPAINT_ENGINE=auto|migan|lama
+  - CEIVI_INPAINT_ENGINE=erasediff|auto
+  - CEIVI_RESIDENT_ALL=auto|1|0 (default: 1 on CUDA GPUs >= 5.5GB VRAM)
   - CEIVI_CUDNN_CONV_ALGO_SEARCH=EXHAUSTIVE|HEURISTIC|DEFAULT|auto
-    (default: EXHAUSTIVE for fixed-shape CUDA sessions, HEURISTIC for dynamic-shape sessions)
 """
 
 from __future__ import annotations
@@ -30,8 +33,6 @@ _VALID_CUDNN_SEARCH = ("EXHAUSTIVE", "HEURISTIC", "DEFAULT")
 REQUIRED_OPEN_SOURCE_MODELS: Tuple[str, ...] = (
     "mediapipe_face_landmarker",
     "modnet_portrait_matting",
-    "migan_inpaint",
-    "lama_inpaint",
 )
 
 
@@ -45,7 +46,7 @@ class DeviceInfo:
     cpu_ram_limit_mb: int
     matting_engine: str  # always "modnet"
     face_parsing_engine: str  # always "parse_promax"
-    inpaint_engine: str  # "auto" | "migan" | "lama"
+    inpaint_engine: str  # "erasediff"
     strict_no_fallback: bool
     unload_heavy_after_use: bool
     fp16_capable: bool
@@ -103,10 +104,11 @@ def _detect_ort_providers() -> Tuple[str, ...]:
 
 
 def _resolve_inpaint_engine() -> str:
-    req = ceivi_env_str("INPAINT_ENGINE", "auto").strip().lower()
-    if req in ("auto", "migan", "lama"):
-        return req
-    return "auto"
+    req = ceivi_env_str("INPAINT_ENGINE", "erasediff").strip().lower()
+    if req in ("auto", "erasediff", ""):
+        return "erasediff"
+    logger.warning("Legacy/unknown CEIVI_INPAINT_ENGINE=%r ignored; using 'erasediff'", req)
+    return "erasediff"
 
 
 def _resolve_unload_heavy_after_use(use_cuda: bool) -> bool:
@@ -138,7 +140,7 @@ def resolve_cudnn_conv_algo_search(fixed_shape: bool = True) -> str:
 
 
 def required_model_names_for_device(info: DeviceInfo) -> Tuple[str, ...]:
-    """Return the exact 4 required open-source models (all legacy/backup models removed)."""
+    """Return the 2 required open-source models (MI-GAN & LaMa replaced by self-trained EraseDiff)."""
     _ = info
     return REQUIRED_OPEN_SOURCE_MODELS
 
@@ -149,7 +151,7 @@ def detect_device() -> DeviceInfo:
     if requested not in ("auto", "cuda", "cpu"):
         requested = "auto"
 
-    default_vram_limit = ceivi_env_int("VRAM_LIMIT_MB", 4500)
+    default_vram_limit = ceivi_env_int("VRAM_LIMIT_MB", 5000)
     cpu_ram_limit = ceivi_env_int("CPU_RAM_LIMIT_MB", 2400)
     providers = _detect_ort_providers()
     has_ort_cuda = "CUDAExecutionProvider" in providers
@@ -169,7 +171,7 @@ def detect_device() -> DeviceInfo:
     if use_cuda:
         effective_name = gpu_name or "NVIDIA CUDA GPU"
         if vram_total_mb > 0:
-            safe_cap = max(1500, vram_total_mb - 1200)
+            safe_cap = max(1500, vram_total_mb - 900)
             vram_limit_mb = min(default_vram_limit, safe_cap)
         else:
             vram_limit_mb = default_vram_limit

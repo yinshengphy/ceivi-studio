@@ -193,12 +193,19 @@ interface EditorStoreState {
   eraseBrushSize: number;
   eraseHasStrokes: boolean;
   eraseClearSeq: number;
+  eraseCandidatesPhotoId: string | null;
+  eraseCandidates: import('../types/recipe').EraseClutterCandidate[];
+  eraseSelectedIds: string[];
+  eraseDetecting: boolean;
 
   // Backend / server state
   backendStatus: 'checking' | 'online' | 'offline';
   backendInfo: HealthResponse | null;
   serverFeatures: {
     clarityEnhance?: boolean;
+    proSculptFlow?: boolean;
+    proClutterSeg?: boolean;
+    proEraseDiff?: boolean;
   };
   aiTaskLoading: AiTaskKind;
   webglContextLost: boolean;
@@ -291,6 +298,10 @@ interface EditorStoreState {
   setEraseBrushSize: (size: number) => void;
   setEraseHasStrokes: (has: boolean) => void;
   requestClearEraseStrokes: () => void;
+  detectEraseClutter: (force?: boolean) => Promise<void>;
+  toggleEraseCandidate: (id: string) => void;
+  selectAllRemovableCandidates: () => void;
+  clearEraseCandidateSelection: () => void;
   runInpaint: (maskBlob: Blob, maskDataUrl: string) => Promise<boolean>;
   clearInpaintResult: () => void;
 
@@ -767,10 +778,19 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     eraseBrushSize: 32,
     eraseHasStrokes: false,
     eraseClearSeq: 0,
+    eraseCandidatesPhotoId: null,
+    eraseCandidates: [],
+    eraseSelectedIds: [],
+    eraseDetecting: false,
 
     backendStatus: 'checking',
     backendInfo: null,
-    serverFeatures: { clarityEnhance: false },
+    serverFeatures: {
+      clarityEnhance: false,
+      proSculptFlow: false,
+      proClutterSeg: false,
+      proEraseDiff: false,
+    },
     aiTaskLoading: null,
     webglContextLost: false,
     effectFeedback: null,
@@ -2676,7 +2696,69 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     },
 
     requestClearEraseStrokes() {
-      set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
+      set((s) => ({
+        eraseClearSeq: s.eraseClearSeq + 1,
+        eraseHasStrokes: false,
+        eraseSelectedIds: [],
+      }));
+    },
+
+    async detectEraseClutter(force = false) {
+      const photo = get().activePhoto;
+      if (!photo) return;
+      if (!force && get().eraseCandidatesPhotoId === photo.id && !get().eraseDetecting) {
+        return;
+      }
+      if (get().eraseDetecting) return;
+      set({
+        eraseDetecting: true,
+        ...(get().eraseCandidatesPhotoId !== photo.id
+          ? { eraseCandidates: [], eraseSelectedIds: [] }
+          : {}),
+      });
+      try {
+        const prevResultUrl = get().history.present.manual.inpaintResultUrl;
+        const srcBlob = prevResultUrl
+          ? await urlToBlob(prevResultUrl).catch(() => getAnalysisBlob(photo.id))
+          : await getAnalysisBlob(photo.id);
+        const res = await aiClient.detectEraseClutter(srcBlob);
+        if (get().activePhoto?.id !== photo.id) return;
+        const candidates = res.candidates || [];
+        const autoSelected = candidates.filter((c) => c.recommendedRemove).map((c) => c.id);
+        set({
+          eraseCandidatesPhotoId: photo.id,
+          eraseCandidates: candidates,
+          eraseSelectedIds: autoSelected,
+          eraseDetecting: false,
+        });
+      } catch {
+        if (get().activePhoto?.id === photo.id) {
+          set({ eraseCandidatesPhotoId: photo.id, eraseDetecting: false });
+        }
+      }
+    },
+
+    toggleEraseCandidate(id) {
+      platform.haptic('selection');
+      set((s) => {
+        const exists = s.eraseSelectedIds.includes(id);
+        return {
+          eraseSelectedIds: exists
+            ? s.eraseSelectedIds.filter((x) => x !== id)
+            : [...s.eraseSelectedIds, id],
+        };
+      });
+    },
+
+    selectAllRemovableCandidates() {
+      platform.haptic('selection');
+      set((s) => ({
+        eraseSelectedIds: s.eraseCandidates.filter((c) => c.recommendedRemove).map((c) => c.id),
+      }));
+    },
+
+    clearEraseCandidateSelection() {
+      set({ eraseSelectedIds: [] });
     },
 
     async runInpaint(maskBlob, maskDataUrl) {
@@ -2687,10 +2769,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         const prevResultUrl = get().history.present.manual.inpaintResultUrl;
         const prevMaskUrl = get().history.present.manual.inpaintMaskDataUrl;
 
-        // If user already ran inpaint, feed previous inpainted image so multiple erases stack cleanly
+        // P0 Fix: feed full-res original/proxy blob (up to 4096px backend crop) instead of 1024px analysis proxy!
         const srcBlob = prevResultUrl
-          ? await urlToBlob(prevResultUrl).catch(() => getAnalysisBlob(photo.id))
-          : await getAnalysisBlob(photo.id);
+          ? await urlToBlob(prevResultUrl).catch(() => activeOriginalBlob ?? activeProxyBlob ?? getAnalysisBlob(photo.id))
+          : activeOriginalBlob ?? activeProxyBlob ?? (await getAnalysisBlob(photo.id));
 
         const res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, photo.serverTaskId);
         if (get().activePhoto?.id !== photo.id) return false;
@@ -2704,7 +2786,13 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           true,
           'AI 智能消除'
         );
-        set((s) => ({ eraseClearSeq: s.eraseClearSeq + 1, eraseHasStrokes: false }));
+        set((s) => ({
+          eraseClearSeq: s.eraseClearSeq + 1,
+          eraseHasStrokes: false,
+          eraseSelectedIds: [],
+          eraseCandidatesPhotoId: null,
+          eraseCandidates: [],
+        }));
         platform.haptic('success');
         get().triggerEffectFeedback('AI 消除完成');
         get().addToast('success', '消除完成');
@@ -2729,6 +2817,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         true,
         '清除消除结果'
       );
+      set({ eraseCandidatesPhotoId: null, eraseCandidates: [], eraseSelectedIds: [] });
       get().triggerEffectFeedback('已清除消除结果');
     },
 

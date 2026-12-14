@@ -510,6 +510,7 @@ export const API_ENDPOINTS = {
   JOBS: '/api/jobs',
   MATTING: '/api/matting',
   INPAINT: '/api/inpaint',
+  ERASE_DETECT: '/api/erase/detect',
   ENHANCE_CLARITY: '/api/enhance-clarity',
   AUTO_COLOR: '/api/auto-color',
   RECOMMEND_PRESETS: '/api/recommend-presets',
@@ -538,6 +539,94 @@ export interface BodyPose {
   score?: number;
   engine?: string;
   wholebodyCount?: number;
+}
+
+export interface SculptFlowFaceItem {
+  faceId: string;
+  cropBox: [number, number, number, number]; // [x0, y0, w, h] normalized in full image UV
+  gridSize: number;
+  maxShifts: [number, number, number]; // [slimFace, cheekbone, bigEyes]
+  flowsI8B64: string; // [6, gridSize, gridSize] signed int8 (-127..127, 0 == strict 0.0)
+  childProb: number;
+  elderProb: number;
+  isChild: boolean;
+  femaleProb: number;
+  faceShape: string;
+  yawAbs: number;
+  autoWeights: {
+    slimFace: number;
+    cheekbone: number;
+    bigEyes: number;
+  };
+}
+
+export interface SculptFlowBodyItem {
+  gridSize: number;
+  maxShifts: [number, number, number]; // [slimArms, slimWaist, swanNeck]
+  flowsI8B64: string; // [6, gridSize, gridSize] signed int8
+  legParams: {
+    yPelvis: number;
+    yKnee: number;
+    yAnkle: number;
+    yGround: number;
+    autoLongLegs: number;
+  };
+  visibility: {
+    arms: number;
+    waist: number;
+    neck: number;
+    legs: number;
+  };
+  autoWeights: {
+    slimArms: number;
+    slimWaist: number;
+    swanNeck: number;
+    longLegs: number;
+  };
+}
+
+export interface SculptFlowAssets {
+  faces: SculptFlowFaceItem[];
+  body: SculptFlowBodyItem | null;
+  bgRevealMaskUrl?: string | null;
+}
+
+export type EraseCandidateCategory =
+  | 'protagonist'
+  | 'companion'
+  | 'passerby'
+  | 'protected_prop'
+  | 'clutter';
+
+export interface EraseClutterCandidate {
+  id: string;
+  classId: number;
+  label: string;
+  zhLabel: string;
+  category: EraseCandidateCategory;
+  confidence: number;
+  bbox: [number, number, number, number]; // [x, y, w, h] normalized 0 ~ 1
+  areaRatio: number;
+  protected: boolean;
+  recommendedRemove: boolean;
+  polygon: Array<[number, number]>; // normalized 0 ~ 1
+  maskDataUrl: string;
+}
+
+export interface EraseDetectResponse {
+  photoHash: string;
+  width: number;
+  height: number;
+  engine: string;
+  candidates: EraseClutterCandidate[];
+  summary: {
+    total: number;
+    removable: number;
+    protected: number;
+    passersby: number;
+    clutter: number;
+  };
+  timingMs: number;
 }
 
 export type SemanticMaskKey =
@@ -572,6 +661,7 @@ export interface PortraitAnalyzeResponse {
     wrinkleDelta: string;
   };
   cleanBgPlate: string;
+  sculptFlow?: SculptFlowAssets | null;
   timingMs: number;
 }
 
@@ -585,6 +675,10 @@ export interface MattingResponse {
 export interface InpaintResponse {
   photoHash: string;
   resultUrl: string;
+  engine?: string;
+  steps?: number;
+  width?: number;
+  height?: number;
   timingMs: number;
 }
 
@@ -759,6 +853,7 @@ export interface PhotoAiAssets {
   progressElapsedMs?: number;
   photoHash?: string;
   faces: DetectedFace[];
+  sculptFlow?: SculptFlowAssets | null;
   pose: BodyPose | null;
   poses?: BodyPose[];
   masks: Record<string, string>;

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { outputSize, outputToSourceAffine, scaleAffine } from '../../lib/geometry';
 import { canvasToBlob } from '../../lib/imageProcessing';
-import { ANALYSIS_LONG_EDGE, fitLongEdge } from '../../platform';
+import { fitLongEdge } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
 
 export interface EraseOverlayHandle {
@@ -15,6 +15,15 @@ export interface EraseStageOverlayProps {
   displayHeight: number;
 }
 
+function loadImageElement(src: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
   overlayRef,
   displayWidth,
@@ -25,7 +34,10 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
   const eraseMode = useEditorStore((s) => s.eraseMode);
   const eraseBrushSize = useEditorStore((s) => s.eraseBrushSize);
   const eraseClearSeq = useEditorStore((s) => s.eraseClearSeq);
+  const eraseCandidates = useEditorStore((s) => s.eraseCandidates);
+  const eraseSelectedIds = useEditorStore((s) => s.eraseSelectedIds);
   const setEraseHasStrokes = useEditorStore((s) => s.setEraseHasStrokes);
+  const toggleEraseCandidate = useEditorStore((s) => s.toggleEraseCandidate);
 
   const visibleCanvasRef = useRef<HTMLCanvasElement>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -127,43 +139,64 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
       clear: clearCanvas,
       async exportSourceMask() {
         const mask = maskCanvasRef.current;
-        if (!mask || !activePhoto) return null;
-        if (!hasInkRef.current && !checkHasInk()) return null;
-        const srcFit = fitLongEdge(activePhoto.proxyWidth, activePhoto.proxyHeight, ANALYSIS_LONG_EDGE);
+        if (!activePhoto) return null;
+        const selectedCands = eraseCandidates.filter(
+          (c) => eraseSelectedIds.includes(c.id) && Boolean(c.maskDataUrl)
+        );
+        const hasManualInk = Boolean(mask && (hasInkRef.current || checkHasInk()));
+        if (!hasManualInk && selectedCands.length === 0) return null;
+
+        // P0 Fix: export source mask up to 2048px (matching high-res EraseDiff crop instead of 1024px cap)
+        const srcFit = fitLongEdge(activePhoto.proxyWidth, activePhoto.proxyHeight, 2048);
         const out = document.createElement('canvas');
         out.width = srcFit.width;
         out.height = srcFit.height;
         const ctx = out.getContext('2d');
         if (!ctx) return null;
 
-        // Black background; painted mask regions mapped from display/output space into source space
         ctx.fillStyle = '#000000';
         ctx.fillRect(0, 0, out.width, out.height);
 
-        const normAffine = outputToSourceAffine(
-          geometry,
-          activePhoto.proxyWidth,
-          activePhoto.proxyHeight,
-          false
-        );
-        const pxAffine = scaleAffine(
-          normAffine,
-          mask.width,
-          mask.height,
-          out.width,
-          out.height
-        );
-        ctx.save();
-        ctx.setTransform(
-          pxAffine[0],
-          pxAffine[1],
-          pxAffine[2],
-          pxAffine[3],
-          pxAffine[4],
-          pxAffine[5]
-        );
-        ctx.drawImage(mask, 0, 0);
-        ctx.restore();
+        // 1. Composite selected Ceivi-ClutterSeg M instance masks directly in source coordinates
+        if (selectedCands.length > 0) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighten';
+          const imgs = await Promise.all(selectedCands.map((c) => loadImageElement(c.maskDataUrl)));
+          for (const img of imgs) {
+            if (img) {
+              ctx.drawImage(img, 0, 0, out.width, out.height);
+            }
+          }
+          ctx.restore();
+        }
+
+        // 2. Composite manual painted brush strokes mapped from display/output space into source space
+        if (hasManualInk && mask) {
+          const normAffine = outputToSourceAffine(
+            geometry,
+            activePhoto.proxyWidth,
+            activePhoto.proxyHeight,
+            false
+          );
+          const pxAffine = scaleAffine(
+            normAffine,
+            mask.width,
+            mask.height,
+            out.width,
+            out.height
+          );
+          ctx.save();
+          ctx.setTransform(
+            pxAffine[0],
+            pxAffine[1],
+            pxAffine[2],
+            pxAffine[3],
+            pxAffine[4],
+            pxAffine[5]
+          );
+          ctx.drawImage(mask, 0, 0);
+          ctx.restore();
+        }
 
         const blob = await canvasToBlob(out, 'image/png');
         const dataUrl = out.toDataURL('image/png');
@@ -171,7 +204,7 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
         return { blob, dataUrl };
       },
     }),
-    [activePhoto, checkHasInk, clearCanvas, geometry]
+    [activePhoto, checkHasInk, clearCanvas, eraseCandidates, eraseSelectedIds, geometry]
   );
 
   const strokeSegment = (
@@ -212,13 +245,11 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const effW = Math.max(1, displayWidth || rect.width);
     const effH = Math.max(1, displayHeight || rect.height);
-    // Normalize through getBoundingClientRect so coordinates stay pixel-exact even under CSS zoom transforms
     const normX = (e.clientX - rect.left) / Math.max(1, rect.width);
     const normY = (e.clientY - rect.top) / Math.max(1, rect.height);
     const localX = normX * effW;
     const localY = normY * effH;
     const scaleX = backing.width / effW;
-    // Stylus pen pressure support (pointerType === 'pen')
     const pressureFactor =
       e.pointerType === 'pen' && e.pressure > 0
         ? 0.45 + Math.min(1, e.pressure) * 0.9
@@ -311,8 +342,48 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
     ? 'border-2 border-dashed border-white bg-black/15 shadow-[0_0_0_1.5px_rgba(0,0,0,0.85)]'
     : 'border-2 border-[#FF8A65] bg-[#FF8A65]/18 shadow-[0_0_0_1.5px_rgba(0,0,0,0.75)]';
 
+  // Render auto-detected polygons/badges when image is uncropped & unrotated (direct normalized mapping)
+  const showCandidateOverlay =
+    eraseCandidates.length > 0 &&
+    !geometry.crop &&
+    Math.abs(geometry.rotation || 0) < 0.01 &&
+    !geometry.flipH &&
+    !geometry.flipV &&
+    ((geometry.quarterTurns ?? 0) % 4) === 0;
+
   return (
     <div className="absolute inset-0 z-20 rounded-[16px] overflow-hidden">
+      {/* Interactive ClutterSeg M instance polygon overlay */}
+      {showCandidateOverlay && (
+        <svg
+          className="pointer-events-none absolute inset-0 w-full h-full"
+          viewBox="0 0 1 1"
+          preserveAspectRatio="none"
+        >
+          {eraseCandidates.map((cand) => {
+            const selected = eraseSelectedIds.includes(cand.id);
+            const pts =
+              cand.polygon && cand.polygon.length >= 3
+                ? cand.polygon.map(([px, py]) => `${px},${py}`).join(' ')
+                : (() => {
+                    const [bx, by, bw, bh] = cand.bbox;
+                    return `${bx},${by} ${bx + bw},${by} ${bx + bw},${by + bh} ${bx},${by + bh}`;
+                  })();
+            if (!selected && cand.protected) return null;
+            return (
+              <polygon
+                key={cand.id}
+                points={pts}
+                fill={selected ? 'rgba(255, 118, 86, 0.36)' : 'rgba(255, 196, 120, 0.14)'}
+                stroke={selected ? '#FF8A65' : 'rgba(255, 255, 255, 0.55)'}
+                strokeWidth="0.004"
+                strokeDasharray={selected ? undefined : '0.012 0.008'}
+              />
+            );
+          })}
+        </svg>
+      )}
+
       <canvas
         ref={visibleCanvasRef}
         data-testid="erase-canvas-overlay"
@@ -324,6 +395,35 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
         onPointerCancel={handlePointerUp}
         className="w-full h-full touch-none cursor-none"
       />
+
+      {/* Clickable compact corner tags for toggling detected passersby/clutter directly on canvas */}
+      {showCandidateOverlay &&
+        eraseCandidates
+          .filter((c) => !c.protected || eraseSelectedIds.includes(c.id))
+          .map((cand) => {
+            const selected = eraseSelectedIds.includes(cand.id);
+            const [bx, by, bw] = cand.bbox;
+            const leftPct = Math.max(2, Math.min(86, (bx + bw * 0.5) * 100));
+            const topPct = Math.max(3, Math.min(90, by * 100));
+            return (
+              <button
+                key={`tag-${cand.id}`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleEraseCandidate(cand.id);
+                }}
+                style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                className={`absolute -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full text-[10px] font-medium shadow-md backdrop-blur-sm transition-transform active:scale-95 ${
+                  selected
+                    ? 'bg-[#FF8A65] text-[#0E0F12]'
+                    : 'bg-black/65 text-white/90 border border-white/25'
+                }`}
+              >
+                {selected ? `✓ ${cand.zhLabel}` : `+ ${cand.zhLabel}`}
+              </button>
+            );
+          })}
 
       {/* True-size circular brush cursor while hovering or painting */}
       {cursor && (

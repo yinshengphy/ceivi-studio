@@ -984,4 +984,88 @@ describe('CeiviEngine — Async Photo Switch & Semantic Mask Race Safety', () =>
   });
 });
 
+describe('SculptFlow-Pro neural flow basis synthesis (FaceSculpt-Pro + BodySculpt-Pro)', () => {
+  it('enforces child autoSlim zero restraint and foot-anchored 1D longLegs with zero feet drift', () => {
+    const g = 8;
+    const rawFace = new Uint8Array(6 * g * g);
+    // Non-zero constant slimFace du = +64/127 across face crop
+    for (let i = 0; i < g * g; i++) rawFace[i] = 64;
+    const faceB64 = btoa(String.fromCharCode(...rawFace));
+
+    const zeroBody = new Uint8Array(6 * g * g);
+    const bodyB64 = btoa(String.fromCharCode(...zeroBody));
+
+    const face = makeMockFace('face_1', 0.5, 0.35, 0.25, 0.28);
+    const sculptFlow = {
+      faces: [
+        {
+          faceId: 'face_1',
+          cropBox: [0.25, 0.15, 0.5, 0.4] as [number, number, number, number],
+          gridSize: g,
+          maxShifts: [0.07, 0.04, 0.025] as [number, number, number],
+          flowsI8B64: faceB64,
+          childProb: 0.44,
+          elderProb: 0.01,
+          isChild: true,
+          femaleProb: 0.7,
+          faceShape: 'round',
+          yawAbs: 0.05,
+          autoWeights: { slimFace: 0.3, cheekbone: 0.1, bigEyes: 0.15 },
+        },
+      ],
+      body: {
+        gridSize: g,
+        maxShifts: [0.055, 0.06, 0.035] as [number, number, number],
+        flowsI8B64: bodyB64,
+        legParams: {
+          yPelvis: 0.52,
+          yKnee: 0.72,
+          yAnkle: 0.88,
+          yGround: 0.93,
+          autoLongLegs: 0.25,
+        },
+        visibility: { arms: 1, waist: 1, neck: 1, legs: 1 },
+        autoWeights: { slimArms: 0.2, slimWaist: 0.2, swanNeck: 0.15, longLegs: 0.25 },
+      },
+      bgRevealMaskUrl: null,
+    };
+
+    // 1. Child face with autoSlim=100 MUST produce exact 0 displacement on face!
+    const childRecipe = createDefaultRecipe();
+    childRecipe.portrait.global.liquify.autoSlim = 100;
+    const [dChildFace] = computeLiquifyDisplacements(
+      [{ x: 0.5, y: 0.35 }],
+      childRecipe,
+      [face],
+      null,
+      1.0,
+      true,
+      undefined,
+      sculptFlow
+    );
+    expect(Math.abs(dChildFace.x)).toBeLessThan(1e-6);
+    expect(Math.abs(dChildFace.y)).toBeLessThan(1e-6);
+
+    // 2. Foot-anchored longLegs=100 lifts waist/pelvis upward (-y) while keeping feet (>= yAnkle=0.88) strictly fixed (0 drift)!
+    const legsRecipe = createDefaultRecipe();
+    legsRecipe.bodyBg.body.longLegs = 100;
+    const [dPelvis, dFeet] = computeLiquifyDisplacements(
+      [
+        { x: 0.5, y: 0.55 },
+        { x: 0.5, y: 0.92 },
+      ],
+      legsRecipe,
+      [face],
+      null,
+      1.0,
+      true,
+      undefined,
+      sculptFlow
+    );
+    expect(dPelvis.y).toBeLessThan(-0.005);
+    expect(Math.abs(dFeet.y)).toBeLessThan(1e-6);
+  });
+});
+
+
 

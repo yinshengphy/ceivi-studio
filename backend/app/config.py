@@ -30,6 +30,7 @@ TASK_THUMB_MAX_EDGE = ceivi_env_int("TASK_THUMB_MAX_EDGE", 480)
 
 # Runtime limits & tuning
 MAX_ANALYSIS_LONG_EDGE = ceivi_env_int("MAX_ANALYSIS_DIM", 1024)
+MAX_INPAINT_LONG_EDGE = ceivi_env_int("MAX_INPAINT_DIM", 4096)
 MAX_MASK_LONG_EDGE = ceivi_env_int("MAX_MASK_DIM", 1024)
 MEMORY_CACHE_MAX_ITEMS = ceivi_env_int("MEM_CACHE_ITEMS", 64)
 DISK_CACHE_MAX_DIRS = ceivi_env_int("DISK_CACHE_DIRS", 128)
@@ -58,9 +59,10 @@ CORS_ALLOW_ORIGIN_REGEX = (
     else None
 )
 
-# 4 Required Single-Responsibility Open-Source Models (MIT / Apache-2.0, zero fallback models).
-# Core color grading, portrait parsing, and commercial skin retouching run strictly on the 3 self-trained
-# Pro-Max FP16 ONNX models registered in `backend/core/pro_models.py`.
+# 2 Required Single-Responsibility Open-Source Models (Apache-2.0, zero fallback models).
+# Core color grading, portrait parsing, commercial skin retouching, face/body sculpting,
+# clutter detection, and 4-step generative object removal run on self-trained Pro ONNX models
+# registered in `backend/core/pro_models.py` (legacy MI-GAN & LaMa removed).
 MODEL_SPECS = {
     "mediapipe_face_landmarker": {
         "filename": "face_landmarker.task",
@@ -68,7 +70,7 @@ MODEL_SPECS = {
         "license": "Apache-2.0",
         "engine": "mediapipe",
         "resident": True,
-        "estimated_vram_mb": 180,
+        "estimated_vram_mb": 0,
         "auto_download": True,
         "description": "MediaPipe Face Landmarker (478 3D face landmarks + iris + multi-face detection)",
     },
@@ -80,31 +82,8 @@ MODEL_SPECS = {
         "resident": True,
         "resident_on_cuda": True,
         "fixed_shape": False,  # dynamic aspect-matched 512px dimensions
-        "estimated_vram_mb": 220,
+        "estimated_vram_mb": 140,
         "auto_download": True,
         "description": "MODNet Portrait Matting (25MB CUDA/CPU portrait alpha matting paired with Parse-Pro-Max ear guard)",
-    },
-    "migan_inpaint": {
-        "filename": "migan_pipeline_v2.onnx",
-        "url": "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx",
-        "license": "MIT",
-        "engine": "onnxruntime",
-        "resident": False,
-        "resident_on_cuda": True,
-        "fixed_shape": False,  # dynamic crop size per brush ROI
-        "estimated_vram_mb": 220,
-        "auto_download": True,
-        "description": "Picsart MI-GAN Pipeline v2 (ICCV 2023, MIT) Local Object/Blemish Neural Inpainting (span <= 420px)",
-    },
-    "lama_inpaint": {
-        "filename": "lama_fp32.onnx",
-        "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
-        "license": "Apache-2.0",
-        "engine": "onnxruntime",
-        "resident": False,
-        "fixed_shape": True,
-        "estimated_vram_mb": 1850,
-        "auto_download": True,
-        "description": "LaMa Large Mask Fourier Inpainting ONNX (wide-area eraser span > 420px, FP32 for FFT stability)",
     },
 }

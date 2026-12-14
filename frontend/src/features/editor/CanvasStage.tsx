@@ -80,6 +80,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const longPressActiveRef = useRef(false);
   const lastTapRef = useRef(0);
   const splitDraggingRef = useRef(false);
+  const lastLoadedPhotoIdRef = useRef<string | null>(null);
+  const compareBtnDownAtRef = useRef(0);
+  const compareBtnWasActiveRef = useRef(false);
+  const stageTapExitCompareRef = useRef(false);
 
   const isEraseActive = activeTab === 'background' && backgroundSubTab === 'erase';
   const renderedRecipe = useMemo(
@@ -150,14 +154,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     }
   }, [setWebglContextLost]);
 
-  // Load proxy image when active photo changes
+  // Load proxy image & keep pre-clarity originalTex synced when active photo or clarity proxy changes
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;
     let cancelled = false;
-    setImageLoading(true);
+    const isSamePhotoSwap = lastLoadedPhotoIdRef.current === activePhoto.id;
+    lastLoadedPhotoIdRef.current = activePhoto.id;
+    if (!isSamePhotoSwap) {
+      setImageLoading(true);
+    }
+    const origUrl =
+      activePhoto.clarityEnabled && activePhoto.clarityOriginalProxyUrl
+        ? activePhoto.clarityOriginalProxyUrl
+        : null;
     void engine
-      .loadImage(activePhoto.proxyUrl)
+      .loadImage(activePhoto.proxyUrl, { preserveMasks: isSamePhotoSwap })
+      .then(() => {
+        if (cancelled) return;
+        return engine.loadOriginalImage(origUrl);
+      })
       .then(() => {
         if (cancelled) return;
         const st = useEditorStore.getState();
@@ -165,8 +181,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         const base =
           st.historyCompareIndex !== null ? tl.entries[st.historyCompareIndex] ?? null : null;
         if (st.comparingOriginal && base) {
-          engine.scheduleRender(composeRenderRecipe(base.state, st.activePhoto?.stats), {
-            bypassEdits: false,
+          const baseComposed = composeRenderRecipe(base.state, st.activePhoto?.stats);
+          const baseIsTrueOrig =
+            base.index === 0 &&
+            base.meta.label === '原图' &&
+            !baseComposed.bodyBg.enhance?.clarityEnabled;
+          const baseUseOrig = Boolean(
+            st.activePhoto?.clarityEnabled &&
+              st.activePhoto?.clarityOriginalProxyUrl &&
+              !baseComposed.bodyBg.enhance?.clarityEnabled
+          );
+          engine.scheduleRender(baseComposed, {
+            bypassEdits: baseIsTrueOrig,
+            useOriginalBase: baseUseOrig,
             ignoreCrop: false,
           });
         } else {
@@ -183,7 +210,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     return () => {
       cancelled = true;
     };
-  }, [activePhoto?.id, activePhoto?.proxyUrl]);
+  }, [
+    activePhoto?.id,
+    activePhoto?.proxyUrl,
+    activePhoto?.clarityEnabled,
+    activePhoto?.clarityOriginalProxyUrl,
+  ]);
 
   // Sync AI assets to engine whenever analysis or matting updates
   useEffect(() => {
@@ -196,9 +228,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || !activePhoto) return;
-    if (comparingOriginal && compareBaseRecipe) {
+    if (comparingOriginal && compareBaseRecipe && compareBaseEntry) {
+      const baseIsTrueOrig =
+        compareBaseEntry.index === 0 &&
+        compareBaseEntry.meta.label === '原图' &&
+        !compareBaseRecipe.bodyBg.enhance?.clarityEnabled;
+      const baseUseOrig = Boolean(
+        activePhoto.clarityEnabled &&
+          activePhoto.clarityOriginalProxyUrl &&
+          !compareBaseRecipe.bodyBg.enhance?.clarityEnabled
+      );
       engine.scheduleRender(compareBaseRecipe, {
-        bypassEdits: false,
+        bypassEdits: baseIsTrueOrig,
+        useOriginalBase: baseUseOrig,
         ignoreCrop: false,
       });
       return;
@@ -207,11 +249,19 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       bypassEdits: comparingOriginal,
       ignoreCrop: false,
     });
-  }, [activePhoto?.id, renderedRecipe, compareBaseRecipe, comparingOriginal]);
+  }, [
+    activePhoto?.id,
+    activePhoto?.clarityEnabled,
+    activePhoto?.clarityOriginalProxyUrl,
+    renderedRecipe,
+    compareBaseEntry,
+    compareBaseRecipe,
+    comparingOriginal,
+  ]);
 
   // Synchronously capture Step A into the clipped overlay canvas for zero-flicker split-screen compare
   useEffect(() => {
-    if (!splitActive || !compareBaseRecipe || !activePhoto) return;
+    if (!splitActive || !compareBaseRecipe || !compareBaseEntry || !activePhoto) return;
     const engine = engineRef.current;
     if (!engine) return;
 
@@ -223,7 +273,20 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       const splitCanvas = splitCanvasRef.current;
       if (!eng || !mainCanvas || !splitCanvas) return;
 
-      eng.renderNow(compareBaseRecipe, { bypassEdits: false, ignoreCrop: false });
+      const baseIsTrueOrig =
+        compareBaseEntry.index === 0 &&
+        compareBaseEntry.meta.label === '原图' &&
+        !compareBaseRecipe.bodyBg.enhance?.clarityEnabled;
+      const baseUseOrig = Boolean(
+        activePhoto.clarityEnabled &&
+          activePhoto.clarityOriginalProxyUrl &&
+          !compareBaseRecipe.bodyBg.enhance?.clarityEnabled
+      );
+      eng.renderNow(compareBaseRecipe, {
+        bypassEdits: baseIsTrueOrig,
+        useOriginalBase: baseUseOrig,
+        ignoreCrop: false,
+      });
       const w = mainCanvas.width;
       const h = mainCanvas.height;
       if (w > 0 && h > 0) {
@@ -257,9 +320,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     };
   }, [
     splitActive,
+    compareBaseEntry,
     compareBaseRecipe,
     renderedRecipe,
     activePhoto?.id,
+    activePhoto?.proxyUrl,
+    activePhoto?.clarityEnabled,
+    activePhoto?.clarityOriginalProxyUrl,
     activePhoto?.aiAssets,
     imageLoading,
   ]);
@@ -329,15 +396,20 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
       lastTapRef.current = now;
 
       panStartRef.current = { x: e.clientX, y: e.clientY, pan: { ...pan } };
-      longPressTimerRef.current = setTimeout(
-        () => {
-          longPressTimerRef.current = null;
-          longPressActiveRef.current = true;
-          platform.haptic('light');
-          setComparingOriginal(true);
-        },
-        zoom > 1.02 ? 320 : 280
-      );
+      if (comparingOriginal) {
+        stageTapExitCompareRef.current = true;
+      } else {
+        stageTapExitCompareRef.current = false;
+        longPressTimerRef.current = setTimeout(
+          () => {
+            longPressTimerRef.current = null;
+            longPressActiveRef.current = true;
+            platform.haptic('light');
+            setComparingOriginal(true);
+          },
+          zoom > 1.02 ? 320 : 280
+        );
+      }
     } else if (pointersRef.current.size === 2) {
       cancelLongPress();
       panStartRef.current = null;
@@ -371,9 +443,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     if (pointersRef.current.size === 1 && panStartRef.current) {
       const dx = e.clientX - panStartRef.current.x;
       const dy = e.clientY - panStartRef.current.y;
-      if (Math.hypot(dx, dy) > 7 && longPressTimerRef.current !== null) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
+      if (Math.hypot(dx, dy) > 7) {
+        stageTapExitCompareRef.current = false;
+        if (longPressTimerRef.current !== null) {
+          clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
       }
       if (zoom > 1.02 && !longPressActiveRef.current) {
         const nextPan = clampPan(zoom, {
@@ -395,6 +470,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     }
     if (pointersRef.current.size === 0) {
       panStartRef.current = null;
+      if (stageTapExitCompareRef.current) {
+        stageTapExitCompareRef.current = false;
+        setComparingOriginal(false);
+      }
       cancelLongPress();
     }
   };
@@ -417,43 +496,66 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
 
   const aiStatus = activePhoto?.aiAssets.status;
   const mattingLoading = activePhoto?.mattingStatus === 'loading';
+  const clarityLoading = activePhoto?.clarityStatus === 'loading';
+  const presetRecLoading = activePhoto?.presetRecStatus === 'loading';
 
-  // Unified busy state covering every async effect pipeline (step-only, no inaccurate percentages)
+  // Unified busy state covering every async effect pipeline (including automatic PASS 0 AI 超清!)
   const busyInfo = useMemo(() => {
     if (webglContextLost) {
-      return { label: '正在恢复画布渲染…', scan: true, showCard: false };
+      return { label: '正在恢复画布渲染…', scan: true, showCard: false, testId: 'canvas-effect-loading-pill' };
     }
     if (imageLoading) {
-      return { label: '正在加载照片…', scan: true, showCard: true };
+      return { label: '正在加载照片…', scan: true, showCard: true, testId: 'canvas-effect-loading-pill' };
     }
     if (aiTaskLoading) {
       return {
         label: AI_TASK_LABELS[aiTaskLoading] ?? '正在处理画面效果…',
         scan: true,
         showCard: true,
+        testId: aiTaskLoading === 'clarity' ? 'clarity-loading-pill' : 'canvas-effect-loading-pill',
+      };
+    }
+    if (clarityLoading) {
+      return {
+        label: '正在提升画质清晰度…',
+        scan: true,
+        showCard: false,
+        testId: 'clarity-loading-pill',
       };
     }
     if (mattingLoading) {
-      return { label: '正在分离人像与背景…', scan: true, showCard: true };
+      return { label: '正在分离人像与背景…', scan: true, showCard: true, testId: 'canvas-effect-loading-pill' };
     }
     if (aiStatus === 'analyzing') {
       return {
         label: activePhoto?.aiAssets.progressLabel || '正在分析人像…',
         scan: true,
         showCard: false,
+        testId: 'portrait-analyzing-pill',
+      };
+    }
+    if (presetRecLoading && activePhoto?.autoRetouchPending) {
+      return {
+        label: '正在匹配专属 AI 调色…',
+        scan: true,
+        showCard: false,
+        testId: 'canvas-effect-loading-pill',
       };
     }
     if (enginePendingAssets) {
-      return { label: '正在应用效果…', scan: true, showCard: false };
+      return { label: '正在应用效果…', scan: true, showCard: false, testId: 'canvas-effect-loading-pill' };
     }
     return null;
   }, [
     webglContextLost,
     imageLoading,
     aiTaskLoading,
+    clarityLoading,
     mattingLoading,
     aiStatus,
+    presetRecLoading,
     enginePendingAssets,
+    activePhoto?.autoRetouchPending,
     activePhoto?.aiAssets.progressLabel,
   ]);
 
@@ -473,15 +575,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
         {comparingOriginal ? (
           <span
             data-testid="comparing-original-badge"
-            className="px-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-white/15 text-[12px] text-white font-medium max-w-[90%] truncate"
+            className="px-3 py-1 rounded-full bg-black/78 backdrop-blur-md border border-[#FF8A65]/45 text-[12px] text-white font-medium max-w-[90%] truncate shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
           >
             {compareBaseEntry
               ? `查看基准 A (#${compareBaseEntry.index} ${compareBaseEntry.meta.label})`
-              : '原图对比'}
+              : '原图对比 · 未修原片'}
           </span>
-        ) : busyInfo && !busyInfo.showCard ? (
+        ) : busyInfo ? (
           <span
-            data-testid={aiStatus === 'analyzing' ? 'portrait-analyzing-pill' : 'canvas-effect-loading-pill'}
+            data-testid={busyInfo.testId}
             className="pl-2 pr-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-[#FF8A65]/35 text-[12px] text-[#F4F5F7] flex items-center gap-1.5 shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
           >
             <BrandLogo size={20} loading variant="mark" />
@@ -673,7 +775,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
             </div>
           )}
 
-          {isEraseActive && (
+          {isEraseActive && !comparingOriginal && (
             <EraseStageOverlay
               overlayRef={eraseOverlayRef}
               displayWidth={fittedBox.width}
@@ -705,36 +807,45 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
           )}
           <button
             type="button"
-            aria-label={compareBaseEntry ? `长按对比基准 A (#${compareBaseEntry.index})` : '长按对比原图'}
-            title={compareBaseEntry ? `长按对比基准 A (#${compareBaseEntry.index})` : '长按对比原图'}
+            aria-label={compareBaseEntry ? `对比基准 A (#${compareBaseEntry.index})（点击切换或长按）` : '原图对比（点击切换或长按）'}
+            title={compareBaseEntry ? `点击切换 / 长按查看基准 A (#${compareBaseEntry.index})` : '点击切换 / 长按查看未修原图'}
+            aria-pressed={comparingOriginal}
             data-testid="compare-original-btn"
             onPointerDown={(e) => {
               e.stopPropagation();
               e.preventDefault();
               e.currentTarget.setPointerCapture(e.pointerId);
               platform.haptic('light');
-              setComparingOriginal(true);
+              compareBtnDownAtRef.current = Date.now();
+              compareBtnWasActiveRef.current = comparingOriginal;
+              if (!comparingOriginal) {
+                setComparingOriginal(true);
+              }
             }}
             onPointerUp={(e) => {
               e.stopPropagation();
               if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                 e.currentTarget.releasePointerCapture(e.pointerId);
               }
-              setComparingOriginal(false);
+              const heldMs = Date.now() - compareBtnDownAtRef.current;
+              if (compareBtnWasActiveRef.current || heldMs >= 260) {
+                setComparingOriginal(false);
+              }
             }}
             onPointerCancel={(e) => {
               e.stopPropagation();
               setComparingOriginal(false);
             }}
-            className={`w-[40px] h-[40px] rounded-full flex items-center justify-center backdrop-blur-md transition-colors touch-none shadow-[0_4px_14px_rgba(0,0,0,0.45)] ${
+            className={`h-[36px] px-3 rounded-full flex items-center gap-1.5 backdrop-blur-md text-[12px] font-medium transition-colors touch-none shadow-[0_4px_14px_rgba(0,0,0,0.45)] ${
               comparingOriginal
-                ? 'bg-[#FF8A65] text-[#0E0F12]'
+                ? 'bg-[#FF8A65] text-[#0E0F12] font-semibold'
                 : compareBaseEntry
-                  ? 'bg-black/70 border border-[#FF8A65]/55 text-[#FFD5C6]'
+                  ? 'bg-black/70 border border-[#FF8A65]/55 text-[#FFD5C6] hover:bg-black/85'
                   : 'bg-black/65 border border-white/15 text-white/95 hover:bg-black/80'
             }`}
           >
-            <Columns2 className="w-[18px] h-[18px]" strokeWidth={1.8} />
+            <Columns2 className="w-[15px] h-[15px] shrink-0" strokeWidth={1.9} />
+            <span>{comparingOriginal ? '原图中' : compareBaseEntry ? '对比 A' : '对比'}</span>
           </button>
         </div>
       )}

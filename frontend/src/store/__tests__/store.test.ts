@@ -1180,6 +1180,7 @@ describe('store/useEditorStore — lazy AI flow, background modes & multi-step b
       st = useEditorStore.getState();
       expect(st.activePhoto?.autoRetouchPending).toBe(false);
       expect(st.history.past.length).toBe(0);
+      expect(st.history.presentMeta?.label).toBe('已保存版本');
       expect(st.history.present.color.exposure).toBeCloseTo(0.45, 2);
       expect(st.history.present.preset.id).toBeNull();
 

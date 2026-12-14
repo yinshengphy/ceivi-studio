@@ -50,6 +50,8 @@ import {
 export interface RenderOptions {
   /** Render clean original photo (aligned with crop/flip/rotation) for Before/After comparison */
   bypassEdits?: boolean;
+  /** Sample untouched pre-clarity original texture as uBaseTex (for Split Compare against pre-clarity steps) */
+  useOriginalBase?: boolean;
   /** Render semi-transparent ruby mask visualization overlay */
   showMaskOverlay?: boolean;
   /** Optional target mask id (a LocalMaskItem.id, or 'person' / 'skin') when showMaskOverlay is true */
@@ -271,6 +273,11 @@ export class CeiviEngine {
   private imageGen = 0;
   private originalReadbackCanvas: HTMLCanvasElement | null = null;
 
+  // Dedicated untouched pre-clarity original texture so Before/After & Split Compare always show true original
+  private originalTex: WebGLTexture | null = null;
+  private originalTexUrl: string | null = null;
+  private originalTexGen = 0;
+
   // Reusable URL -> WebGLTexture cache (for deltas, LUTs, bg images, erase mask, etc.)
   private textureCache = new Map<string, CachedTextureEntry>();
   private loadingPromises = new Map<string, Promise<CachedTextureEntry | null>>();
@@ -328,6 +335,7 @@ export class CeiviEngine {
     this.fbo3 = null;
     this.fbo4 = null;
     this.baseTex = null;
+    this.originalTex = null;
     this.composedLutTex = null;
     this.composedLutSig = '';
     this.textureCache.clear();
@@ -364,6 +372,11 @@ export class CeiviEngine {
         const url = this.currentImageUrl;
         this.currentImageUrl = null;
         void this.loadImage(url);
+      }
+      if (this.originalTexUrl) {
+        const origUrl = this.originalTexUrl;
+        this.originalTexUrl = null;
+        void this.loadOriginalImage(origUrl);
       }
       if (this.aiAssets) {
         void this.setAiAssets(this.aiAssets);
@@ -556,10 +569,12 @@ export class CeiviEngine {
 
   /**
    * Load and upload the primary photo to GPU, resizing FBOs cleanly.
+   * Pass `preserveMasks: true` when swapping proxy resolution/clarity for the SAME photo
+   * so already-packed semantic masks remain bound without requiring a re-pack.
    */
   public async loadImage(
     url: string,
-    opts?: { maxEdge?: number }
+    opts?: { maxEdge?: number; preserveMasks?: boolean }
   ): Promise<{ width: number; height: number }> {
     if (this.disposed) return { width: 0, height: 0 };
     if (
@@ -576,11 +591,14 @@ export class CeiviEngine {
     // BEFORE awaiting image download so stale masks from the previous photo never bleed through,
     // while allowing a concurrent setAiAssets(newPhoto) to proceed without being cancelled.
     const isNewPhoto = url !== this.currentImageUrl && url !== this.pendingImageUrl;
-    if (isNewPhoto) {
+    if (isNewPhoto && !opts?.preserveMasks) {
       this.pendingImageUrl = url;
       this.resetPackedMasks();
       this.makeupSignature = '';
       this.hasMakeupContent = false;
+      this.clearOriginalTexture();
+    } else if (isNewPhoto) {
+      this.pendingImageUrl = url;
     }
 
     const myGen = ++this.imageGen;
@@ -642,6 +660,79 @@ export class CeiviEngine {
     this.scheduleRender();
 
     return { width: targetW, height: targetH };
+  }
+
+  private clearOriginalTexture(): void {
+    this.originalTexGen++;
+    this.originalTexUrl = null;
+    if (this.originalTex && !this.isContextLost()) {
+      this.gl.deleteTexture(this.originalTex);
+    }
+    this.originalTex = null;
+  }
+
+  /**
+   * Keep the untouched pre-clarity original photo uploaded in a separate GPU texture so
+   * `bypassEdits` (Before/After compare) and pre-clarity split-screen compare always render
+   * the genuine original pixels in 0ms even while PASS 0 AI 超清 is active.
+   */
+  public async loadOriginalImage(url: string | null): Promise<void> {
+    if (this.disposed) return;
+    if (!url || url === this.currentImageUrl) {
+      if (this.originalTex || this.originalTexUrl) {
+        this.clearOriginalTexture();
+      }
+      return;
+    }
+    if (url === this.originalTexUrl && this.originalTex) {
+      return;
+    }
+    const myGen = ++this.originalTexGen;
+    const task = (async () => {
+      let img: HTMLImageElement;
+      try {
+        img = await loadHtmlImage(url);
+      } catch {
+        return;
+      }
+      if (this.disposed || myGen !== this.originalTexGen) return;
+
+      const natW = img.naturalWidth || img.width || 1;
+      const natH = img.naturalHeight || img.height || 1;
+      const cap = this.maxPreviewEdge > 0 ? Math.min(this.maxPreviewEdge, this.maxTextureSize) : this.maxTextureSize;
+      const scale = Math.min(1, cap / Math.max(natW, natH));
+      const targetW = Math.max(1, Math.round(natW * scale));
+      const targetH = Math.max(1, Math.round(natH * scale));
+
+      let uploadSource: TexImageSource = img;
+      if (typeof document !== 'undefined' && (targetW !== natW || targetH !== natH)) {
+        const c = document.createElement('canvas');
+        c.width = targetW;
+        c.height = targetH;
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          uploadSource = c;
+        }
+      }
+
+      if (this.isContextLost()) {
+        this.originalTexUrl = url;
+        return;
+      }
+      if (this.originalTex) {
+        this.gl.deleteTexture(this.originalTex);
+      }
+      this.originalTex = this.uploadImageTexture(uploadSource, true);
+      this.originalTexUrl = url;
+      if (this.renderOptions.bypassEdits || this.renderOptions.useOriginalBase) {
+        this.scheduleRender();
+      }
+    })();
+    this.trackTask(task);
+    await task;
   }
 
   /**
@@ -877,13 +968,13 @@ export class CeiviEngine {
       this.canvas.height = frame.outH;
     }
 
-    // Fast path: Bypass edits (Before/After original comparison)
+    // Fast path: Bypass edits (Before/After original comparison — always binds true pre-clarity originalTex!)
     if (opts.bypassEdits) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, frame.outW, frame.outH);
       gl.disable(gl.BLEND);
       this.useProgram(this.progBypass);
-      this.bindTex(0, this.baseTex, this.progBypass, 'uBaseTex');
+      this.bindTex(0, this.originalTex ?? this.baseTex, this.progBypass, 'uBaseTex');
       this.set1f(this.progBypass, 'uSrcAspect', frame.frameAspect);
       this.set4f(this.progBypass, 'uCropRect', frame.crop.x, frame.crop.y, frame.crop.w, frame.crop.h);
       this.set1f(this.progBypass, 'uRotationRad', frame.rotRad);
@@ -971,7 +1062,7 @@ export class CeiviEngine {
 
   private runIntermediatePasses(r: EditRecipe, opts: RenderOptions, srcAspect: number): void {
     // PASS 1: AI Deltas + Multi-Face Overrides + Pure-GPU Skin & Tone -> fbo1
-    this.runPass1(r);
+    this.runPass1(r, opts);
     // PASS 2: Procedural Makeup + Eyes/Teeth + Hair Gloss -> fbo2
     this.runPass2(r);
     // PASS 3: Static BG / Bokeh + 60fps Anti-Distortion Liquify Mesh -> fbo3
@@ -1057,6 +1148,7 @@ export class CeiviEngine {
 
     const singleTexs: Array<WebGLTexture | null> = [
       this.baseTex,
+      this.originalTex,
       this.blackTex,
       this.neutralGrayTex,
       this.identityLutTex,
@@ -1074,6 +1166,8 @@ export class CeiviEngine {
       if (tex) gl.deleteTexture(tex);
     }
     this.baseTex = null;
+    this.originalTex = null;
+    this.originalTexUrl = null;
     this.composedLutTex = null;
     this.composedLutSig = '';
 
@@ -1113,7 +1207,7 @@ export class CeiviEngine {
   // Internal Pass Execution
   // ==========================================================================
 
-  private runPass1(r: EditRecipe): void {
+  private runPass1(r: EditRecipe, opts?: RenderOptions): void {
     const gl = this.gl;
     const fbo = this.fbo1!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.fbo);
@@ -1124,6 +1218,7 @@ export class CeiviEngine {
     this.useProgram(p1);
 
     const assets = this.aiAssets;
+    const activeBase = opts?.useOriginalBase && this.originalTex ? this.originalTex : this.baseTex!;
     const eraseTex = this.getCachedTexture(r.manual.eraseMaskDataUrl);
     const ngTex = this.getCachedTexture(assets?.neutralGrayDelta);
     const blemishTex = this.getCachedTexture(assets?.blemishDelta);
@@ -1134,18 +1229,18 @@ export class CeiviEngine {
     const inpaintTex = this.getCachedTexture(r.manual.inpaintResultUrl);
     const inpaintMaskTex = this.getCachedTexture(r.manual.inpaintMaskDataUrl);
 
-    this.bindTex(0, this.baseTex!, p1, 'uBaseTex');
+    this.bindTex(0, activeBase, p1, 'uBaseTex');
     this.bindTex(1, this.maskPackATex, p1, 'uMaskA');
     this.bindTex(2, this.maskPackBTex, p1, 'uMaskB');
     this.bindTex(3, this.maskPackCTex, p1, 'uMaskC');
     this.bindTex(4, eraseTex?.tex ?? this.blackTex, p1, 'uEraseMask');
     this.bindTex(5, ngTex?.tex ?? this.neutralGrayTex, p1, 'uNeutralGrayDelta');
-    this.bindTex(6, blemishTex?.tex ?? this.baseTex!, p1, 'uBlemishDelta');
-    this.bindTex(7, wrinkleTex?.tex ?? this.baseTex!, p1, 'uWrinkleDelta');
-    this.bindTex(8, clothTex?.tex ?? this.baseTex!, p1, 'uClothDelta');
-    this.bindTex(9, pureBgTex?.tex ?? this.baseTex!, p1, 'uPureBgDelta');
-    this.bindTex(10, enhanceTex?.tex ?? this.baseTex!, p1, 'uEnhanceDelta');
-    this.bindTex(11, inpaintTex?.tex ?? this.baseTex!, p1, 'uInpaintTex');
+    this.bindTex(6, blemishTex?.tex ?? activeBase, p1, 'uBlemishDelta');
+    this.bindTex(7, wrinkleTex?.tex ?? activeBase, p1, 'uWrinkleDelta');
+    this.bindTex(8, clothTex?.tex ?? activeBase, p1, 'uClothDelta');
+    this.bindTex(9, pureBgTex?.tex ?? activeBase, p1, 'uPureBgDelta');
+    this.bindTex(10, enhanceTex?.tex ?? activeBase, p1, 'uEnhanceDelta');
+    this.bindTex(11, inpaintTex?.tex ?? activeBase, p1, 'uInpaintTex');
     this.bindTex(12, inpaintMaskTex?.tex ?? this.blackTex, p1, 'uInpaintMask');
 
     const workLong = Math.max(fbo.width, fbo.height);

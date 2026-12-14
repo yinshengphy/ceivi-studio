@@ -859,7 +859,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       platform.haptic('selection');
       set((s) => {
         syncBackIntercept({ route: s.route, sheets: s.sheets, activeTab: tab });
-        return { activeTab: tab };
+        return { activeTab: tab, ...(s.comparingOriginal ? { comparingOriginal: false } : {}) };
       });
     },
 
@@ -1396,7 +1396,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             ...nav,
             activeProjectId: detail.projectId,
             activePhoto: session,
-            history: createHistory(recipe),
+            history: createHistory(recipe, isUntouchedDefaultRecipe(recipe) ? '原图' : '已保存版本'),
             historyCompareIndex: null,
             compareSplitMode: false,
             comparingOriginal: false,
@@ -1783,7 +1783,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           ...nav,
           activePhoto: session,
-          history: createHistory(recipe),
+          history: createHistory(recipe, isUntouchedDefaultRecipe(recipe) ? '原图' : '已保存版本'),
           historyCompareIndex: null,
           compareSplitMode: false,
           comparingOriginal: false,
@@ -1852,6 +1852,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     beginTransaction(mergeKey) {
       set((s) => ({
         history: historyBegin(s.history, undefined, mergeKey),
+        ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
         ...(s.activePhoto?.autoRetouchPending
           ? { activePhoto: { ...s.activePhoto, autoRetouchPending: false } }
           : {}),
@@ -1877,6 +1878,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           history: nextHistory,
           activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+          ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
@@ -1891,6 +1893,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           history: nextHistory,
           activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+          ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
         };
       });
       schedulePersistRecipe();
@@ -1904,6 +1907,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           history: nextHistory,
           activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+          ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
         };
       });
       schedulePersistRecipe();
@@ -1941,6 +1945,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           history: nextHistory,
           activePhoto: syncPhotoClarityWithRecipe(s.activePhoto, nextHistory.present),
+          ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });
@@ -2011,6 +2016,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         return {
           history: nextHistory,
           activePhoto: syncPhotoClarityWithRecipe(basePhoto, nextHistory.present),
+          ...(s.comparingOriginal ? { comparingOriginal: false } : {}),
           ...reconcileCompareOnBranch(s.history, nextHistory, s.historyCompareIndex),
         };
       });

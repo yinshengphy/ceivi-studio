@@ -61,6 +61,7 @@ export interface TaskDetail extends TaskSummary {
   recipe: Partial<EditRecipe>;
   aiAssets: Partial<PhotoAiAssets> & {
     inpaintResultUrl?: string;
+    inpaintMaskUrl?: string;
   };
 }
 
@@ -169,6 +170,7 @@ function normalizeTaskDetail(t: TaskDetail): TaskDetail {
       alphaMatteUrl: resolveAssetUrl(ai.alphaMatteUrl),
       decontaminatedFgUrl: resolveAssetUrl(ai.decontaminatedFgUrl),
       inpaintResultUrl: resolveAssetUrl(ai.inpaintResultUrl),
+      inpaintMaskUrl: resolveAssetUrl(ai.inpaintMaskUrl),
     },
   };
 }

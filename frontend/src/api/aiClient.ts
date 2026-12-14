@@ -227,17 +227,25 @@ export const aiClient = {
     mask: Blob,
     signal?: AbortSignal,
     taskId?: string,
-    sourceAiFile?: string
+    sourceAiFile?: string,
+    protectMask?: Blob | null
   ): Promise<InpaintResponse> {
     const fd = new FormData();
     if (image !== null) {
       fd.append('image', image, 'source.jpg');
     }
     fd.append('mask', mask, 'mask.png');
+    if (protectMask) fd.append('protect_mask', protectMask, 'protect_mask.png');
     if (taskId) fd.append('task_id', taskId);
     if (sourceAiFile) fd.append('source_ai_file', sourceAiFile);
     const res = await postForm<InpaintResponse>(API_ENDPOINTS.INPAINT, fd, 120_000, signal);
-    return { ...res, resultUrl: resolveAssetUrl(res.resultUrl) ?? '' };
+    return {
+      ...res,
+      resultUrl: resolveAssetUrl(res.resultUrl) ?? '',
+      effectiveMaskUrl: res.effectiveMaskUrl
+        ? (resolveAssetUrl(res.effectiveMaskUrl) ?? res.effectiveMaskUrl)
+        : undefined,
+    };
   },
 
   async detectEraseClutter(

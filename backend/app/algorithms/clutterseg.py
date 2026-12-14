@@ -134,6 +134,21 @@ def _compute_laplacian_map(rgb: np.ndarray) -> np.ndarray:
     return np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
 
 
+def _erode_mask_interior(mask_u8: np.ndarray, min_pixels: int = 32) -> np.ndarray:
+    """Erode a binary mask inward to exclude boundary pixels touching sharp foreground occluders."""
+    ys, xs = np.where(mask_u8 > 127)
+    if ys.size < min_pixels:
+        return mask_u8
+    min_span = min(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+    er = max(2, min(10, int(round(min_span * 0.12))))
+    for r in (er, max(1, er // 2)):
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
+        cand = cv2.erode(mask_u8, k)
+        if int(np.count_nonzero(cand > 127)) >= min_pixels:
+            return cand
+    return mask_u8
+
+
 def _measure_det_sharpness(
     lap_map: np.ndarray,
     mask_u8: Optional[np.ndarray],
@@ -141,25 +156,26 @@ def _measure_det_sharpness(
     w: int,
     h: int,
 ) -> Tuple[float, float]:
-    """Return (lap90, lapMean) measuring native-resolution optical focus sharpness."""
+    """Return (lap90, lapMean) measuring native-resolution optical focus sharpness on mask interior."""
     lh, lw = lap_map.shape[:2]
     vals: np.ndarray
     if mask_u8 is not None and mask_u8.size > 0:
-        if mask_u8.shape != (lh, lw):
+        core_u8 = _erode_mask_interior(mask_u8)
+        if core_u8.shape != (lh, lw):
             # Sample inside bbox crop only to avoid full-frame mask resize overhead
             x1 = max(0, int(math.floor(box[0] / max(1.0, float(w)) * lw)))
             y1 = max(0, int(math.floor(box[1] / max(1.0, float(h)) * lh)))
             x2 = min(lw, int(math.ceil(box[2] / max(1.0, float(w)) * lw)))
             y2 = min(lh, int(math.ceil(box[3] / max(1.0, float(h)) * lh)))
             if x2 > x1 and y2 > y1:
-                mh, mw = mask_u8.shape[:2]
+                mh, mw = core_u8.shape[:2]
                 mx1 = max(0, int(math.floor(box[0] / max(1.0, float(w)) * mw)))
                 my1 = max(0, int(math.floor(box[1] / max(1.0, float(h)) * mh)))
                 mx2 = min(mw, int(math.ceil(box[2] / max(1.0, float(w)) * mw)))
                 my2 = min(mh, int(math.ceil(box[3] / max(1.0, float(h)) * mh)))
                 if mx2 > mx1 and my2 > my1:
                     sub_m = cv2.resize(
-                        mask_u8[my1:my2, mx1:mx2],
+                        core_u8[my1:my2, mx1:mx2],
                         (x2 - x1, y2 - y1),
                         interpolation=cv2.INTER_NEAREST,
                     )
@@ -170,7 +186,7 @@ def _measure_det_sharpness(
             else:
                 vals = np.empty(0, dtype=np.float32)
         else:
-            sel = mask_u8 > 127
+            sel = core_u8 > 127
             vals = lap_map[sel] if int(np.count_nonzero(sel)) >= 16 else np.empty(0, dtype=np.float32)
     else:
         vals = np.empty(0, dtype=np.float32)
@@ -625,7 +641,8 @@ def _merge_tiled_detections(
             b_area = max(1e-6, (bb[2] - bb[0]) * (bb[3] - bb[1]))
             iou = inter / (t_area + b_area - inter + 1e-6)
             ioa_t = inter / t_area
-            if iou >= iou_thr or ioa_t >= 0.72:
+            # Never discard a small background passerby whose bbox sits inside a huge foreground protagonist bbox
+            if iou >= iou_thr or (ioa_t >= 0.72 and b_area <= t_area * 2.5):
                 if td["conf"] >= bd["conf"] * 0.85 and bd.get("_mask_u8") is not None and td.get("_mask_u8") is not None:
                     bd["_mask_u8"] = np.maximum(bd["_mask_u8"], td["_mask_u8"])
                 dup = True
@@ -773,7 +790,7 @@ def run_clutterseg_detect(
             protected_union = np.maximum(protected_union, d["_mask_u8"])
     has_protected = np.count_nonzero(protected_union) > 0
     if has_protected:
-        prot_guard = cv2.dilate(protected_union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        prot_guard = cv2.dilate(protected_union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     else:
         prot_guard = protected_union
 

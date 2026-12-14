@@ -15,6 +15,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
+import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -794,7 +795,7 @@ def erase_detect_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         det_hash = sha256_bytes(
-            f"clutterseg_oss_v33:{conf_clamped:.2f}:".encode("ascii"),
+            f"clutterseg_oss_v34:{conf_clamped:.2f}:".encode("ascii"),
             img_bytes,
         )
         ns = f"{_cache_ns_prefix(request)}clutter_{det_hash}"
@@ -839,6 +840,7 @@ def inpaint_endpoint(
     request: Request,
     mask: UploadFile = File(...),
     image: Optional[UploadFile] = File(default=None),
+    protect_mask: Optional[UploadFile] = File(default=None),
     task_id: Optional[str] = Form(default=None),
     source_ai_file: Optional[str] = Form(default=None),
     steps: Optional[int] = Form(default=None),
@@ -861,6 +863,11 @@ def inpaint_endpoint(
     )
     with admission_controller.byte_reservation() as res:
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
+        protect_bytes = (
+            admission_controller.read_bounded_upload(protect_mask, res)
+            if protect_mask is not None
+            else b""
+        )
         img_bytes = b""
         if image is not None:
             img_bytes = admission_controller.read_bounded_upload(image, res)
@@ -885,10 +892,12 @@ def inpaint_endpoint(
             _enforce_guest_guard(request, raw_bytes=img_bytes, consume_daily=False)
 
         combo_hash = sha256_bytes(
-            f"inpaint_v6_objectclear_int8_s{eff_steps}:".encode("ascii"),
+            f"inpaint_v7_objectclear_int8_s{eff_steps}:".encode("ascii"),
             img_bytes,
             b"::mask::",
             mask_bytes,
+            b"::protect::" if protect_bytes else b"",
+            protect_bytes,
         )
         ns = f"{_cache_ns_prefix(request)}inpaint_{combo_hash}"
         if task_row is None:
@@ -912,27 +921,63 @@ def inpaint_endpoint(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid mask image: {exc}") from exc
 
-            repaired = (
-                run_seamless_inpaint(work_rgb, mask_f, steps=eff_steps)
+            protect_mask_f = None
+            if protect_bytes:
+                try:
+                    protect_mask_f = decode_mask_bytes(protect_bytes, target_w=ww, target_h=wh)
+                except Exception:
+                    protect_mask_f = None
+
+            repaired, eff_alpha_u8 = (
+                run_seamless_inpaint(
+                    work_rgb,
+                    mask_f,
+                    steps=eff_steps,
+                    protect_mask_f=protect_mask_f,
+                    return_effective_alpha=True,
+                )
                 if steps is not None
-                else run_seamless_inpaint(work_rgb, mask_f)
+                else run_seamless_inpaint(
+                    work_rgb,
+                    mask_f,
+                    protect_mask_f=protect_mask_f,
+                    return_effective_alpha=True,
+                )
             )
+            # Save the exact dilated + closed + feathered effective alpha (<=2048px PNG) so frontend
+            # WebGL compositing preserves 100% of bokeh-halo dilation & smooth feathering with zero outlines!
+            if max(wh, ww) > 2048:
+                scale_m = 2048.0 / float(max(wh, ww))
+                mw_s = max(16, int(round(ww * scale_m)))
+                mh_s = max(16, int(round(wh * scale_m)))
+                eff_mask_save = cv2.resize(eff_alpha_u8, (mw_s, mh_s), interpolation=cv2.INTER_AREA)
+            else:
+                eff_mask_save = eff_alpha_u8
+
             if task_row is not None and owner_uid:
                 pid = task_row["project_id"]
                 tid = task_row["id"]
                 res_url = tenant_storage.save_ai_rgb_jpg(
                     owner_uid, pid, tid, f"inpaint_{combo_hash[:12]}", repaired, quality=96
                 )
+                eff_mask_url = tenant_storage.save_ai_mask_png(
+                    owner_uid, pid, tid, f"inpaint_mask_{combo_hash[:12]}", eff_mask_save
+                )
                 total_bytes = tenant_storage.measure_task_bytes(owner_uid, pid, tid)
                 accounts_repo.merge_task_ai_fields(
-                    owner_uid, tid, {"inpaintResultUrl": res_url}, file_bytes=total_bytes
+                    owner_uid,
+                    tid,
+                    {"inpaintResultUrl": res_url, "inpaintMaskUrl": eff_mask_url},
+                    file_bytes=total_bytes,
                 )
             else:
                 res_url = cache_store.save_rgb_jpg(ns, "inpaint_result", repaired, quality=96)
+                eff_mask_url = cache_store.save_mask_png(ns, "inpaint_mask", eff_mask_save)
 
             payload = {
                 "photoHash": combo_hash,
                 "resultUrl": res_url,
+                "effectiveMaskUrl": eff_mask_url,
                 "engine": "objectclear_int8",
                 "steps": eff_steps,
                 "width": ww,

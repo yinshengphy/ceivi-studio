@@ -113,7 +113,7 @@ export const EditorScreen: React.FC = () => {
       addToast('info', '请先在画面上涂抹需要消除的区域');
       return;
     }
-    await runInpaint(exported.blob, exported.dataUrl);
+    await runInpaint(exported.blob, exported.dataUrl, exported.protectBlob);
   };
 
   return (

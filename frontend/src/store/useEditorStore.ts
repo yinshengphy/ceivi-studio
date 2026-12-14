@@ -309,7 +309,7 @@ interface EditorStoreState {
   toggleEraseCandidate: (id: string) => void;
   selectAllRemovableCandidates: () => void;
   clearEraseCandidateSelection: () => void;
-  runInpaint: (maskBlob: Blob, maskDataUrl: string) => Promise<boolean>;
+  runInpaint: (maskBlob: Blob, maskDataUrl: string, protectMask?: Blob | null) => Promise<boolean>;
   clearInpaintResult: () => void;
 
   // Actions: Viewport & AI
@@ -516,7 +516,7 @@ async function mergeCumulativeMask(prevUrl: string | null, nextUrl: string): Pro
       if (!ctx) return nextUrl;
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, c.width, c.height);
-      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalCompositeOperation = 'lighten';
       ctx.drawImage(prevImg, 0, 0, c.width, c.height);
       ctx.drawImage(nextImg, 0, 0, c.width, c.height);
       const out = c.toDataURL('image/png');
@@ -2794,7 +2794,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set({ eraseSelectedIds: [] });
     },
 
-    async runInpaint(maskBlob, maskDataUrl) {
+    async runInpaint(maskBlob, maskDataUrl, protectMask) {
       const photo = get().activePhoto;
       if (!photo) return false;
       set({ aiTaskLoading: 'inpaint' });
@@ -2811,7 +2811,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             ? prevResultUrl.match(/\/api\/tasks\/([^/]+)\/ai\/([^/?#]+)/)
             : null;
         if (serverTaskId && !prevResultUrl) {
-          res = await aiClient.runInpaint(null, maskBlob, undefined, serverTaskId);
+          res = await aiClient.runInpaint(null, maskBlob, undefined, serverTaskId, undefined, protectMask);
         } else if (
           serverTaskId &&
           aiArtifactMatch &&
@@ -2822,18 +2822,22 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             maskBlob,
             undefined,
             serverTaskId,
-            decodeURIComponent(aiArtifactMatch[2])
+            decodeURIComponent(aiArtifactMatch[2]),
+            protectMask
           );
         } else {
           // Fallback for guest/local photos or non-task cache URLs: feed full-res original/proxy blob
           const srcBlob = prevResultUrl
             ? await urlToBlob(prevResultUrl).catch(() => activeOriginalBlob ?? activeProxyBlob ?? getAnalysisBlob(photo.id))
             : activeOriginalBlob ?? activeProxyBlob ?? (await getAnalysisBlob(photo.id));
-          res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, serverTaskId);
+          res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, serverTaskId, undefined, protectMask);
         }
         if (get().activePhoto?.id !== photo.id) return false;
 
-        const mergedMask = await mergeCumulativeMask(prevMaskUrl, maskDataUrl);
+        // Prefer the backend's exact dilated + closed + feathered effective alpha mask so WebGL
+        // compositing never clips away bokeh-halo dilation or creates jagged silhouette outlines!
+        const nextMask = res.effectiveMaskUrl ?? maskDataUrl;
+        const mergedMask = await mergeCumulativeMask(prevMaskUrl, nextMask);
         get().mutateRecipe(
           (draft) => {
             draft.manual.inpaintResultUrl = res.resultUrl;

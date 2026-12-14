@@ -287,6 +287,61 @@ def test_free_trial_allows_erase_detect():
     assert "/api/inpaint" in _ALLOWED_GUEST_POST_PATHS
 
 
+def test_inpaint_effective_alpha_and_protagonist_protection_4k(monkeypatch):
+    """Verify 4K resolution-invariant dilation, exact effective alpha export, and protagonist core guard."""
+    h, w = 2048, 1365
+    rgb = np.full((h, w, 3), (120, 140, 160), dtype=np.uint8)
+    mask_f = np.zeros((h, w), dtype=np.float32)
+    # Passerby adjacent to protagonist
+    mask_f[1200:1800, 450:680] = 1.0
+    # Protected protagonist right next to passerby
+    protect_f = np.zeros((h, w), dtype=np.float32)
+    protect_f[600:2000, 685:1200] = 1.0
+
+    def _fake_erasediff_roi(roi_rgb, roi_hole, *, steps=15, seed=42):
+        return np.full_like(roi_rgb, (20, 220, 40))
+
+    monkeypatch.setattr("app.algorithms.inpaint._run_erasediff_roi", _fake_erasediff_roi)
+    out, eff_u8 = run_seamless_inpaint(
+        rgb, mask_f, steps=12, protect_mask_f=protect_f, return_effective_alpha=True
+    )
+
+    assert out.shape == rgb.shape
+    assert eff_u8.shape == (h, w)
+    # Effective alpha must extend beyond raw mask (dilated + feathered) on the non-protected left side
+    assert int(eff_u8[1500, 435]) > 0, "Expected resolution-scaled dilation outside left mask edge"
+    # Every modified pixel must lie strictly inside eff_u8 > 0 (so frontend WebGL compositing never clips)
+    changed = np.any(out != rgb, axis=2)
+    assert not np.any(changed & (eff_u8 == 0)), "Modified pixel found outside effective alpha!"
+    # Protagonist core (>=20px inward from boundary) must remain 100% untouched despite 2x-scaled dilation
+    prot_core_diff = np.abs(out[700:1900, 720:1150].astype(np.int32) - rgb[700:1900, 720:1150].astype(np.int32))
+    assert int(prot_core_diff.max()) == 0
+
+
+def test_clutterseg_eroded_sharpness_and_tiled_dedup():
+    """Blurred passerby touching razor-sharp foreground occluder must keep low interior lap90 and survive tile merge."""
+    from app.algorithms.clutterseg import _compute_laplacian_map, _measure_det_sharpness, _merge_tiled_detections
+
+    h, w = 512, 341
+    # Smooth blurred background on left/middle, razor-sharp high-frequency bark on right edge (x>=300)
+    rgb = np.full((h, w, 3), 140, dtype=np.uint8)
+    rng = np.random.default_rng(123)
+    rgb[:, 300:] = rng.integers(0, 255, size=(h, w - 300, 3), dtype=np.uint8)
+    lap = _compute_laplacian_map(rgb)
+
+    # Blurred passerby mask spanning x=255..305 (5px border overlaps razor-sharp bark!)
+    mask_u8 = np.zeros((h, w), dtype=np.uint8)
+    mask_u8[260:460, 255:305] = 255
+    lap90, _ = _measure_det_sharpness(lap, mask_u8, [255.0, 260.0, 305.0, 460.0], w, h)
+    assert lap90 < 5.0, f"Border sharp bark contaminated interior lap90={lap90}"
+
+    # Small background passerby inside protagonist's huge bbox must NOT be discarded by _merge_tiled_detections
+    base = [{"cls": 0, "name": "person", "conf": 0.93, "box": [170.0, 150.0, 336.0, 511.0], "box_area_ratio": 0.34}]
+    tile = [{"cls": 0, "name": "person", "conf": 0.23, "box": [290.0, 320.0, 336.0, 485.0], "box_area_ratio": 0.04}]
+    merged = _merge_tiled_detections(base, tile, iou_thr=0.45)
+    assert len(merged) == 2, f"Expected occluded passerby to be preserved, got {len(merged)}"
+
+
 def test_live_clutterseg_and_sculptflow_onnx_if_staged(monkeypatch):
     """Real CPU ONNX smoke test when v3.3 OSS weights or SculptFlow weights are staged locally."""
     oss_dir = Path("/home/antigravity/ceivi-training/orig_oss_export/final")

@@ -5,7 +5,7 @@ import { fitLongEdge } from '../../platform';
 import { useEditorStore } from '../../store/useEditorStore';
 
 export interface EraseOverlayHandle {
-  exportSourceMask: () => Promise<{ blob: Blob; dataUrl: string } | null>;
+  exportSourceMask: () => Promise<{ blob: Blob; dataUrl: string; protectBlob?: Blob } | null>;
   clear: () => void;
 }
 
@@ -203,7 +203,71 @@ export const EraseStageOverlay: React.FC<EraseStageOverlayProps> = ({
         const blob = await canvasToBlob(out, 'image/png');
         const dataUrl = out.toDataURL('image/png');
         out.width = out.height = 0;
-        return { blob, dataUrl };
+
+        // 3. Export optional protagonist/protected-prop mask so backend bokeh dilation never eats protected subjects
+        let protectBlob: Blob | undefined;
+        const protectedCands = eraseCandidates.filter(
+          (c) => c.protected && !eraseSelectedIds.includes(c.id) && Boolean(c.maskDataUrl)
+        );
+        if (protectedCands.length > 0) {
+          const pFit = fitLongEdge(activePhoto.proxyWidth, activePhoto.proxyHeight, 1024);
+          const pCanvas = document.createElement('canvas');
+          pCanvas.width = pFit.width;
+          pCanvas.height = pFit.height;
+          const pctx = pCanvas.getContext('2d');
+          if (pctx) {
+            pctx.fillStyle = '#000000';
+            pctx.fillRect(0, 0, pCanvas.width, pCanvas.height);
+            pctx.save();
+            pctx.globalCompositeOperation = 'lighten';
+            const pImgs = await Promise.all(protectedCands.map((c) => loadImageElement(c.maskDataUrl)));
+            for (const img of pImgs) {
+              if (img) pctx.drawImage(img, 0, 0, pCanvas.width, pCanvas.height);
+            }
+            pctx.restore();
+            // Subtract manually painted strokes so explicit user brush edits always override auto-protection
+            if (hasManualInk && mask) {
+              const normAffine = outputToSourceAffine(
+                geometry,
+                activePhoto.proxyWidth,
+                activePhoto.proxyHeight,
+                false
+              );
+              const pxAffine = scaleAffine(
+                normAffine,
+                mask.width,
+                mask.height,
+                pCanvas.width,
+                pCanvas.height
+              );
+              const tmp = document.createElement('canvas');
+              tmp.width = pCanvas.width;
+              tmp.height = pCanvas.height;
+              const tctx = tmp.getContext('2d');
+              if (tctx) {
+                tctx.setTransform(
+                  pxAffine[0],
+                  pxAffine[1],
+                  pxAffine[2],
+                  pxAffine[3],
+                  pxAffine[4],
+                  pxAffine[5]
+                );
+                tctx.drawImage(mask, 0, 0);
+                tctx.setTransform(1, 0, 0, 1, 0, 0);
+                tctx.globalCompositeOperation = 'source-in';
+                tctx.fillStyle = '#000000';
+                tctx.fillRect(0, 0, tmp.width, tmp.height);
+                pctx.drawImage(tmp, 0, 0);
+              }
+              tmp.width = tmp.height = 0;
+            }
+            protectBlob = await canvasToBlob(pCanvas, 'image/png');
+          }
+          pCanvas.width = pCanvas.height = 0;
+        }
+
+        return { blob, dataUrl, protectBlob };
       },
     }),
     [activePhoto, checkHasInk, clearCanvas, eraseCandidates, eraseSelectedIds, geometry]

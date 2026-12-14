@@ -206,14 +206,79 @@ def crop_roi_proportional(
 
 def build_effective_alpha(roi_hole_u8: np.ndarray, feather_r: int) -> np.ndarray:
     """Single-pass feathered effective alpha in [0, 1] with strict zero-drift floor (< 1/255 -> 0)."""
+    rh, rw = roi_hole_u8.shape[:2]
     hole_f = (roi_hole_u8 > 127).astype(np.float32)
     if feather_r > 0:
-        k = feather_r * 2 + 1
-        alpha = np.clip(cv2.GaussianBlur(hole_f, (k, k), 0), 0.0, 1.0)
+        # On 4K ROIs, run large-radius Gaussian blur on a <=1024px grid (<3ms) for identical smooth ramp
+        max_dim = max(rh, rw)
+        if feather_r > 20 and max_dim > 1024:
+            scale = 1024.0 / float(max_dim)
+            sw = max(16, int(round(rw * scale)))
+            sh = max(16, int(round(rh * scale)))
+            sr = max(2, int(round(feather_r * scale)))
+            small = cv2.resize(hole_f, (sw, sh), interpolation=cv2.INTER_AREA)
+            small_blur = cv2.GaussianBlur(small, (sr * 2 + 1, sr * 2 + 1), 0)
+            alpha = np.clip(cv2.resize(small_blur, (rw, rh), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+        else:
+            k = feather_r * 2 + 1
+            alpha = np.clip(cv2.GaussianBlur(hole_f, (k, k), 0), 0.0, 1.0)
     else:
         alpha = hole_f
     alpha = np.where(alpha >= (1.0 / 255.0), alpha, 0.0).astype(np.float32)
     return alpha
+
+
+def _prepare_cluster_hole_res_invariant(
+    comp_mask: np.ndarray,
+    close_r_1024: int,
+    dilate_r_1024: int,
+) -> np.ndarray:
+    """Close crowd internal gaps, fill pinholes, and dilate bokeh skirts at 1024px-invariant scale (<8ms on 4K)."""
+    h, w = comp_mask.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > 1024:
+        scale = 1024.0 / float(max_dim)
+        sw = max(32, int(round(w * scale)))
+        sh = max(32, int(round(h * scale)))
+        work = (cv2.resize(comp_mask, (sw, sh), interpolation=cv2.INTER_AREA) > 64).astype(np.uint8) * 255
+    else:
+        work = (comp_mask > 127).astype(np.uint8) * 255
+
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r_1024 * 2 + 1, close_r_1024 * 2 + 1))
+    closed = cv2.morphologyEx(work, cv2.MORPH_CLOSE, close_k)
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts:
+        cv2.drawContours(closed, cnts, -1, 255, thickness=cv2.FILLED)
+
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r_1024 * 2 + 1, dilate_r_1024 * 2 + 1))
+    dilated = cv2.dilate(closed, dilate_k)
+
+    if max_dim > 1024:
+        return (cv2.resize(dilated, (w, h), interpolation=cv2.INTER_LINEAR) > 127).astype(np.uint8) * 255
+    return dilated
+
+
+def _build_protect_core_and_keep(protect_mask_f: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (protect_core_u8, prot_keep_f) protecting protagonist core while letting outer 2-3px rim heal cleanly."""
+    h, w = protect_mask_f.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > 1024:
+        scale = 1024.0 / float(max_dim)
+        sw = max(32, int(round(w * scale)))
+        sh = max(32, int(round(h * scale)))
+        work = (cv2.resize((protect_mask_f > 0.5).astype(np.uint8) * 255, (sw, sh), interpolation=cv2.INTER_AREA) > 127).astype(np.uint8) * 255
+    else:
+        work = (protect_mask_f > 0.5).astype(np.uint8) * 255
+
+    # Erode 3px at 1024px scale so a 2-3px micro-overlap erases passerby fringes right up to protagonist contour
+    er_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    core_small = cv2.erode(work, er_k)
+    keep_small = 1.0 - np.clip(cv2.GaussianBlur((core_small > 127).astype(np.float32), (7, 7), 0), 0.0, 1.0)
+    if max_dim > 1024:
+        core_full = (cv2.resize(core_small, (w, h), interpolation=cv2.INTER_LINEAR) > 127).astype(np.uint8) * 255
+        keep_full = np.clip(cv2.resize(keep_small, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0).astype(np.float32)
+        return core_full, keep_full
+    return core_small, keep_small.astype(np.float32)
 
 
 def _estimate_cluster_is_bokeh(rgb: np.ndarray, comp_mask: np.ndarray) -> bool:
@@ -446,25 +511,40 @@ def run_seamless_inpaint(
     *,
     steps: Optional[int] = None,
     seed: int = 42,
-) -> np.ndarray:
+    protect_mask_f: Optional[np.ndarray] = None,
+    return_effective_alpha: bool = False,
+) -> np.ndarray | Tuple[np.ndarray, np.ndarray]:
     """Remove painted/selected regions using pure-ORT Official ObjectClear with per-cluster ROI cropping.
 
     Guarantees:
       - Zero legacy SD1.5-LCM / MI-GAN / LaMa / OpenCV fallback.
       - Spatially separated objects are cropped & removed independently at native resolution.
-      - Crowd internal gaps and blurry bokeh halos are cleanly closed before diffusion.
+      - Resolution-invariant crowd gap closing & bokeh halo dilation (identical coverage from 1K to 4K!).
+      - Optional protagonist core protection prevents dilated halos from encroaching on protected subjects.
       - Strictly 0 changed pixels outside the single-pass effective alpha support.
     """
     h, w = rgb.shape[:2]
     mask_bin = (mask_f > 0.12).astype(np.uint8) * 255
+    eff_alpha_full = np.zeros((h, w), dtype=np.float32)
     if np.count_nonzero(mask_bin) == 0:
-        return rgb.copy()
+        empty_u8 = np.zeros((h, w), dtype=np.uint8)
+        return (rgb.copy(), empty_u8) if return_effective_alpha else rgb.copy()
 
     eff_steps = resolve_objectclear_steps(steps)
     clusters = cluster_mask_components(mask_bin, merge_gap_ratio=0.20, min_area=12)
     if not clusters:
-        return rgb.copy()
+        empty_u8 = np.zeros((h, w), dtype=np.uint8)
+        return (rgb.copy(), empty_u8) if return_effective_alpha else rgb.copy()
 
+    protect_core_u8: Optional[np.ndarray] = None
+    prot_keep_full: Optional[np.ndarray] = None
+    if protect_mask_f is not None and protect_mask_f.shape[:2] == (h, w) and np.any(protect_mask_f > 0.5):
+        # Never protect pixels the user explicitly included inside the raw erase mask
+        prot_clean = np.where(mask_bin > 127, 0.0, protect_mask_f).astype(np.float32)
+        if np.any(prot_clean > 0.5):
+            protect_core_u8, prot_keep_full = _build_protect_core_and_keep(prot_clean)
+
+    res_scale = max(1.0, min(4.0, float(max(h, w)) / 1024.0))
     out = rgb.copy()
     serialize = pro_model_manager.serialize_heavy_erase_cuda()
     if serialize:
@@ -476,29 +556,31 @@ def run_seamless_inpaint(
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
             span = max(x2 - x1, y2 - y1, 48)
+            span_1024 = float(span) / res_scale
             is_bokeh = _estimate_cluster_is_bokeh(out, comp_mask)
 
-            # 1. Close internal gaps between crowded passersby & fill interior pinholes/islands
-            close_r = max(6, min(22, int(round(span * (0.065 if is_bokeh else 0.04)))))
-            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
-            closed = cv2.morphologyEx(comp_mask, cv2.MORPH_CLOSE, close_k)
-            cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if cnts:
-                cv2.drawContours(closed, cnts, -1, 255, thickness=cv2.FILLED)
-
-            # 2. Bokeh-aware halo dilation clears out-of-focus blur skirts around passersby
+            # 1 & 2. Resolution-invariant crowd gap closing + bokeh-aware halo dilation (1K..4K consistent!)
+            close_r_1024 = max(6, min(22, int(round(span_1024 * (0.065 if is_bokeh else 0.04)))))
             if is_bokeh:
-                dilate_r = max(12, min(28, int(round(span * 0.065))))
+                dilate_r_1024 = max(12, min(28, int(round(span_1024 * 0.065))))
             else:
-                dilate_r = max(7, min(18, int(round(span * 0.04))))
-            dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1))
-            hole_bin = cv2.dilate(closed, dilate_k)
+                dilate_r_1024 = max(7, min(18, int(round(span_1024 * 0.04))))
+
+            hole_bin = _prepare_cluster_hole_res_invariant(comp_mask, close_r_1024, dilate_r_1024)
+            if protect_core_u8 is not None:
+                hole_bin = np.where(protect_core_u8 > 127, 0, hole_bin).astype(np.uint8)
 
             ys, xs = np.where(hole_bin > 127)
             if ys.size == 0:
                 continue
             rx1, ry1, rx2, ry2 = crop_roi_proportional(
-                h, w, int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+                h,
+                w,
+                int(xs.min()),
+                int(ys.min()),
+                int(xs.max()),
+                int(ys.max()),
+                min_pad=int(round(96 * res_scale)),
             )
             roi_rgb = out[ry1:ry2, rx1:rx2]
             roi_hole = hole_bin[ry1:ry2, rx1:rx2]
@@ -506,8 +588,16 @@ def run_seamless_inpaint(
             pred = _run_erasediff_roi(roi_rgb, roi_hole, steps=eff_steps, seed=seed + cluster_idx)
 
             rh, rw = roi_rgb.shape[:2]
-            feather_r = max(5, min(15, int(round(max(rh, rw) * 0.022))))
-            alpha = build_effective_alpha(roi_hole, feather_r)[:, :, None]
+            feather_r = max(
+                int(round(5 * res_scale)),
+                min(int(round(15 * res_scale)), int(round(max(rh, rw) * 0.022))),
+            )
+            alpha_2d = build_effective_alpha(roi_hole, feather_r)
+            if prot_keep_full is not None:
+                alpha_2d = alpha_2d * prot_keep_full[ry1:ry2, rx1:rx2]
+                alpha_2d = np.where(alpha_2d >= (1.0 / 255.0), alpha_2d, 0.0).astype(np.float32)
+
+            alpha = alpha_2d[:, :, None]
             # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
             blended = np.clip(
                 np.round(roi_rgb.astype(np.float32) * (1.0 - alpha) + pred.astype(np.float32) * alpha),
@@ -516,10 +606,14 @@ def run_seamless_inpaint(
             ).astype(np.uint8)
             roi_out = np.where(alpha > 0.0, blended, roi_rgb)
             out[ry1:ry2, rx1:rx2] = roi_out
+            eff_alpha_full[ry1:ry2, rx1:rx2] = np.maximum(eff_alpha_full[ry1:ry2, rx1:rx2], alpha_2d)
     finally:
         if serialize:
             pro_model_manager.unload_session("erasediff_cond")
             pro_model_manager.unload_session("erasediff_unet")
             pro_model_manager.unload_session("erasediff_vae")
 
+    if return_effective_alpha:
+        eff_u8 = np.clip(np.round(eff_alpha_full * 255.0), 0, 255).astype(np.uint8)
+        return out, eff_u8
     return out

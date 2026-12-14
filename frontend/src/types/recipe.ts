@@ -676,6 +676,7 @@ export interface MattingResponse {
 export interface InpaintResponse {
   photoHash: string;
   resultUrl: string;
+  effectiveMaskUrl?: string;
   engine?: string;
   steps?: number;
   width?: number;

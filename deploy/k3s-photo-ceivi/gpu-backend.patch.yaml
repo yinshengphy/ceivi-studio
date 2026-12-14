@@ -29,6 +29,12 @@ spec:
               value: HEURISTIC
             - name: CEIVI_VERIFY_CUDA_STARTUP
               value: "1"
+            - name: MALLOC_ARENA_MAX
+              value: "2"
+            - name: MALLOC_MMAP_THRESHOLD_
+              value: "131072"
+            - name: MALLOC_TRIM_THRESHOLD_
+              value: "131072"
             - name: CEIVI_AUTH_MODE
               value: account
             - name: CEIVI_DATA_DIR
@@ -53,6 +59,7 @@ spec:
               mountPath: /app/backend/data
           resources:
             limits:
+              memory: 7Gi
               nvidia.com/gpu: "1"
       volumes:
         - name: data

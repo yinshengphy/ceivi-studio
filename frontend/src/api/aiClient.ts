@@ -205,11 +205,20 @@ export const aiClient = {
     };
   },
 
-  async runInpaint(image: Blob, mask: Blob, signal?: AbortSignal, taskId?: string): Promise<InpaintResponse> {
+  async runInpaint(
+    image: Blob | null,
+    mask: Blob,
+    signal?: AbortSignal,
+    taskId?: string,
+    sourceAiFile?: string
+  ): Promise<InpaintResponse> {
     const fd = new FormData();
-    fd.append('image', image, 'source.jpg');
+    if (image !== null) {
+      fd.append('image', image, 'source.jpg');
+    }
     fd.append('mask', mask, 'mask.png');
     if (taskId) fd.append('task_id', taskId);
+    if (sourceAiFile) fd.append('source_ai_file', sourceAiFile);
     const res = await postForm<InpaintResponse>(API_ENDPOINTS.INPAINT, fd, 120_000, signal);
     return { ...res, resultUrl: resolveAssetUrl(res.resultUrl) ?? '' };
   },

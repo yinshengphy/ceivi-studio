@@ -246,6 +246,7 @@ def create_ort_session_options(
     is_cuda: bool = False,
     enable_mem_pattern: bool | None = None,
     enable_mem_reuse: bool | None = None,
+    enable_cpu_mem_arena: bool | None = None,
 ):
     """Build tuned ONNX Runtime SessionOptions with thread and arena limits."""
     import onnxruntime as ort
@@ -265,7 +266,7 @@ def create_ort_session_options(
         )
     else:
         opts.enable_mem_pattern = True
-    opts.enable_cpu_mem_arena = True
+    opts.enable_cpu_mem_arena = True if enable_cpu_mem_arena is None else bool(enable_cpu_mem_arena)
     opts.enable_mem_reuse = True if enable_mem_reuse is None else bool(enable_mem_reuse)
     return opts
 

@@ -146,11 +146,70 @@ def test_erasediff_int8_spec_disables_constant_folding():
     spec = OPTIONAL_PRO_MODEL_SPECS["erasediff_unet"]
     assert spec["filename"] == "ceivi_erasediff_unet.int8.onnx"
     assert "ConstantFolding" in spec["disabled_optimizers"]
+    assert spec["enable_cpu_mem_arena"] is False
     assert len(spec["sha256"]) == 64
     # Heavy erase models stay lazy unless CEIVI_RESIDENT_ALL=1 (safe for shared-GPU 3000MB pods)
     assert spec["preload"] is False
     assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["preload"] is False
+    assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["cudnn_conv_algo_search"] == "HEURISTIC"
+    assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["enable_cpu_mem_arena"] is False
     assert OPTIONAL_PRO_MODEL_SPECS["clutterseg_pro"]["preload"] is False
+
+
+def test_erasediff_roi_drops_local_session_refs_before_unload(monkeypatch):
+    """Ensure local sess_vae / sess_unet refs are dropped BEFORE unload_session() so C++ ORT frees VRAM/RAM immediately."""
+    import contextlib
+    import weakref
+
+    from app.algorithms.inpaint import _run_erasediff_roi
+
+    class _FakeSession:
+        def __init__(self, kind: str):
+            self.kind = kind
+
+        def run(self, _outs, feeds):
+            if self.kind == "vae":
+                if bool(feeds["is_encode"]):
+                    return [np.zeros((1, 4, 64, 64), dtype=np.float32)]
+                return [np.zeros((1, 3, 512, 512), dtype=np.float32)]
+            return [np.zeros((1, 4, 64, 64), dtype=np.float32)]
+
+    live_sessions: dict[str, _FakeSession] = {}
+    weak_refs: dict[str, weakref.ref] = {}
+    unload_alive_states: list[tuple[str, bool]] = []
+
+    def _require(name: str):
+        if name not in live_sessions:
+            inst = _FakeSession("vae" if "vae" in name else "unet")
+            live_sessions[name] = inst
+            weak_refs[name] = weakref.ref(inst)
+        return live_sessions[name]
+
+    def _unload(name: str):
+        inst = live_sessions.pop(name, None)
+        del inst
+        ref = weak_refs.get(name)
+        unload_alive_states.append((name, ref is not None and ref() is not None))
+        return True
+
+    monkeypatch.setattr(pro_model_manager, "is_resident_all_cuda", lambda: False)
+    monkeypatch.setattr(pro_model_manager, "require_session", _require)
+    monkeypatch.setattr(pro_model_manager, "unload_session", _unload)
+    monkeypatch.setattr(pro_model_manager, "prepare_cuda_headroom", lambda **kwargs: [])
+    monkeypatch.setattr(pro_model_manager, "lock_for", lambda name: contextlib.nullcontext())
+
+    roi_rgb = np.zeros((128, 128, 3), dtype=np.uint8)
+    roi_hole = np.zeros((128, 128), dtype=np.uint8)
+    roi_hole[40:80, 40:80] = 255
+
+    out = _run_erasediff_roi(roi_rgb, roi_hole, steps=2, seed=42)
+    assert out.shape == (128, 128, 3)
+    # Every unload_session() must see the session already garbage-collected (alive == False)!
+    assert unload_alive_states == [
+        ("erasediff_vae", False),
+        ("erasediff_unet", False),
+        ("erasediff_vae", False),
+    ]
 
 
 def test_free_trial_allows_erase_detect():

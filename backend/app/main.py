@@ -825,15 +825,17 @@ def erase_detect_endpoint(
 @app.post("/api/inpaint")
 def inpaint_endpoint(
     request: Request,
-    image: UploadFile = File(...),
     mask: UploadFile = File(...),
+    image: Optional[UploadFile] = File(default=None),
     task_id: Optional[str] = Form(default=None),
+    source_ai_file: Optional[str] = Form(default=None),
     steps: Optional[int] = Form(default=None),
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     is_guest = _is_guest_request(request)
     if is_guest:
         task_id = None
+        source_ai_file = None
     owner_uid = _owner_user_id(request)
     task_row = None
     if task_id and owner_uid and not is_guest:
@@ -842,8 +844,25 @@ def inpaint_endpoint(
             raise HTTPException(status_code=404, detail="任务不存在")
     eff_steps = max(2, min(8, int(steps))) if steps is not None else 4
     with admission_controller.byte_reservation() as res:
-        img_bytes = admission_controller.read_bounded_upload(image, res)
         mask_bytes = admission_controller.read_bounded_upload(mask, res)
+        img_bytes = b""
+        if image is not None:
+            img_bytes = admission_controller.read_bounded_upload(image, res)
+        elif task_row is not None and owner_uid:
+            # Fast path for cloud project tasks: read original or prior inpaint directly from NVMe without re-uploading 5MB+!
+            try:
+                if source_ai_file:
+                    src_path = tenant_storage.resolve_ai_file(
+                        owner_uid, task_row["project_id"], task_row["id"], source_ai_file.strip()
+                    )
+                else:
+                    orig_rel = task_row.get("original_path") or ""
+                    src_path = tenant_storage.resolve_relative(orig_rel) if orig_rel else None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if src_path is None or not src_path.is_file():
+                raise HTTPException(status_code=404, detail="源照片文件不存在")
+            img_bytes = src_path.read_bytes()
         if not img_bytes or not mask_bytes:
             raise HTTPException(status_code=400, detail="Both image and mask files are required")
         if is_guest:

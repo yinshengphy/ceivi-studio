@@ -14,9 +14,11 @@ Strict zero-fallback guarantees:
 
 from __future__ import annotations
 
+import ctypes
 import gc
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -129,6 +131,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "engine_name": "ceivi_clutterseg_m",
         "fixed_shape": True,
         "preload": False,
+        "enable_cpu_mem_arena": False,
         "estimated_vram_mb": 140,
         "filename": "ceivi_clutterseg_m.fp16.onnx",
         "default_filename": "ceivi_clutterseg_m.fp16.onnx",
@@ -145,6 +148,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "preload": False,
         "disabled_optimizers": ("ConstantFolding",),
         "cudnn_conv_use_max_workspace": False,
+        "enable_cpu_mem_arena": False,
         "estimated_vram_mb": 950,
         "arena_limit_mb": 2600,
         "filename": "ceivi_erasediff_unet.int8.onnx",
@@ -161,7 +165,8 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "fixed_shape": True,
         "preload": False,
         "cudnn_conv_use_max_workspace": False,
-        "cudnn_conv_algo_search": "DEFAULT",
+        "cudnn_conv_algo_search": "HEURISTIC",
+        "enable_cpu_mem_arena": False,
         "estimated_vram_mb": 230,
         "arena_limit_mb": 2600,
         "filename": "ceivi_erasediff_vae.fp16.onnx",
@@ -367,6 +372,7 @@ class ProModelManager:
             intra_threads=max(1, cpu_threads),
             inter_threads=1,
             is_cuda=use_cuda,
+            enable_cpu_mem_arena=spec.get("enable_cpu_mem_arena"),
         )
         if use_cuda:
             spec_arena = spec.get("arena_limit_mb")
@@ -605,6 +611,7 @@ class ProModelManager:
                     pass
                 del inst
                 gc.collect()
+                _trim_process_heap()
                 logger.info("Unloaded Pro model %s", key)
                 return True
             return False
@@ -727,6 +734,24 @@ class ProModelManager:
     def shutdown(self) -> None:
         for key in list(self._sessions.keys()):
             self.unload_session(key)
+
+
+_LIBC = None
+
+
+def _trim_process_heap() -> None:
+    """Return freed glibc heap/arena pages back to the Linux kernel after unloading large ONNX models."""
+    global _LIBC
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL("libc.so.6")
+        trim_fn = getattr(_LIBC, "malloc_trim", None)
+        if trim_fn is not None:
+            trim_fn(0)
+    except Exception:
+        pass
 
 
 pro_model_manager = ProModelManager()

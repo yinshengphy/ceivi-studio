@@ -2802,12 +2802,35 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         const prevResultUrl = get().history.present.manual.inpaintResultUrl;
         const prevMaskUrl = get().history.present.manual.inpaintMaskDataUrl;
 
-        // P0 Fix: feed full-res original/proxy blob (up to 4096px backend crop) instead of 1024px analysis proxy!
-        const srcBlob = prevResultUrl
-          ? await urlToBlob(prevResultUrl).catch(() => activeOriginalBlob ?? activeProxyBlob ?? getAnalysisBlob(photo.id))
-          : activeOriginalBlob ?? activeProxyBlob ?? (await getAnalysisBlob(photo.id));
-
-        const res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, photo.serverTaskId);
+        // Fast path for cloud project tasks: avoid re-uploading 5MB+ original over public network when
+        // the server already has the original image or previous task inpaint artifact on local NVMe.
+        let res: Awaited<ReturnType<typeof aiClient.runInpaint>>;
+        const serverTaskId = photo.serverTaskId;
+        const aiArtifactMatch =
+          serverTaskId && prevResultUrl
+            ? prevResultUrl.match(/\/api\/tasks\/([^/]+)\/ai\/([^/?#]+)/)
+            : null;
+        if (serverTaskId && !prevResultUrl) {
+          res = await aiClient.runInpaint(null, maskBlob, undefined, serverTaskId);
+        } else if (
+          serverTaskId &&
+          aiArtifactMatch &&
+          decodeURIComponent(aiArtifactMatch[1]) === serverTaskId
+        ) {
+          res = await aiClient.runInpaint(
+            null,
+            maskBlob,
+            undefined,
+            serverTaskId,
+            decodeURIComponent(aiArtifactMatch[2])
+          );
+        } else {
+          // Fallback for guest/local photos or non-task cache URLs: feed full-res original/proxy blob
+          const srcBlob = prevResultUrl
+            ? await urlToBlob(prevResultUrl).catch(() => activeOriginalBlob ?? activeProxyBlob ?? getAnalysisBlob(photo.id))
+            : activeOriginalBlob ?? activeProxyBlob ?? (await getAnalysisBlob(photo.id));
+          res = await aiClient.runInpaint(srcBlob, maskBlob, undefined, serverTaskId);
+        }
         if (get().activePhoto?.id !== photo.id) return false;
 
         const mergedMask = await mergeCumulativeMask(prevMaskUrl, maskDataUrl);

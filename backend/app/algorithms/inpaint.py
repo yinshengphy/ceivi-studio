@@ -241,6 +241,8 @@ def _run_erasediff_roi(
     zero_im = np.zeros((1, 3, 512, 512), dtype=np.float32)
 
     resident_all = pro_model_manager.is_resident_all_cuda()
+    sess_vae = None
+    sess_unet = None
     try:
         sess_vae = pro_model_manager.require_session("erasediff_vae")
         with pro_model_manager.lock_for("erasediff_vae"):
@@ -254,6 +256,8 @@ def _run_erasediff_roi(
             )[0].astype(np.float32)
 
         if not resident_all:
+            # Drop the local Python reference BEFORE unload_session() so C++ ORT releases VRAM/RAM immediately.
+            sess_vae = None
             pro_model_manager.unload_session("erasediff_vae")
             pro_model_manager.prepare_cuda_headroom(keep=("erasediff_unet",), min_free_vram_mb=2400)
 
@@ -278,6 +282,8 @@ def _run_erasediff_roi(
                 lat = sched.step(eps, idx, lat, rng)
 
         if not resident_all:
+            # Drop local UNet reference BEFORE unload_session() so ~2 GiB VRAM is actually freed before headroom check!
+            sess_unet = None
             pro_model_manager.unload_session("erasediff_unet")
             pro_model_manager.prepare_cuda_headroom(keep=("erasediff_vae",), min_free_vram_mb=2400)
 
@@ -292,6 +298,10 @@ def _run_erasediff_roi(
                 },
             )[0]
 
+        if not resident_all:
+            sess_vae = None
+            pro_model_manager.unload_session("erasediff_vae")
+
         pred_512 = np.clip((dec[0].transpose(1, 2, 0) + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
         pred_sq = cv2.resize(pred_512, (side, side), interpolation=cv2.INTER_CUBIC)
         return pred_sq[pt : pt + rh, pl : pl + rw]
@@ -305,6 +315,9 @@ def _run_erasediff_roi(
             "erasediff",
             f"ONNX inference failed (free_vram_mb={free_mb}, resident_all={resident_all}): {exc}",
         ) from exc
+    finally:
+        sess_vae = None
+        sess_unet = None
 
 
 def run_seamless_inpaint(
@@ -336,7 +349,7 @@ def run_seamless_inpaint(
     if not resident_all:
         pro_model_manager.prepare_cuda_headroom(
             keep=("erasediff_unet", "erasediff_vae"),
-            min_free_vram_mb=3200,
+            min_free_vram_mb=2600,
         )
     try:
         for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):

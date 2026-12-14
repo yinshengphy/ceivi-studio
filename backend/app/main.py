@@ -462,27 +462,27 @@ def _run_portrait_analysis_pipeline(
             cached["timingMs"] = round((time.perf_counter() - t0) * 1000.0, 2)
             return cached
 
-    _step("decoding", "解析图像与色彩空间…", 12)
+    _step("decoding", "正在读取照片…", 12)
     rgb_orig, orig_w, orig_h = decode_image_bytes(raw_bytes)
     work_rgb, _ = resize_long_edge(rgb_orig, MAX_ANALYSIS_LONG_EDGE)
 
-    _step("segmentation", "Ceivi-Parse-Pro-Max 512px 精细人像解析…", 26)
+    _step("segmentation", "正在识别人像轮廓…", 26)
     pm_full = run_parsematte_full(work_rgb)
 
-    _step("landmarks", "478 点人脸关键点识别…", 42)
+    _step("landmarks", "正在识别面部五官…", 42)
     faces = detect_faces(
         work_rgb,
         hair_mask=pm_full["hair"],
         face_skin_mask=pm_full.get("faceSkinRaw", pm_full["faceSkin"]),
     )
 
-    _step("face_parsing", "Pro-Max 精细五官与眼镜保护解析…", 54)
+    _step("face_parsing", "正在精细分割五官区域…", 54)
     pm_refined = refine_parsematte_small_faces(work_rgb, pm_full, faces)
     masks_f = build_semantic_masks_parsematte(work_rgb, faces, pm_refined)
     glasses_frame = pm_refined.get("glassesFrame")
     glasses_lens = pm_refined.get("glassesLens")
 
-    _step("retouch", "Ceivi-RetouchNet-Commercial 768px 商业级精修…", 72)
+    _step("retouch", "正在优化人像肤质…", 72)
     rn_res = run_retouchnet_pro(
         work_rgb,
         masks_f,
@@ -499,13 +499,13 @@ def _run_portrait_analysis_pipeline(
     sculpt_body: Optional[Dict[str, Any]] = None
     sculpt_reveal_u8: Optional[np.ndarray] = None
     if pro_model_manager.is_sculptflow_active():
-        _step("sculptflow", "Ceivi-SculptFlow-Pro 神经美颜与美体流场预测…", 85)
+        _step("sculptflow", "正在分析脸型与身形…", 85)
         sculpt_faces = run_facesculpt_pro(work_rgb, faces, pm_refined)
         body_out = run_bodysculpt_pro(work_rgb, pm_refined, faces)
         if body_out is not None:
             sculpt_body, sculpt_reveal_u8 = body_out
 
-    _step("saving", "写入缓存与纹理打包…", 95)
+    _step("saving", "即将完成人像分析…", 95)
     mask_urls: Dict[str, str] = {}
     bg_reveal_url: Optional[str] = None
     if task_target is not None:

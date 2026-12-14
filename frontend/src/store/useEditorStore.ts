@@ -474,7 +474,7 @@ function hydrateAiAssetsFromTask(task: TaskDetail): {
         status: 'analyzing',
         progressPct: task.progress || 5,
         progressStage: task.stage,
-        progressLabel: task.stageLabel || '排队等待 AI 分析…',
+        progressLabel: task.stageLabel || '正在排队处理…',
         faces: raw.faces ?? [],
         masks: raw.masks ?? {},
       },
@@ -2922,7 +2922,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
                   status: 'analyzing',
                   errorMessage: undefined,
                   progressPct: 8,
-                  progressLabel: '人像解析中…',
+                  progressLabel: '正在准备人像分析…',
                 },
               },
             }
@@ -3165,7 +3165,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       }
 
       if (!get().serverFeatures.clarityEnhance) {
-        get().addToast('warning', '当前服务器未启用 AI 超清画质模型');
+        get().addToast('warning', '当前暂未开启 AI 超清功能');
         return;
       }
       await get().enhanceClarityCurrentPhoto({ mode: 'force', silent: false });

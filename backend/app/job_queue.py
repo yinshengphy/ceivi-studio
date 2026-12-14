@@ -32,7 +32,7 @@ class JobRecord:
     dedupe_key: str
     status: str = "queued"  # queued | running | completed | failed
     stage: str = "queued"
-    stage_label: str = "排队等待 AI 推理…"
+    stage_label: str = "正在排队处理…"
     progress: int = 0
     created_at: float = field(default_factory=time.perf_counter)
     started_at: Optional[float] = None
@@ -120,7 +120,7 @@ class JobManager:
             dedupe_key=dedupe_key,
             status="completed",
             stage="completed",
-            stage_label="命中缓存 · 秒级就绪",
+            stage_label="人像分析完成",
             progress=100,
             created_at=now,
             started_at=now,
@@ -204,7 +204,7 @@ class JobManager:
                         r.status = "running"
                         r.started_at = time.perf_counter()
                         r.stage = "starting"
-                        r.stage_label = "启动 AI 神经视觉引擎…"
+                        r.stage_label = "正在准备人像分析…"
                         r.progress = 8
                     res = fn(_update_progress)
                 with self._lock:
@@ -212,7 +212,7 @@ class JobManager:
                     if r is not None:
                         r.status = "completed"
                         r.stage = "completed"
-                        r.stage_label = "AI 分析完成"
+                        r.stage_label = "人像分析完成"
                         r.progress = 100
                         r.result = res
                         r.error = None
@@ -226,7 +226,7 @@ class JobManager:
                     if r is not None:
                         r.status = "failed"
                         r.stage = "failed"
-                        r.stage_label = "AI 分析失败，可重试"
+                        r.stage_label = "人像分析失败，可重试"
                         r.error = str(exc) or "Internal inference error"
                         r.retryable = True
                         r.finished_at = time.perf_counter()

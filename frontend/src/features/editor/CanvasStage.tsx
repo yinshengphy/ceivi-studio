@@ -26,11 +26,11 @@ export interface CanvasStageProps {
 }
 
 const AI_TASK_LABELS: Record<string, string> = {
-  clarity: 'AI 超清画质增强中（Real-ESRGAN + GPEN）…',
-  autoColor: 'AI 一键调色分析中…',
-  autoRetouch: 'AI 一键精修中（调色 + 美颜）…',
-  matting: 'AI 精细抠图中…',
-  inpaint: 'AI 智能消除重绘中…',
+  clarity: '正在提升画质清晰度…',
+  autoColor: '正在智能分析色调…',
+  autoRetouch: '正在自动精修人像与色调…',
+  matting: '正在分离人像与背景…',
+  inpaint: '正在智能消除并补全背景…',
 };
 
 export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => {
@@ -418,33 +418,33 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
   const aiStatus = activePhoto?.aiAssets.status;
   const mattingLoading = activePhoto?.mattingStatus === 'loading';
 
-  // Unified busy state covering every async effect pipeline
+  // Unified busy state covering every async effect pipeline (step-only, no inaccurate percentages)
   const busyInfo = useMemo(() => {
     if (webglContextLost) {
-      return { label: '正在恢复画布渲染…', scan: true, pct: null as number | null };
+      return { label: '正在恢复画布渲染…', scan: true, showCard: false };
     }
     if (imageLoading) {
-      return { label: '正在加载照片…', scan: true, pct: null as number | null };
+      return { label: '正在加载照片…', scan: true, showCard: true };
     }
     if (aiTaskLoading) {
       return {
-        label: AI_TASK_LABELS[aiTaskLoading] ?? 'AI 效果处理中…',
+        label: AI_TASK_LABELS[aiTaskLoading] ?? '正在处理画面效果…',
         scan: true,
-        pct: null as number | null,
+        showCard: true,
       };
     }
     if (mattingLoading) {
-      return { label: 'AI 精细抠图中…', scan: true, pct: null as number | null };
+      return { label: '正在分离人像与背景…', scan: true, showCard: true };
     }
     if (aiStatus === 'analyzing') {
       return {
-        label: activePhoto?.aiAssets.progressLabel || '人像解析中…',
+        label: activePhoto?.aiAssets.progressLabel || '正在分析人像…',
         scan: true,
-        pct: activePhoto?.aiAssets.progressPct ?? null,
+        showCard: false,
       };
     }
     if (enginePendingAssets) {
-      return { label: '正在应用效果…', scan: true, pct: null as number | null };
+      return { label: '正在应用效果…', scan: true, showCard: false };
     }
     return null;
   }, [
@@ -455,7 +455,6 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
     aiStatus,
     enginePendingAssets,
     activePhoto?.aiAssets.progressLabel,
-    activePhoto?.aiAssets.progressPct,
   ]);
 
   return (
@@ -480,16 +479,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
               ? `查看基准 A (#${compareBaseEntry.index} ${compareBaseEntry.meta.label})`
               : '原图对比'}
           </span>
-        ) : busyInfo ? (
+        ) : busyInfo && !busyInfo.showCard ? (
           <span
             data-testid={aiStatus === 'analyzing' ? 'portrait-analyzing-pill' : 'canvas-effect-loading-pill'}
             className="pl-2 pr-3 py-1 rounded-full bg-black/75 backdrop-blur-md border border-[#FF8A65]/35 text-[12px] text-[#F4F5F7] flex items-center gap-1.5 shadow-[0_4px_18px_rgba(0,0,0,0.45)]"
           >
             <BrandLogo size={20} loading variant="mark" />
             <span>{busyInfo.label}</span>
-            {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
-              <span className="text-[11px] text-[#FF8A65] tabular-nums">{Math.round(busyInfo.pct)}%</span>
-            )}
           </span>
         ) : compareBaseEntry && currentEntry ? (
           <div
@@ -654,20 +650,12 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({ eraseOverlayRef }) => 
               <div className="absolute inset-x-0 h-[42%] bg-gradient-to-b from-transparent via-[#FF8A65]/28 to-transparent ceivi-scan-beam">
                 <div className="absolute inset-x-0 top-1/2 h-[2px] bg-gradient-to-r from-transparent via-[#FFD5C6]/85 to-transparent shadow-[0_0_16px_rgba(255,138,101,0.8)]" />
               </div>
-              {(aiTaskLoading || imageLoading || mattingLoading) && (
+              {busyInfo.showCard && (
                 <div className="relative z-10 flex flex-col items-center gap-2 px-5 py-3.5 rounded-2xl bg-[#0E0F12]/78 backdrop-blur-md border border-[#FF8A65]/30 shadow-[0_12px_36px_rgba(0,0,0,0.6)]">
                   <BrandLogo size={52} loading />
                   <span className="text-[12px] text-[#FFE0D1] font-medium tracking-wide">
                     {busyInfo.label}
                   </span>
-                </div>
-              )}
-              {typeof busyInfo.pct === 'number' && busyInfo.pct > 0 && busyInfo.pct < 100 && (
-                <div className="absolute inset-x-4 bottom-3 h-[3px] rounded-full bg-white/15 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#FF8A65] transition-[width] duration-300"
-                    style={{ width: `${Math.max(4, Math.min(100, busyInfo.pct))}%` }}
-                  />
                 </div>
               )}
             </div>

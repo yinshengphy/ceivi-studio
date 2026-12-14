@@ -289,7 +289,7 @@ export const ProjectScreen: React.FC = () => {
               </div>
               <p className="text-[14px] text-[#D2D6E0] font-medium">项目内还没有照片任务</p>
               <p className="text-[12px] text-[#7E8594] max-w-[260px]">
-                支持一次选择多张人像导入，上传后将自动排队完成 GPU 人像分析
+                支持一次选择多张人像导入，上传后将自动排队完成人像分析
               </p>
             </div>
           ) : (
@@ -333,7 +333,7 @@ export const ProjectScreen: React.FC = () => {
                         {task.status === 'running' && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/75 backdrop-blur-sm text-[11px] font-medium text-[#FF8A65]">
                             <Loader2 className="w-3 h-3 animate-spin" />
-                            {task.progress > 0 ? `${task.progress}%` : '分析中'}
+                            分析中
                           </span>
                         )}
                         {task.status === 'completed' && (
@@ -365,22 +365,19 @@ export const ProjectScreen: React.FC = () => {
                         <MoreHorizontal className="w-4 h-4" />
                       </button>
 
-                      {/* Running progress bar */}
+                      {/* Indeterminate active indicator strip (no inaccurate percentage) */}
                       {(task.status === 'running' || task.status === 'queued') && (
-                        <div className="absolute bottom-0 left-0 right-0 h-1 bg-black/50">
-                          <div
-                            className="h-full bg-[#FF8A65] transition-all duration-300"
-                            style={{ width: `${Math.max(8, task.progress || 8)}%` }}
-                          />
+                        <div className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#FF8A65]/25 overflow-hidden">
+                          <div className="h-full w-full bg-gradient-to-r from-transparent via-[#FF8A65] to-transparent animate-pulse" />
                         </div>
                       )}
                     </div>
 
                     <div className="px-0.5">
                       <p className="text-[13px] text-[#E4E7EE] font-medium truncate">{task.name}</p>
-                      <p className="text-[11px] text-[#7E8594] truncate tabular-nums">
+                      <p className="text-[11px] text-[#7E8594] truncate">
                         {task.status === 'running'
-                          ? task.stageLabel || '正在分析…'
+                          ? task.stageLabel || '正在处理…'
                           : task.status === 'failed'
                             ? task.errorMessage || '分析失败，可点击重试'
                             : `${task.width}×${task.height} · ${formatShortTime(task.updatedAt)}`}

@@ -563,7 +563,7 @@ def create_task(
     clean_name = (name or "photo.jpg").strip()[:160] or "photo.jpg"
     now = utc_now()
     stage = "queued" if initial_status == "queued" else "idle"
-    stage_label = "排队等待 AI 分析…" if initial_status == "queued" else "待分析"
+    stage_label = "正在排队处理…" if initial_status == "queued" else "待分析"
     with db.transaction() as cur:
         cur.execute(
             """
@@ -702,7 +702,7 @@ def requeue_task_analysis(
         cur.execute(
             """
             UPDATE tasks
-            SET status = 'queued', stage = 'queued', stage_label = '排队等待 AI 分析…',
+            SET status = 'queued', stage = 'queued', stage_label = '正在排队处理…',
                 progress = 0, error_message = NULL,
                 deep_retouch_requested = %s, deep_retouch_strength = %s,
                 updated_at = %s
@@ -743,7 +743,7 @@ def reset_stale_running_tasks() -> int:
         cur.execute(
             """
             UPDATE tasks
-            SET status = 'queued', stage = 'queued', stage_label = '服务重启，重新排队分析…',
+            SET status = 'queued', stage = 'queued', stage_label = '正在重新排队处理…',
                 progress = 0, updated_at = %s
             WHERE status = 'running'
             """,

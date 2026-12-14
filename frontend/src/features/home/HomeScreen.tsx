@@ -157,7 +157,7 @@ const AccountProjectsHome: React.FC = () => {
               让每张人像更好看
             </h1>
             <p className="text-[13px] text-[#8E94A3] mb-5">
-              按项目归档与批量处理人像，导入后自动排队完成 GPU 人像分析
+              按项目归档与批量处理人像，导入后自动排队完成人像精修分析
             </p>
 
             <button

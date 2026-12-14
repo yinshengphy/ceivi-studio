@@ -248,7 +248,7 @@ export const FreeTrialScreen: React.FC = () => {
               </div>
               <h3 className="text-[14px] font-medium text-white mb-1">AI 一键精修</h3>
               <p className="text-[12px] leading-relaxed text-[#7E8594]">
-                首屏一键联动智能调色与自然美颜，自动识别人脸五官肤质，支持 3D LUT 与预设微调。
+                首屏一键联动智能调色与自然美颜，自动识别人脸五官肤质，支持风格预设与参数微调。
               </p>
             </div>
 

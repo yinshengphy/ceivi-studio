@@ -97,11 +97,11 @@ export function diffRecipes(a: EditRecipe, b: EditRecipe): RecipeDiffItem[] {
     diffs.push({ category: '精修', label: '风格预设', from: fromP, to: toP });
   }
 
-  // 2. AI 3D LUT
+  // 2. AI color look
   if ((a.color.aiLutDataUrl ?? null) !== (b.color.aiLutDataUrl ?? null)) {
     diffs.push({
       category: '调色',
-      label: 'AI 3D LUT',
+      label: 'AI 智能调色',
       from: a.color.aiLutDataUrl ? '已启用' : '未启用',
       to: b.color.aiLutDataUrl ? '已启用' : '未启用',
     });

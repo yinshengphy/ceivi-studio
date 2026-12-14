@@ -110,7 +110,7 @@ export const BackgroundTab: React.FC<BackgroundTabProps> = ({ onTriggerInpaint, 
             className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#1C1E24] border border-white/10 text-[12px] text-[#ECEEF2]"
           >
             <Loader2 className="w-3.5 h-3.5 text-[#FF8A65] animate-spin" />
-            <span>正在精细抠图（保留发丝边缘）…</span>
+            <span>正在分离人像与背景…</span>
           </div>
         </div>
       )}

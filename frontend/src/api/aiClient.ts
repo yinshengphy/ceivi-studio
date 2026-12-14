@@ -80,12 +80,25 @@ async function fetchWithTimeout(
   }
 }
 
+const INTERNAL_MODEL_LEAK_RE =
+  /onnx|cuda|bfc|real-esrgan|gpen|parse-pro|retouchnet|sculptflow|facesculpt|bodysculpt|clutterseg|erasediff|objectclear|yolo|sam\s*2|colornet|modnet|bisenet|mediapipe|ceivi-|strict_model|model_unavailable|模型权重|神经视觉/i;
+
+function sanitizeUserError(raw: string, fallback = '当前 AI 处理暂不可用，请稍后重试'): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (INTERNAL_MODEL_LEAK_RE.test(trimmed)) return fallback;
+  return trimmed;
+}
+
 async function readErrorDetail(response: Response): Promise<string> {
   let detail = response.statusText || '请求失败';
   try {
     const text = await response.text();
     try {
-      const json = JSON.parse(text) as { detail?: unknown; error?: unknown };
+      const json = JSON.parse(text) as { detail?: unknown; error?: unknown; code?: unknown };
+      if (json.code === 'model_unavailable') {
+        return '当前 AI 服务暂不可用，请稍后重试';
+      }
       if (typeof json.detail === 'string') detail = json.detail;
       else if (typeof json.error === 'string') detail = json.error;
     } catch {
@@ -94,7 +107,7 @@ async function readErrorDetail(response: Response): Promise<string> {
   } catch {
     /* ignore */
   }
-  return detail;
+  return sanitizeUserError(detail, '当前 AI 服务暂不可用，请稍后重试');
 }
 
 async function postForm<T>(path: string, fd: FormData, timeoutMs: number, signal?: AbortSignal): Promise<T> {
@@ -134,7 +147,7 @@ export const aiClient = {
       fd.append('image', image, 'portrait.jpg');
       return fd;
     };
-    opts.onProgress?.({ stage: 'uploading', stageLabel: '上传中', progress: 5, elapsedMs: 0 });
+    opts.onProgress?.({ stage: 'uploading', stageLabel: '正在上传照片…', progress: 0, elapsedMs: 0 });
 
     const submit = await fetchWithTimeout(
       API_ENDPOINTS.ANALYZE_PORTRAIT_JOBS,
@@ -151,7 +164,7 @@ export const aiClient = {
     }
     let job = (await submit.json()) as PortraitJobResponse;
     const started = Date.now();
-    const poll = opts.pollIntervalMs ?? 700;
+    const poll = opts.pollIntervalMs ?? 350;
     const maxWait = opts.maxWaitMs ?? 240_000;
     let errors = 0;
     while (job.status === 'queued' || job.status === 'running') {
@@ -188,7 +201,11 @@ export const aiClient = {
       }
     }
     if (job.status === 'failed' || !job.result) {
-      throw new AiClientError(API_ENDPOINTS.JOBS, 500, job.error || '人像分析失败，请重试');
+      throw new AiClientError(
+        API_ENDPOINTS.JOBS,
+        500,
+        sanitizeUserError(job.error || '', '人像分析失败，请重试')
+      );
     }
     return job.result as AnalyzeResult;
   },

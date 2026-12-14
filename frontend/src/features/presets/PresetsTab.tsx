@@ -140,7 +140,7 @@ export const PresetsTab: React.FC = () => {
 
   const statusLine = useMemo(() => {
     if (clarityLoading) {
-      return '正在进行 AI 超清画质增强…';
+      return '正在提升画质清晰度…';
     }
     if (initialAutoRetouchRunning) {
       return '正在自动分析画面与人像，即将完成一键精修…';

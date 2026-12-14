@@ -47,7 +47,7 @@ export const EraseTab: React.FC<EraseTabProps> = ({ onTriggerInpaint }) => {
           {eraseDetecting ? (
             <span className="inline-flex items-center gap-1.5 text-[11px] text-[#9CA2B0] px-2.5 py-1 rounded-full bg-white/[0.06]">
               <Loader2 className="w-3 h-3 animate-spin text-[#FF8A65]" />
-              <span>AI 识别路人与杂物中…</span>
+              <span>正在识别路人与杂物…</span>
             </span>
           ) : (
             <>

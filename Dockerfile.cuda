@@ -195,12 +195,13 @@ RUN set -eu; \
     rm -rf /tmp/v33_parts && mkdir -p /tmp/v33_parts; \
     fetch_v33() { \
       part="$1"; sha="$2"; out="$3"; ok=0; \
-      for base in \
-        "https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
-        "https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
-        "https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}" \
-        "https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_V33_WEIGHTS_REF}"; do \
-        if curl -fsSL --retry 2 --connect-timeout 10 --speed-limit 8192 --speed-time 30 --max-time 600 \
+      if [ -n "${https_proxy:-}${HTTPS_PROXY:-}" ]; then \
+        bases="https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF} https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_V33_WEIGHTS_REF} https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF} https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF}"; \
+      else \
+        bases="https://ghfast.top/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF} https://gh-proxy.com/https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF} https://raw.githubusercontent.com/yinshengphy/ceivi-studio/${CEIVI_V33_WEIGHTS_REF} https://github.com/yinshengphy/ceivi-studio/raw/${CEIVI_V33_WEIGHTS_REF}"; \
+      fi; \
+      for base in ${bases}; do \
+        if curl -fsSL --retry 2 --connect-timeout 10 --speed-limit 65536 --speed-time 25 --max-time 300 \
              -o "${out}.tmp" "${base}/${part}" \
            && echo "${sha}  ${out}.tmp" | sha256sum -c - >/dev/null; then \
           mv "${out}.tmp" "${out}"; ok=1; break; \
@@ -217,7 +218,7 @@ RUN set -eu; \
       [ -n "${sha}" ] || continue; \
       fetch_v33 "${fname}" "${sha}" "/tmp/v33_parts/${fname}" & \
       pids="${pids} $!"; count=$((count + 1)); \
-      if [ "${count}" -ge 5 ]; then \
+      if [ "${count}" -ge 6 ]; then \
         for p in ${pids}; do wait "${p}"; done; \
         pids=""; count=0; \
       fi; \

@@ -8,5 +8,5 @@ ExecStart=/usr/bin/python3 /usr/local/libexec/ceivi-local-release.py
 StateDirectory=ceivi-local-release
 StateDirectoryMode=0700
 CPUQuota=400%
-MemoryMax=4200M
-TimeoutStartSec=40min
+MemoryMax=5500M
+TimeoutStartSec=90min

@@ -275,13 +275,13 @@ def build_backend(revision, device):
           "--pull=never", "-f", dockerfile, "--target", "backend-runtime", *proxy_args,
           "--build-arg", f"{base_arg}={base}",
           "--build-arg", f"CEIVI_SOURCE_REVISION={revision}",
-          "--tag", image, ".", timeout=1500, capture=False, extra_env=proxy_env)
+          "--tag", image, ".", timeout=3600, capture_output=False, extra_env=proxy_env)
     build("buildah", "push", "--format", "oci", "--tls-verify=false", image, f"docker://{image}",
-          timeout=300, capture=False)
+          timeout=900, capture=False)
     manifest = run("/usr/bin/curl", "-fsS", "-H", "Accept: application/vnd.oci.image.manifest.v1+json",
                    f"http://{REGISTRY}/v2/ceivi-backend/manifests/sha-{revision}")
     immutable = f"{REGISTRY}/ceivi-backend@sha256:{hashlib.sha256(manifest.encode()).hexdigest()}"
-    run(K3S, "ctr", "images", "pull", "--plain-http", immutable, timeout=180, capture=False)
+    run(K3S, "ctr", "images", "pull", "--plain-http", immutable, timeout=600, capture=False)
     return immutable
 
 

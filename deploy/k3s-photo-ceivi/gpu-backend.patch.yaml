@@ -16,7 +16,7 @@ spec:
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: compute,utility
             - name: CEIVI_VRAM_LIMIT_MB
-              value: "3000"
+              value: "4200"
             - name: CEIVI_RESIDENT_ALL
               value: "0"
             - name: CEIVI_MAX_CONCURRENT_HEAVY

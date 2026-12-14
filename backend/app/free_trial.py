@@ -45,6 +45,7 @@ _ALLOWED_GUEST_POST_PATHS = frozenset(
         "/api/analyze/portrait",
         "/api/analyze/portrait/jobs",
         "/api/matting",
+        "/api/erase/detect",
         "/api/inpaint",
         "/api/auto-color",
         "/api/recommend-presets",

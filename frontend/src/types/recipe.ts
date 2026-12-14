@@ -428,6 +428,7 @@ export type PresetBeautyKey =
   | 'blemish.nasolabial'
   | 'eyesTeeth.eyeBright'
   | 'eyesTeeth.teethWhiten'
+  | 'liquify.autoSlim'
   | 'liquify.slimFace'
   | 'liquify.bigEyes';
 

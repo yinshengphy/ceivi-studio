@@ -226,6 +226,7 @@ def run_clutterseg_detect(
     inp, r, pad_x, pad_y = _letterbox_640(rgb, 640)
     x = np.ascontiguousarray((inp.astype(np.float32) / 255.0).transpose(2, 0, 1)[None])
 
+    resident_all = pro_model_manager.is_resident_all_cuda()
     try:
         in_name = sess.get_inputs()[0].name
         with pro_model_manager.lock_for("clutterseg_pro"):
@@ -234,6 +235,9 @@ def run_clutterseg_detect(
         raise
     except Exception as exc:
         raise StrictModelUnavailableError("clutterseg_pro", f"ONNX inference failed: {exc}") from exc
+    finally:
+        if not resident_all:
+            pro_model_manager.unload_session("clutterseg_pro")
 
     preds = out0[0].T  # [8400, 116]
     boxes_xywh = preds[:, :4]

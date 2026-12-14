@@ -1268,8 +1268,11 @@ function compileNeuralSculpt(
     const autoCheekW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.cheekbone ?? 0);
     const autoEyesW = sf.isChild ? 0 : autoAmt * (sf.autoWeights?.bigEyes ?? 0);
 
-    const wSlim = Math.max(-1, Math.min(1, (lq.slimFace || 0) / 100 + autoSlimW));
-    const wCheek = Math.max(-1, Math.min(1, (lq.cheekbone || 0) / 100 + autoCheekW));
+    const manualSlim = (lq.slimFace || 0) / 100;
+    const coupledCheek =
+      Math.abs(lq.cheekbone || 0) < 1e-4 && manualSlim > 0 ? manualSlim * 0.3 : 0;
+    const wSlim = Math.max(-1, Math.min(1, manualSlim + autoSlimW));
+    const wCheek = Math.max(-1, Math.min(1, (lq.cheekbone || 0) / 100 + coupledCheek + autoCheekW));
     const wEyes = Math.max(-1, Math.min(1, (lq.bigEyes || 0) / 100 + autoEyesW));
     if (Math.abs(wSlim) < 1e-4 && Math.abs(wCheek) < 1e-4 && Math.abs(wEyes) < 1e-4) {
       continue;

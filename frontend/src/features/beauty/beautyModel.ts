@@ -1,11 +1,12 @@
-import type { EditRecipe, PortraitSettings } from '../../types/recipe';
+import type { BodySettings, EditRecipe, PortraitSettings } from '../../types/recipe';
 
 /**
- * 美颜 tools and the 一键美颜 bundle.
+ * 美颜 (面部 + 美体) tools and the 自然美颜 / 智能美体 bundles.
  *
- * One-tap beauty is a single slider (0..100) that drives a curated bundle of portrait
- * fields. As soon as the user moves an individual tool, the fields it writes are added
- * to `recipe.beautyAuto.touched` and the bundle no longer overrides them.
+ * One-tap 自然美颜 drives `liquify.autoSlim` (powered by Ceivi-FaceSculpt-Pro's per-face
+ * age/gender/shape autoWeights, strictly 0 for children & restrained for men) instead of
+ * hardcoding fixed slimFace/bigEyes values. As soon as the user moves an individual tool,
+ * its fields are added to `recipe.beautyAuto.touched` and the bundle no longer overrides them.
  */
 
 export type BeautyField =
@@ -17,7 +18,9 @@ export type BeautyField =
   | 'blemish.nasolabial'
   | 'eyesTeeth.eyeBright'
   | 'eyesTeeth.teethWhiten'
+  | 'liquify.autoSlim'
   | 'liquify.slimFace'
+  | 'liquify.cheekbone'
   | 'liquify.bigEyes';
 
 export type BeautyToolId =
@@ -58,8 +61,24 @@ export const BEAUTY_TOOLS: BeautyTool[] = [
   { id: 'teeth', label: '白牙', field: 'eyesTeeth.teethWhiten' },
 ];
 
-/** Field values at one-tap amount = 100. */
-export const BEAUTY_BUNDLE: Record<BeautyField, number> = {
+export type AutoBeautyField =
+  | 'skin.neutralGray'
+  | 'skin.smooth'
+  | 'skin.whiten'
+  | 'blemish.acne'
+  | 'blemish.darkCircles'
+  | 'blemish.nasolabial'
+  | 'eyesTeeth.eyeBright'
+  | 'eyesTeeth.teethWhiten'
+  | 'liquify.autoSlim';
+
+/**
+ * Field values at one-tap 自然美颜 amount = 100.
+ * Uses `liquify.autoSlim` (FaceSculpt-Pro personalized per-face autoWeights) so children
+ * (`isChild === true`), elders, and slim/male faces are protected automatically instead of
+ * receiving hardcoded uniform slimming.
+ */
+export const BEAUTY_BUNDLE: Record<AutoBeautyField, number> = {
   'skin.neutralGray': 70,
   'skin.smooth': 45,
   'skin.whiten': 35,
@@ -68,11 +87,52 @@ export const BEAUTY_BUNDLE: Record<BeautyField, number> = {
   'blemish.nasolabial': 40,
   'eyesTeeth.eyeBright': 35,
   'eyesTeeth.teethWhiten': 30,
-  'liquify.slimFace': 25,
-  'liquify.bigEyes': 15,
+  'liquify.autoSlim': 100,
 };
 
+const ALL_FACE_BEAUTY_FIELDS: BeautyField[] = [
+  'skin.neutralGray',
+  'skin.smooth',
+  'skin.whiten',
+  'blemish.acne',
+  'blemish.darkCircles',
+  'blemish.nasolabial',
+  'eyesTeeth.eyeBright',
+  'eyesTeeth.teethWhiten',
+  'liquify.autoSlim',
+  'liquify.slimFace',
+  'liquify.cheekbone',
+  'liquify.bigEyes',
+];
+
 export const DEFAULT_AUTO_AMOUNT = 60;
+
+// ---------------------------------------------------------------------------
+// 美体 (Ceivi-BodySculpt-Pro) tools
+// ---------------------------------------------------------------------------
+
+export type BodyField = 'autoShape' | 'slimArms' | 'slimWaist' | 'swanNeck' | 'longLegs';
+
+export type BodyToolId = 'bodyNone' | BodyField;
+
+export interface BodyTool {
+  id: BodyToolId;
+  label: string;
+  field?: BodyField;
+}
+
+export const BODY_TOOLS: BodyTool[] = [
+  { id: 'bodyNone', label: '无美体' },
+  { id: 'autoShape', label: '智能美体', field: 'autoShape' },
+  { id: 'slimArms', label: '瘦臂', field: 'slimArms' },
+  { id: 'slimWaist', label: '瘦腰', field: 'slimWaist' },
+  { id: 'swanNeck', label: '天鹅颈', field: 'swanNeck' },
+  { id: 'longLegs', label: '长腿', field: 'longLegs' },
+];
+
+const ALL_BODY_FIELDS: BodyField[] = ['autoShape', 'slimArms', 'slimWaist', 'swanNeck', 'longLegs'];
+
+export const DEFAULT_BODY_AUTO_AMOUNT = 60;
 
 export function getPortraitField(p: PortraitSettings, field: BeautyField): number {
   const [group, key] = field.split('.') as [keyof PortraitSettings, string];
@@ -84,17 +144,25 @@ export function setPortraitField(p: PortraitSettings, field: BeautyField, value:
   (p[group] as unknown as Record<string, number>)[key] = Math.round(value);
 }
 
+export function getBodyField(b: BodySettings, field: BodyField): number {
+  return Number(b[field] ?? 0);
+}
+
+export function setBodyField(b: BodySettings, field: BodyField, value: number): void {
+  b[field] = Math.max(0, Math.min(100, Math.round(value)));
+}
+
 function ensureAuto(recipe: EditRecipe): NonNullable<EditRecipe['beautyAuto']> {
   if (!recipe.beautyAuto) recipe.beautyAuto = { amount: 0, touched: [] };
   return recipe.beautyAuto;
 }
 
 /**
- * Mutating (immer draft friendly): zero all beauty fields & one-tap state while
- * preserving preset color/LUT, background, and geometry settings.
+ * Mutating (immer draft friendly): zero all facial beauty fields & one-tap state while
+ * preserving preset color/LUT, body sculpt, background, and geometry settings.
  */
 export function clearAllBeauty(recipe: EditRecipe): void {
-  for (const field of Object.keys(BEAUTY_BUNDLE) as BeautyField[]) {
+  for (const field of ALL_FACE_BEAUTY_FIELDS) {
     setPortraitField(recipe.portrait.global, field, 0);
   }
   recipe.beautyAuto = { amount: 0, touched: [] };
@@ -104,18 +172,25 @@ export function clearAllBeauty(recipe: EditRecipe): void {
   }
 }
 
+/** Mutating (immer draft friendly): zero all body sculpt fields while keeping face beauty & color intact. */
+export function clearAllBodySculpt(recipe: EditRecipe): void {
+  for (const field of ALL_BODY_FIELDS) {
+    setBodyField(recipe.bodyBg.body, field, 0);
+  }
+}
+
 /** Mutating (immer draft friendly): set one-tap amount and re-drive untouched fields. */
 export function applyBeautyAuto(recipe: EditRecipe, amount: number): void {
   const auto = ensureAuto(recipe);
   auto.amount = Math.max(0, Math.min(100, Math.round(amount)));
   const touched = new Set(auto.touched);
-  for (const field of Object.keys(BEAUTY_BUNDLE) as BeautyField[]) {
+  for (const field of Object.keys(BEAUTY_BUNDLE) as AutoBeautyField[]) {
     if (touched.has(field)) continue;
     setPortraitField(recipe.portrait.global, field, (BEAUTY_BUNDLE[field] * auto.amount) / 100);
   }
 }
 
-/** Mutating: set an individual tool value; marks its fields as user-touched. */
+/** Mutating: set an individual facial beauty tool value; marks its fields as user-touched. */
 export function applyBeautyTool(recipe: EditRecipe, tool: BeautyTool, value: number): void {
   if (tool.id === 'none') {
     clearAllBeauty(recipe);
@@ -135,14 +210,34 @@ export function applyBeautyTool(recipe: EditRecipe, tool: BeautyTool, value: num
   }
 }
 
+/** Mutating: set an individual body sculpt tool value (or clear all body sculpting). */
+export function applyBodyTool(recipe: EditRecipe, tool: BodyTool, value: number): void {
+  if (tool.id === 'bodyNone' || !tool.field) {
+    clearAllBodySculpt(recipe);
+    return;
+  }
+  setBodyField(recipe.bodyBg.body, tool.field, value);
+}
+
 export function getBeautyToolValue(recipe: EditRecipe, tool: BeautyTool): number {
   if (tool.id === 'none') return 0;
   if (!tool.field) return recipe.beautyAuto?.amount ?? 0;
   return getPortraitField(recipe.portrait.global, tool.field);
 }
 
+export function getBodyToolValue(recipe: EditRecipe, tool: BodyTool): number {
+  if (tool.id === 'bodyNone' || !tool.field) return 0;
+  return getBodyField(recipe.bodyBg.body, tool.field);
+}
+
+export function isFaceBeautyActive(recipe: EditRecipe): boolean {
+  return ALL_FACE_BEAUTY_FIELDS.some((f) => getPortraitField(recipe.portrait.global, f) !== 0);
+}
+
+export function isBodySculptActive(recipe: EditRecipe): boolean {
+  return ALL_BODY_FIELDS.some((f) => getBodyField(recipe.bodyBg.body, f) !== 0);
+}
+
 export function isBeautyActive(recipe: EditRecipe): boolean {
-  return (Object.keys(BEAUTY_BUNDLE) as BeautyField[]).some(
-    (f) => getPortraitField(recipe.portrait.global, f) !== 0
-  );
+  return isFaceBeautyActive(recipe) || isBodySculptActive(recipe);
 }

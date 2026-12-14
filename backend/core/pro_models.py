@@ -27,6 +27,7 @@ from core.device import (
     DEVICE_INFO,
     DeviceInfo,
     create_ort_session_options,
+    cuda_free_memory_mib,
     get_ort_providers_and_options,
 )
 from core.env import ceivi_env_int, ceivi_env_str
@@ -127,7 +128,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "engine": "onnxruntime",
         "engine_name": "ceivi_clutterseg_m",
         "fixed_shape": True,
-        "preload": True,
+        "preload": False,
         "estimated_vram_mb": 140,
         "filename": "ceivi_clutterseg_m.fp16.onnx",
         "default_filename": "ceivi_clutterseg_m.fp16.onnx",
@@ -141,7 +142,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "engine": "onnxruntime",
         "engine_name": "ceivi_erasediff_int8",
         "fixed_shape": True,
-        "preload": True,
+        "preload": False,
         "disabled_optimizers": ("ConstantFolding",),
         "estimated_vram_mb": 950,
         "filename": "ceivi_erasediff_unet.int8.onnx",
@@ -156,7 +157,7 @@ OPTIONAL_PRO_MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "engine": "onnxruntime",
         "engine_name": "ceivi_erasediff_vae_fp16",
         "fixed_shape": True,
-        "preload": True,
+        "preload": False,
         "estimated_vram_mb": 230,
         "filename": "ceivi_erasediff_vae.fp16.onnx",
         "default_filename": "ceivi_erasediff_vae.fp16.onnx",
@@ -466,7 +467,7 @@ class ProModelManager:
         except Exception as exc:
             logger.debug("Pro ONNX warmup skipped for %s: %s", key, exc)
 
-    def _resident_all_cuda(self) -> bool:
+    def is_resident_all_cuda(self) -> bool:
         if self.device_info.device != "cuda":
             return False
         raw = ceivi_env_str("RESIDENT_ALL", "auto").strip().lower()
@@ -474,12 +475,62 @@ class ProModelManager:
             return False
         if raw in ("1", "true", "yes", "on"):
             return True
+        if self.device_info.vram_limit_mb < 4200:
+            return False
         return self.device_info.vram_total_mb == 0 or self.device_info.vram_total_mb >= 5500
 
+    def _resident_all_cuda(self) -> bool:
+        return self.is_resident_all_cuda()
+
+    def prepare_cuda_headroom(
+        self,
+        *,
+        keep: Sequence[str] = (),
+        min_free_vram_mb: int = 1600,
+    ) -> List[str]:
+        """Evict heavy non-essential CUDA sessions when free VRAM is tight on shared-GPU pods."""
+        if self.device_info.device != "cuda" or self.is_resident_all_cuda():
+            return []
+        excluded = set(keep)
+        evicted: List[str] = []
+        gc.collect()
+        free_mb = cuda_free_memory_mib()
+        if free_mb is not None and free_mb >= min_free_vram_mb:
+            return []
+        # Evict heaviest optional/retouch models first until free VRAM reaches target headroom
+        priority = (
+            "clarity_face_pro",
+            "clarity_sr_pro",
+            "clutterseg_pro",
+            "retouchnet_pro",
+            "erasediff_unet",
+            "erasediff_vae",
+            "bodysculpt_pro",
+            "facesculpt_pro",
+        )
+        for name in priority:
+            key = self._session_key(name)
+            if name in excluded or key in excluded:
+                continue
+            if self._providers.get(key) != "CUDAExecutionProvider":
+                continue
+            if self.unload_session(key):
+                evicted.append(key)
+                free_mb = cuda_free_memory_mib()
+                if free_mb is not None and free_mb >= min_free_vram_mb:
+                    break
+        if evicted:
+            logger.info(
+                "Freed CUDA headroom (evicted=%s, free_vram=%s MiB)",
+                ",".join(evicted),
+                cuda_free_memory_mib(),
+            )
+        return evicted
+
     def warmup_active_models(self) -> List[str]:
-        """Preload & warm up core Pro-Max + active extended ONNX models for RTX 2060 6GB all-resident mode."""
+        """Preload & warm up core Pro-Max + active extended ONNX models safely within VRAM/RAM budgets."""
         warmed: List[str] = []
-        resident_all = self._resident_all_cuda()
+        resident_all = self.is_resident_all_cuda()
 
         candidate_names: List[str] = list(REQUIRED_PRO_MODELS)
         for name, spec in OPTIONAL_PRO_MODEL_SPECS.items():
@@ -500,6 +551,7 @@ class ProModelManager:
                 if self._providers.get(key) == "CUDAExecutionProvider":
                     self._warmup_session(key, sess)
                 warmed.append(key)
+                gc.collect()
         return warmed
 
     def is_active(self, name: str) -> bool:

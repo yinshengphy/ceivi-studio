@@ -15,6 +15,7 @@ export const EraseTab: React.FC<EraseTabProps> = ({ onTriggerInpaint }) => {
   const eraseCandidates = useEditorStore((s) => s.eraseCandidates);
   const eraseSelectedIds = useEditorStore((s) => s.eraseSelectedIds);
   const eraseDetecting = useEditorStore((s) => s.eraseDetecting);
+  const proClutterSeg = useEditorStore((s) => Boolean(s.serverFeatures.proClutterSeg));
   const aiTaskLoading = useEditorStore((s) => s.aiTaskLoading);
   const hasInpaintResult = useEditorStore((s) => Boolean(s.history.present.manual.inpaintResultUrl));
   const setEraseMode = useEditorStore((s) => s.setEraseMode);
@@ -26,9 +27,9 @@ export const EraseTab: React.FC<EraseTabProps> = ({ onTriggerInpaint }) => {
 
   // Automatically identify passersby & clutter via Ceivi-ClutterSeg M upon entering Erase tab
   useEffect(() => {
-    if (!activePhotoId) return;
+    if (!activePhotoId || !proClutterSeg) return;
     void detectEraseClutter(false);
-  }, [activePhotoId, detectEraseClutter]);
+  }, [activePhotoId, proClutterSeg, detectEraseClutter]);
 
   const busy = aiTaskLoading === 'inpaint';
   const hasAnySelection = eraseHasStrokes || eraseSelectedIds.length > 0;

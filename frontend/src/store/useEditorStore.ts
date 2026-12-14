@@ -21,11 +21,16 @@ import { registerAccountResetHook, useAuthStore } from './useAuthStore';
 import {
   applyBeautyAuto,
   applyBeautyTool,
+  applyBodyTool,
   BEAUTY_BUNDLE,
   clearAllBeauty,
+  clearAllBodySculpt,
   DEFAULT_AUTO_AMOUNT,
   isBeautyActive,
+  isBodySculptActive,
+  isFaceBeautyActive,
   type BeautyTool,
+  type BodyTool,
 } from '../features/beauty/beautyModel';
 import {
   stripPresetBeautyFromRecipe,
@@ -271,9 +276,11 @@ interface EditorStoreState {
   setPresetIntensity: (intensity: number) => void;
   fetchPresetRecommendations: (force?: boolean) => Promise<void>;
 
-  // Actions: Beauty
+  // Actions: Beauty & Body
   setBeautyToolValue: (tool: BeautyTool, value: number) => void;
   clearBeauty: () => void;
+  setBodyToolValue: (tool: BodyTool, value: number) => void;
+  clearBodySculpt: () => void;
 
   // Actions: Adjust & Pro (Curve / HSL)
   setColorField: <K extends keyof ColorSettings>(key: K, value: ColorSettings[K], record?: boolean) => void;
@@ -2173,7 +2180,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         present.preset.appliedBeauty &&
           Object.values(present.preset.appliedBeauty).some((v) => v && v !== 0)
       );
-      if (!isBeautyActive(present) && (present.beautyAuto?.amount ?? 0) === 0 && !hasAppliedBeauty) {
+      if (!isFaceBeautyActive(present) && (present.beautyAuto?.amount ?? 0) === 0 && !hasAppliedBeauty) {
         return;
       }
       platform.haptic('light');
@@ -2186,6 +2193,32 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
         'beauty:clear'
       );
       get().triggerEffectFeedback('已关闭美颜');
+    },
+
+    setBodyToolValue(tool, value) {
+      get().mutateRecipe(
+        (draft) => {
+          applyBodyTool(draft, tool, value);
+        },
+        false,
+        undefined,
+        `body:${tool.id}`
+      );
+    },
+
+    clearBodySculpt() {
+      const present = get().history.present;
+      if (!isBodySculptActive(present)) return;
+      platform.haptic('light');
+      get().mutateRecipe(
+        (draft) => {
+          clearAllBodySculpt(draft);
+        },
+        true,
+        '无美体',
+        'body:clear'
+      );
+      get().triggerEffectFeedback('已重置美体');
     },
 
     // -----------------------------------------------------------------------
@@ -3130,6 +3163,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
             backendInfo: res,
             serverFeatures: {
               clarityEnhance: Boolean(res.features?.clarityEnhance),
+              proSculptFlow: Boolean(res.features?.proSculptFlow),
+              proClutterSeg: Boolean(res.features?.proClutterSeg),
+              proEraseDiff: Boolean(res.features?.proEraseDiff),
             },
           });
           return true;
@@ -3137,7 +3173,12 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
           set({
             backendStatus: 'offline',
             backendInfo: null,
-            serverFeatures: { clarityEnhance: false },
+            serverFeatures: {
+              clarityEnhance: false,
+              proSculptFlow: false,
+              proClutterSeg: false,
+              proEraseDiff: false,
+            },
           });
           return false;
         }

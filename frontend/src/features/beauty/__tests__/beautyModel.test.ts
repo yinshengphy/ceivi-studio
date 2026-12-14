@@ -3,19 +3,26 @@ import { createDefaultRecipe } from '../../../types/recipe';
 import {
   applyBeautyAuto,
   applyBeautyTool,
+  applyBodyTool,
   BEAUTY_BUNDLE,
   BEAUTY_TOOLS,
+  BODY_TOOLS,
   clearAllBeauty,
+  clearAllBodySculpt,
   getBeautyToolValue,
+  getBodyToolValue,
   isBeautyActive,
+  isBodySculptActive,
+  isFaceBeautyActive,
 } from '../beautyModel';
 
-describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool touch preservation', () => {
-  it('places 无美颜 first, labels bundle control 自然美颜, and drives portrait fields proportionally', () => {
+describe('features/beauty/beautyModel — one-tap bundle, personalized autoSlim, 无美颜 & 美体 tools', () => {
+  it('places 无美颜 first, drives personalized liquify.autoSlim (zero forced slimFace/bigEyes), and keeps 颧骨 hidden', () => {
     expect(BEAUTY_TOOLS[0]?.id).toBe('none');
     expect(BEAUTY_TOOLS[0]?.label).toBe('无美颜');
     expect(BEAUTY_TOOLS[1]?.id).toBe('auto');
     expect(BEAUTY_TOOLS[1]?.label).toBe('自然美颜');
+    expect(BEAUTY_TOOLS.some((t) => t.label.includes('颧骨'))).toBe(false);
 
     const recipe = createDefaultRecipe();
     expect(isBeautyActive(recipe)).toBe(false);
@@ -24,8 +31,12 @@ describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool t
     expect(recipe.beautyAuto?.amount).toBe(50);
     expect(recipe.portrait.global.skin.neutralGray).toBe(Math.round(BEAUTY_BUNDLE['skin.neutralGray'] * 0.5));
     expect(recipe.portrait.global.blemish.acne).toBe(Math.round(BEAUTY_BUNDLE['blemish.acne'] * 0.5));
-    expect(recipe.portrait.global.liquify.slimFace).toBe(Math.round(BEAUTY_BUNDLE['liquify.slimFace'] * 0.5));
+    // Personalized FaceSculpt autoSlim is driven while manual slimFace/bigEyes stay 0 (protects children/men!)
+    expect(recipe.portrait.global.liquify.autoSlim).toBe(50);
+    expect(recipe.portrait.global.liquify.slimFace).toBe(0);
+    expect(recipe.portrait.global.liquify.bigEyes).toBe(0);
     expect(isBeautyActive(recipe)).toBe(true);
+    expect(isFaceBeautyActive(recipe)).toBe(true);
   });
 
   it('writes both neutralGray and 0.6x smooth for 磨皮 and preserves manually touched tools', () => {
@@ -46,7 +57,7 @@ describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool t
     expect(getBeautyToolValue(recipe, whitenTool)).toBe(BEAUTY_BUNDLE['skin.whiten']);
   });
 
-  it('clearAllBeauty (无美颜) zeros all beauty fields and beautyAuto while keeping preset color/LUT intact', () => {
+  it('clearAllBeauty (无美颜) zeros all facial beauty fields while keeping preset color/LUT and body sculpt intact', () => {
     const recipe = createDefaultRecipe();
     recipe.preset = {
       id: 'portrait-cream',
@@ -59,19 +70,47 @@ describe('features/beauty/beautyModel — one-tap bundle, 无美颜 & per-tool t
     recipe.color.exposure = 0.2;
     recipe.color.lutId = 'cream';
     applyBeautyAuto(recipe, 75);
-    expect(isBeautyActive(recipe)).toBe(true);
+    applyBeautyTool(recipe, BEAUTY_TOOLS.find((t) => t.id === 'slimFace')!, 40);
+    applyBodyTool(recipe, BODY_TOOLS.find((t) => t.id === 'slimArms')!, 55);
+    expect(isFaceBeautyActive(recipe)).toBe(true);
+    expect(isBodySculptActive(recipe)).toBe(true);
 
     clearAllBeauty(recipe);
 
-    expect(isBeautyActive(recipe)).toBe(false);
+    expect(isFaceBeautyActive(recipe)).toBe(false);
+    expect(recipe.portrait.global.liquify.autoSlim).toBe(0);
+    expect(recipe.portrait.global.liquify.slimFace).toBe(0);
     expect(recipe.beautyAuto).toEqual({ amount: 0, touched: [] });
     expect(recipe.preset.id).toBe('portrait-cream');
     expect(recipe.preset.appliedColor).toEqual({ exposure: 0.2 });
     expect(recipe.preset.appliedBeauty).toEqual({});
     expect(recipe.color.exposure).toBe(0.2);
     expect(recipe.color.lutId).toBe('cream');
+    // Body sculpt remains independent until 无美体 is tapped
+    expect(isBodySculptActive(recipe)).toBe(true);
+    expect(isBeautyActive(recipe)).toBe(true);
+
+    clearAllBodySculpt(recipe);
+    expect(isBodySculptActive(recipe)).toBe(false);
+    expect(isBeautyActive(recipe)).toBe(false);
 
     const noneTool = BEAUTY_TOOLS.find((t) => t.id === 'none')!;
     expect(getBeautyToolValue(recipe, noneTool)).toBe(0);
+  });
+
+  it('supports BodySculpt-Pro body tools (智能美体 / 瘦臂 / 瘦腰 / 天鹅颈 / 长腿) cleanly', () => {
+    expect(BODY_TOOLS.map((t) => t.label)).toEqual(['无美体', '智能美体', '瘦臂', '瘦腰', '天鹅颈', '长腿']);
+    const recipe = createDefaultRecipe();
+    const armsTool = BODY_TOOLS.find((t) => t.id === 'slimArms')!;
+    const legsTool = BODY_TOOLS.find((t) => t.id === 'longLegs')!;
+
+    applyBodyTool(recipe, armsTool, 65);
+    applyBodyTool(recipe, legsTool, 45);
+    expect(getBodyToolValue(recipe, armsTool)).toBe(65);
+    expect(getBodyToolValue(recipe, legsTool)).toBe(45);
+    expect(isBodySculptActive(recipe)).toBe(true);
+
+    applyBodyTool(recipe, BODY_TOOLS[0]!, 0);
+    expect(isBodySculptActive(recipe)).toBe(false);
   });
 });

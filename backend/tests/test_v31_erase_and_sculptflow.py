@@ -147,6 +147,17 @@ def test_erasediff_int8_spec_disables_constant_folding():
     assert spec["filename"] == "ceivi_erasediff_unet.int8.onnx"
     assert "ConstantFolding" in spec["disabled_optimizers"]
     assert len(spec["sha256"]) == 64
+    # Heavy erase models stay lazy unless CEIVI_RESIDENT_ALL=1 (safe for shared-GPU 3000MB pods)
+    assert spec["preload"] is False
+    assert OPTIONAL_PRO_MODEL_SPECS["erasediff_vae"]["preload"] is False
+    assert OPTIONAL_PRO_MODEL_SPECS["clutterseg_pro"]["preload"] is False
+
+
+def test_free_trial_allows_erase_detect():
+    from app.free_trial import _ALLOWED_GUEST_POST_PATHS
+
+    assert "/api/erase/detect" in _ALLOWED_GUEST_POST_PATHS
+    assert "/api/inpaint" in _ALLOWED_GUEST_POST_PATHS
 
 
 def test_live_clutterseg_and_sculptflow_onnx_if_staged(monkeypatch):

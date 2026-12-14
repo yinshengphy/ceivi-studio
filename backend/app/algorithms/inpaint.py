@@ -317,33 +317,44 @@ def run_seamless_inpaint(
         return rgb.copy()
 
     out = rgb.copy()
-    for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
-        span = max(x2 - x1, y2 - y1, 48)
-        dilate_r = max(5, min(17, int(round(span * 0.035))))
-        dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1))
-        hole_bin = cv2.dilate(comp_mask, dilate_k)
-
-        ys, xs = np.where(hole_bin > 127)
-        if ys.size == 0:
-            continue
-        rx1, ry1, rx2, ry2 = crop_roi_proportional(
-            h, w, int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+    resident_all = pro_model_manager.is_resident_all_cuda()
+    if not resident_all:
+        pro_model_manager.prepare_cuda_headroom(
+            keep=("erasediff_unet", "erasediff_vae"),
+            min_free_vram_mb=1600,
         )
-        roi_rgb = out[ry1:ry2, rx1:rx2]
-        roi_hole = hole_bin[ry1:ry2, rx1:rx2]
+    try:
+        for cluster_idx, (x1, y1, x2, y2, comp_mask) in enumerate(clusters):
+            span = max(x2 - x1, y2 - y1, 48)
+            dilate_r = max(5, min(17, int(round(span * 0.035))))
+            dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1))
+            hole_bin = cv2.dilate(comp_mask, dilate_k)
 
-        pred = _run_erasediff_roi(roi_rgb, roi_hole, steps=eff_steps, seed=seed + cluster_idx)
+            ys, xs = np.where(hole_bin > 127)
+            if ys.size == 0:
+                continue
+            rx1, ry1, rx2, ry2 = crop_roi_proportional(
+                h, w, int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+            )
+            roi_rgb = out[ry1:ry2, rx1:rx2]
+            roi_hole = hole_bin[ry1:ry2, rx1:rx2]
 
-        rh, rw = roi_rgb.shape[:2]
-        feather_r = max(4, min(14, int(round(max(rh, rw) * 0.02))))
-        alpha = build_effective_alpha(roi_hole, feather_r)[:, :, None]
-        # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
-        blended = np.clip(
-            np.round(roi_rgb.astype(np.float32) * (1.0 - alpha) + pred.astype(np.float32) * alpha),
-            0.0,
-            255.0,
-        ).astype(np.uint8)
-        roi_out = np.where(alpha > 0.0, blended, roi_rgb)
-        out[ry1:ry2, rx1:rx2] = roi_out
+            pred = _run_erasediff_roi(roi_rgb, roi_hole, steps=eff_steps, seed=seed + cluster_idx)
+
+            rh, rw = roi_rgb.shape[:2]
+            feather_r = max(4, min(14, int(round(max(rh, rw) * 0.02))))
+            alpha = build_effective_alpha(roi_hole, feather_r)[:, :, None]
+            # Exact zero-drift single-pass composite: where alpha == 0.0, keep roi_rgb uint8 verbatim!
+            blended = np.clip(
+                np.round(roi_rgb.astype(np.float32) * (1.0 - alpha) + pred.astype(np.float32) * alpha),
+                0.0,
+                255.0,
+            ).astype(np.uint8)
+            roi_out = np.where(alpha > 0.0, blended, roi_rgb)
+            out[ry1:ry2, rx1:rx2] = roi_out
+    finally:
+        if not resident_all:
+            pro_model_manager.unload_session("erasediff_unet")
+            pro_model_manager.unload_session("erasediff_vae")
 
     return out

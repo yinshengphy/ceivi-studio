@@ -38,8 +38,17 @@ const BEAUTY_LABELS: Array<{
   { group: 'blemish', key: 'nasolabial', label: '法令纹' },
   { group: 'eyesTeeth', key: 'eyeBright', label: '亮眼' },
   { group: 'eyesTeeth', key: 'teethWhiten', label: '白牙' },
+  { group: 'liquify', key: 'autoSlim', label: '智能脸型' },
   { group: 'liquify', key: 'slimFace', label: '瘦脸' },
   { group: 'liquify', key: 'bigEyes', label: '大眼' },
+];
+
+const BODY_LABELS: Array<{ key: keyof EditRecipe['bodyBg']['body']; label: string }> = [
+  { key: 'autoShape', label: '智能美体' },
+  { key: 'slimArms', label: '瘦臂' },
+  { key: 'slimWaist', label: '瘦腰' },
+  { key: 'swanNeck', label: '天鹅颈' },
+  { key: 'longLegs', label: '长腿' },
 ];
 
 export function describeBackgroundSource(bg: EditRecipe['bodyBg']['background']): string {
@@ -137,6 +146,20 @@ export function diffRecipes(a: EditRecipe, b: EditRecipe): RecipeDiffItem[] {
     if (Math.round(va) !== Math.round(vb)) {
       diffs.push({
         category: '美颜',
+        label: item.label,
+        from: String(Math.round(va)),
+        to: String(Math.round(vb)),
+      });
+    }
+  }
+
+  // 5b. Body sculpt (BodySculpt-Pro)
+  for (const item of BODY_LABELS) {
+    const va = Number(a.bodyBg.body[item.key] ?? 0);
+    const vb = Number(b.bodyBg.body[item.key] ?? 0);
+    if (Math.round(va) !== Math.round(vb)) {
+      diffs.push({
+        category: '美体',
         label: item.label,
         from: String(Math.round(va)),
         to: String(Math.round(vb)),

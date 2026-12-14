@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Accessibility,
+  ArrowUpDown,
   Ban,
   CircleDot,
   Droplet,
+  Dumbbell,
   Eye,
   Focus,
+  Hourglass,
   Smile,
   Sparkles,
   Sun,
+  User,
   UserRound,
   Wand2,
   Waves,
@@ -16,13 +21,20 @@ import { useEditorStore } from '../../store/useEditorStore';
 import { Slider, ToolChipRow, type ToolChipItem } from '../../ui';
 import {
   BEAUTY_TOOLS,
+  BODY_TOOLS,
   DEFAULT_AUTO_AMOUNT,
+  DEFAULT_BODY_AUTO_AMOUNT,
   getBeautyToolValue,
-  isBeautyActive,
+  getBodyToolValue,
+  isBodySculptActive,
+  isFaceBeautyActive,
   type BeautyToolId,
+  type BodyToolId,
 } from './beautyModel';
 
-const TOOL_ICONS: Record<BeautyToolId, React.ReactNode> = {
+type BeautySubMode = 'face' | 'body';
+
+const FACE_TOOL_ICONS: Record<BeautyToolId, React.ReactNode> = {
   none: <Ban className="w-[20px] h-[20px]" strokeWidth={1.75} />,
   auto: <Wand2 className="w-[20px] h-[20px]" strokeWidth={1.75} />,
   smooth: <Droplet className="w-[20px] h-[20px]" strokeWidth={1.75} />,
@@ -36,46 +48,80 @@ const TOOL_ICONS: Record<BeautyToolId, React.ReactNode> = {
   bigEyes: <Focus className="w-[20px] h-[20px]" strokeWidth={1.75} />,
 };
 
+const BODY_TOOL_ICONS: Record<BodyToolId, React.ReactNode> = {
+  bodyNone: <Ban className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+  autoShape: <Wand2 className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+  slimArms: <Dumbbell className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+  slimWaist: <Hourglass className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+  swanNeck: <User className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+  longLegs: <ArrowUpDown className="w-[20px] h-[20px]" strokeWidth={1.75} />,
+};
+
 export const BeautyTab: React.FC = () => {
   const activePhoto = useEditorStore((s) => s.activePhoto);
   const recipe = useEditorStore((s) => s.history.present);
   const setBeautyToolValue = useEditorStore((s) => s.setBeautyToolValue);
   const clearBeauty = useEditorStore((s) => s.clearBeauty);
+  const setBodyToolValue = useEditorStore((s) => s.setBodyToolValue);
+  const clearBodySculpt = useEditorStore((s) => s.clearBodySculpt);
   const triggerEffectFeedback = useEditorStore((s) => s.triggerEffectFeedback);
   const beginTransaction = useEditorStore((s) => s.beginTransaction);
   const commitTransaction = useEditorStore((s) => s.commitTransaction);
 
-  const beautyActive = isBeautyActive(recipe);
-  const [selectedId, setSelectedId] = useState<BeautyToolId>(() =>
-    beautyActive ? ((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth') : 'none'
+  const faceActive = isFaceBeautyActive(recipe);
+  const bodyActive = isBodySculptActive(recipe);
+
+  const [subMode, setSubMode] = useState<BeautySubMode>('face');
+  const [selectedFaceId, setSelectedFaceId] = useState<BeautyToolId>(() =>
+    faceActive ? ((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth') : 'none'
+  );
+  const [selectedBodyId, setSelectedBodyId] = useState<BodyToolId>(() =>
+    bodyActive ? (recipe.bodyBg.body.autoShape > 0 ? 'autoShape' : 'slimArms') : 'bodyNone'
   );
 
-  // If external actions (e.g. AI 一键精修, presets, redo) enable beauty while on 无美颜, focus the active control
+  // If external actions (e.g. AI 一键精修, presets, redo) enable face beauty while on 无美颜, focus active control
   useEffect(() => {
-    if (beautyActive && selectedId === 'none') {
-      setSelectedId((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth');
+    if (faceActive && selectedFaceId === 'none') {
+      setSelectedFaceId((recipe.beautyAuto?.amount ?? 0) > 0 ? 'auto' : 'smooth');
     }
-  }, [beautyActive, selectedId, recipe.beautyAuto?.amount]);
+  }, [faceActive, selectedFaceId, recipe.beautyAuto?.amount]);
 
-  const activeTool =
-    BEAUTY_TOOLS.find((t) => t.id === selectedId) ??
+  useEffect(() => {
+    if (bodyActive && selectedBodyId === 'bodyNone') {
+      setSelectedBodyId(recipe.bodyBg.body.autoShape > 0 ? 'autoShape' : 'slimArms');
+    }
+  }, [bodyActive, selectedBodyId, recipe.bodyBg.body.autoShape]);
+
+  const activeFaceTool =
+    BEAUTY_TOOLS.find((t) => t.id === selectedFaceId) ??
     BEAUTY_TOOLS.find((t) => t.id === 'smooth') ??
     BEAUTY_TOOLS[0];
-  const isNoneSelected = activeTool.id === 'none';
-  const currentValue = getBeautyToolValue(recipe, activeTool);
+  const activeBodyTool =
+    BODY_TOOLS.find((t) => t.id === selectedBodyId) ??
+    BODY_TOOLS.find((t) => t.id === 'slimArms') ??
+    BODY_TOOLS[0];
 
   const facesCount = activePhoto?.aiAssets.faces.length ?? 0;
   const analysisReady = activePhoto?.aiAssets.status === 'ready';
-  const missingFacesHint = Boolean(activeTool.needsFaces && analysisReady && facesCount === 0);
+  const hasNeuralBody = Boolean(activePhoto?.aiAssets.sculptFlow?.body);
+  const missingFacesHint = Boolean(
+    subMode === 'face' && activeFaceTool.needsFaces && analysisReady && facesCount === 0
+  );
+  const missingBodyHint = Boolean(
+    subMode === 'body' &&
+      activeBodyTool.id !== 'bodyNone' &&
+      analysisReady &&
+      !hasNeuralBody &&
+      facesCount === 0
+  );
 
-  const handleSelectChip = (id: string) => {
+  const handleSelectFaceChip = (id: string) => {
     const toolId = id as BeautyToolId;
-    setSelectedId(toolId);
+    setSelectedFaceId(toolId);
     if (toolId === 'none') {
       clearBeauty();
       return;
     }
-    // Natural beauty immediately applies a tasteful default when tapped from 0
     if (toolId === 'auto' && (recipe.beautyAuto?.amount ?? 0) === 0) {
       const autoTool = BEAUTY_TOOLS.find((t) => t.id === 'auto');
       if (autoTool) {
@@ -87,41 +133,133 @@ export const BeautyTab: React.FC = () => {
     }
   };
 
-  const chipItems: ToolChipItem[] = BEAUTY_TOOLS.map((tool) => ({
+  const handleSelectBodyChip = (id: string) => {
+    const toolId = id as BodyToolId;
+    setSelectedBodyId(toolId);
+    if (toolId === 'bodyNone') {
+      clearBodySculpt();
+      return;
+    }
+    if (toolId === 'autoShape' && recipe.bodyBg.body.autoShape === 0) {
+      const autoTool = BODY_TOOLS.find((t) => t.id === 'autoShape');
+      if (autoTool) {
+        beginTransaction('body:autoShape');
+        setBodyToolValue(autoTool, DEFAULT_BODY_AUTO_AMOUNT);
+        commitTransaction();
+        triggerEffectFeedback('已应用智能美体');
+      }
+    }
+  };
+
+  const faceChipItems: ToolChipItem[] = BEAUTY_TOOLS.map((tool) => ({
     id: tool.id,
     label: tool.label,
-    icon: TOOL_ICONS[tool.id],
-    activeDot: tool.id === 'none' ? !beautyActive : getBeautyToolValue(recipe, tool) > 0,
+    icon: FACE_TOOL_ICONS[tool.id],
+    activeDot: tool.id === 'none' ? !faceActive : getBeautyToolValue(recipe, tool) > 0,
   }));
+
+  const bodyChipItems: ToolChipItem[] = BODY_TOOLS.map((tool) => ({
+    id: tool.id,
+    label: tool.label,
+    icon: BODY_TOOL_ICONS[tool.id],
+    activeDot: tool.id === 'bodyNone' ? !bodyActive : getBodyToolValue(recipe, tool) > 0,
+  }));
+
+  const isFaceMode = subMode === 'face';
+  const sliderLabel = isFaceMode ? activeFaceTool.label : activeBodyTool.label;
+  const sliderValue = isFaceMode
+    ? getBeautyToolValue(recipe, activeFaceTool)
+    : getBodyToolValue(recipe, activeBodyTool);
+  const sliderDisabled = isFaceMode
+    ? activeFaceTool.id === 'none'
+    : activeBodyTool.id === 'bodyNone';
 
   return (
     <div data-testid="beauty-tab" className="w-full pt-1 pb-2 flex flex-col gap-1.5">
+      {/* Compact 面部 / 美体 sub-mode pill switcher */}
+      <div className="px-4 flex justify-center">
+        <div
+          role="tablist"
+          aria-label="美颜模式切换"
+          className="inline-flex items-center gap-1 p-0.5 rounded-full bg-[#17191F] border border-white/[0.07]"
+        >
+          {(
+            [
+              { id: 'face' as const, label: '面部', icon: <Sparkles className="w-3.5 h-3.5" />, dot: faceActive },
+              { id: 'body' as const, label: '美体', icon: <Accessibility className="w-3.5 h-3.5" />, dot: bodyActive },
+            ] as const
+          ).map((item) => {
+            const active = subMode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`beauty-sub-${item.id}`}
+                onClick={() => setSubMode(item.id)}
+                className={`relative min-h-[28px] px-4 rounded-full text-[12px] font-medium flex items-center gap-1.5 transition-colors ${
+                  active
+                    ? 'bg-[#FF8A65] text-[#0E0F12] font-semibold shadow-[0_2px_8px_rgba(255,138,101,0.28)]'
+                    : 'text-[#A8AEBC] hover:text-white active:bg-white/[0.06]'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+                {item.dot && (
+                  <span
+                    data-testid={`beauty-sub-dot-${item.id}`}
+                    aria-hidden="true"
+                    className={`w-[5px] h-[5px] rounded-full ${
+                      active ? 'bg-[#0E0F12]/70' : 'bg-[#FF8A65]'
+                    }`}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Single active slider */}
       <div className="px-4">
         <Slider
-          label={activeTool.label}
-          value={currentValue}
+          label={sliderLabel}
+          value={sliderValue}
           min={0}
           max={100}
           defaultValue={0}
-          disabled={isNoneSelected}
-          onChangeStart={beginTransaction}
-          onChange={(v) => setBeautyToolValue(activeTool, v)}
+          disabled={sliderDisabled}
+          onChangeStart={() =>
+            beginTransaction(isFaceMode ? `beauty:${activeFaceTool.id}` : `body:${activeBodyTool.id}`)
+          }
+          onChange={(v) => {
+            if (isFaceMode) {
+              setBeautyToolValue(activeFaceTool, v);
+            } else {
+              setBodyToolValue(activeBodyTool, v);
+            }
+          }}
           onChangeEnd={commitTransaction}
-          testId="beauty-slider"
+          testId={isFaceMode ? 'beauty-slider' : 'body-slider'}
         />
         {missingFacesHint && (
           <p className="text-[12px] text-[#8E94A3] text-center -mt-1 mb-1">
-            未检测到人脸，{activeTool.label}暂不生效
+            未检测到人脸，{activeFaceTool.label}暂不生效
+          </p>
+        )}
+        {missingBodyHint && (
+          <p className="text-[12px] text-[#8E94A3] text-center -mt-1 mb-1">
+            未检测到人物主体，{activeBodyTool.label}暂不生效
           </p>
         )}
       </div>
 
       {/* Tool chips */}
       <ToolChipRow
-        items={chipItems}
-        selectedId={selectedId}
-        onSelect={handleSelectChip}
+        items={isFaceMode ? faceChipItems : bodyChipItems}
+        selectedId={isFaceMode ? selectedFaceId : selectedBodyId}
+        onSelect={isFaceMode ? handleSelectFaceChip : handleSelectBodyChip}
       />
     </div>
   );
